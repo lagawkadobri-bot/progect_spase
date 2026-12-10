@@ -1,0 +1,800 @@
+#include "buildings.hpp"
+#include "structurs.hpp"
+#include "planets.hpp"
+#include <sstream>
+
+std::vector<drill_const_data> drill_types;
+GridTarget opened_drill_target = { 0, { 0, 0, 0 } };
+bool has_opened_drill = false;
+
+void LoadDrillsData()
+{
+    UnloadDrillsModels();
+    drill_types.clear();
+
+    std::ifstream file = OpenModConfig("drills.txt");
+    if (!file.is_open()) return;
+
+    std::unordered_map<std::string, Model*> cache;
+    std::string line;
+
+    while (std::getline(file, line))
+    {
+        if (line.empty() || line.front() == '#' || line.rfind("//", 0) == 0) continue;
+
+        std::istringstream iss(line);
+        unsigned target_id = 0;
+        int sx = 1, sy = 1, sz = 1;
+        int reach = 5;
+        int full_sz = 0;
+        int pierce = 0;
+        unsigned dmg = 1;
+        float tick_sec = 0.5f;
+        int auto_out = 1;
+        int allow_ins = 1;
+        int slots = 3;
+        unsigned max_st = 100;
+        int pwr_use = 0;
+        std::string body_path = "none";
+        std::string head_path = "none";
+        std::string work_snd = "none";
+
+        if (!(iss >> target_id >> sx >> sy >> sz >> reach >> full_sz >> pierce >> dmg >> tick_sec >> auto_out >> allow_ins >> slots >> max_st >> pwr_use >> body_path >> head_path))
+        {
+            continue;
+        }
+        iss >> work_snd;
+
+        drill_const_data info;
+        info.work_sound_path = work_snd;
+        info.power_usage = pwr_use;
+        info.target_id = target_id;
+        info.big = bloks_const_data::pack_size(sx, sy, sz);
+        info.reach_blocks = (reach > 0) ? reach : 1;
+        info.beam_full_size = (full_sz != 0);
+        info.pierce_all = (pierce != 0);
+        info.dmg = (dmg > 0) ? dmg : 1;
+        info.tick_interval = (tick_sec >= 0.1f) ? tick_sec : 0.1f;
+        info.auto_output = (auto_out != 0);
+        info.allow_inserter = (allow_ins != 0);
+        info.slot_count = (uint8_t)(slots < 1 ? 1 : (slots > 5 ? 5 : slots));
+        info.max_stack = (uint16_t)(max_st < 1 ? 1 : max_st);
+
+        auto loadCached = [&](const std::string& path) -> Model* {
+            if (path == "none" || !std::filesystem::exists(path)) return nullptr;
+            if (cache.count(path)) return cache[path];
+            Model* m = new Model(LoadModel(path.c_str()));
+            cache[path] = m;
+            return m;
+        };
+
+        info.body_model = loadCached(body_path);
+        info.head_model = loadCached(head_path);
+        drill_types.push_back(info);
+    }
+    file.close();
+}
+
+void UnloadDrillsModels()
+{
+    std::vector<Model*> freed;
+    for (size_t i = 0; i < drill_types.size(); i++)
+    {
+        std::array<Model*, 2> ptrs = { drill_types[i].body_model, drill_types[i].head_model };
+        for (int k = 0; k < 2; k++)
+        {
+            if (ptrs[k] != nullptr)
+            {
+                if (std::find(freed.begin(), freed.end(), ptrs[k]) == freed.end())
+                {
+                    UnloadModel(*ptrs[k]);
+                    delete ptrs[k];
+                    freed.push_back(ptrs[k]);
+                }
+            }
+        }
+        drill_types[i].body_model = nullptr;
+        drill_types[i].head_model = nullptr;
+    }
+}
+
+bool can_place_drill(unsigned item_id)
+{
+    if (item_id == 0) return false;
+    for (size_t i = 0; i < drill_types.size(); i++)
+    {
+        if (drill_types[i].target_id == item_id) return true;
+    }
+    return false;
+}
+
+// Вычисляет локальный AABB корпуса бура и его добывающего хитбокса в клетках платформы
+static void get_drill_grid_boxes(const drill_const_data& info, GridPos anchor, uint8_t dir, int reachLen,
+                                 int& bMinX, int& bMaxX, int& bMinY, int& bMaxY, int& bMinZ, int& bMaxZ,
+                                 int& hMinX, int& hMaxX, int& hMinY, int& hMaxY, int& hMinZ, int& hMaxZ)
+{
+    BlockSize sz = info.get_size();
+    bMinX = anchor.x; bMaxX = anchor.x + sz.x - 1;
+    bMinY = anchor.y; bMaxY = anchor.y + sz.y - 1;
+    bMinZ = anchor.z; bMaxZ = anchor.z + sz.z - 1;
+
+    int cMinX = info.beam_full_size ? bMinX : (anchor.x + sz.x / 2);
+    int cMaxX = info.beam_full_size ? bMaxX : cMinX;
+    int cMinY = info.beam_full_size ? bMinY : (anchor.y + sz.y / 2);
+    int cMaxY = info.beam_full_size ? bMaxY : cMinY;
+    int cMinZ = info.beam_full_size ? bMinZ : (anchor.z + sz.z / 2);
+    int cMaxZ = info.beam_full_size ? bMaxZ : cMinZ;
+
+    hMinX = cMinX; hMaxX = cMaxX;
+    hMinY = cMinY; hMaxY = cMaxY;
+    hMinZ = cMinZ; hMaxZ = cMaxZ;
+
+    if (reachLen <= 0)
+    {
+        hMaxX = hMinX - 1;
+        return;
+    }
+
+    switch (dir)
+    {
+        case 0: hMinX = bMaxX + 1; hMaxX = bMaxX + reachLen; break; // +X
+        case 1: hMaxX = bMinX - 1; hMinX = bMinX - reachLen; break; // -X
+        case 2: hMinY = bMaxY + 1; hMaxY = bMaxY + reachLen; break; // +Y
+        case 3: hMaxY = bMinY - 1; hMinY = bMinY - reachLen; break; // -Y
+        case 4: hMinZ = bMaxZ + 1; hMaxZ = bMaxZ + reachLen; break; // +Z
+        case 5: hMaxZ = bMinZ - 1; hMinZ = bMinZ - reachLen; break; // -Z
+    }
+}
+
+static bool can_place_drill_on_grid(const BuildGrid& g, const drill_const_data& info, GridPos anchor, uint8_t dir)
+{
+    BlockSize bodySz = info.get_size();
+    if (!g.is_box_free(anchor, bodySz) || !g.has_box_support(anchor, bodySz)) return false;
+
+    int bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ;
+    int hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ;
+    get_drill_grid_boxes(info, anchor, dir, info.reach_blocks,
+                         bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+                         hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ);
+
+    GridPos beamAnchor = { hMinX, hMinY, hMinZ };
+    BlockSize beamSz = { hMaxX - hMinX + 1, hMaxY - hMinY + 1, hMaxZ - hMinZ + 1 };
+    if (beamSz.x > 0 && beamSz.y > 0 && beamSz.z > 0)
+    {
+        if (!g.is_box_free(beamAnchor, beamSz)) return false;
+    }
+
+    return true;
+}
+
+bool summon_drill(slot& hand, Vector3 aimWorldPos, uint8_t dir)
+{
+    if (hand.id == 0 || hand.predmet == 0) return false;
+
+    uint32_t snapGridId = 0;
+    GridPos anchor;
+    if (!find_snap_grid(aimWorldPos, 100.0f, snapGridId, anchor)) return false;
+
+    BuildGrid& g = world_grids[snapGridId];
+
+    int foundType = -1;
+    for (int i = 0; i < (int)drill_types.size(); i++)
+    {
+        if (drill_types[i].target_id == (unsigned)hand.id)
+        {
+            foundType = i;
+            break;
+        }
+    }
+    if (foundType == -1) return false;
+    if (!can_place_drill_on_grid(g, drill_types[foundType], anchor, dir)) return false;
+
+    hand.predmet -= 1;
+    if (hand.predmet == 0) hand.id = 0;
+
+    drill_node node;
+    node.type_id = (uint32_t)foundType;
+    node.dir = dir % 6;
+    node.timer = 0.0f;
+    node.current_reach = drill_types[foundType].pierce_all ? (float)drill_types[foundType].reach_blocks : 0.0f;
+    node.is_mining = false;
+    attach_building_to_power(g, anchor, drill_types[foundType].get_size(), drill_types[foundType].power_usage, true, node.net_id, node.has_power);
+
+    g.drills.emplace(anchor, node);
+    ping_unconnected_conveyors(g);
+    PlayRandomBuildSound();
+    return true;
+}
+
+static bool can_fit_meteor_drops(const drill_node& d, const drill_const_data& info, const meteor& met)
+{
+    const OreType& ore = met.get_ore_info();
+    if (ore.drops.empty()) return false;
+
+    int emptySlots = 0;
+    for (int s = 0; s < info.slot_count; s++)
+    {
+        if (d.storage[s].id == 0 || d.storage[s].count == 0) emptySlots++;
+    }
+
+    int neededNewSlots = 0;
+    for (size_t i = 0; i < ore.drops.size(); i++)
+    {
+        unsigned dropId = ore.drops[i].item_id;
+        if (dropId == 0) continue;
+
+        bool hasSpaceInExisting = false;
+        for (int s = 0; s < info.slot_count; s++)
+        {
+            if (d.storage[s].id == dropId && (d.storage[s].count + info.dmg) <= info.max_stack)
+            {
+                hasSpaceInExisting = true;
+                break;
+            }
+        }
+
+        if (!hasSpaceInExisting)
+        {
+            if (info.dmg > info.max_stack) return false;
+            neededNewSlots++;
+        }
+    }
+
+    return emptySlots >= neededNewSlots;
+}
+
+static void store_mined_slot(drill_node& d, const drill_const_data& info, slot mined)
+{
+    if (mined.id == 0 || mined.predmet == 0) return;
+    uint16_t rem = mined.predmet;
+
+    for (int s = 0; s < info.slot_count; s++)
+    {
+        if (d.storage[s].id == (unsigned)mined.id && d.storage[s].count < info.max_stack)
+        {
+            uint16_t space = info.max_stack - d.storage[s].count;
+            uint16_t add = (rem < space) ? rem : space;
+            d.storage[s].count += add;
+            rem -= add;
+            if (rem == 0) return;
+        }
+    }
+    for (int s = 0; s < info.slot_count; s++)
+    {
+        if (d.storage[s].id == 0 || d.storage[s].count == 0)
+        {
+            d.storage[s].id = (unsigned)mined.id;
+            uint16_t add = (rem < info.max_stack) ? rem : info.max_stack;
+            d.storage[s].count = add;
+            rem -= add;
+            if (rem == 0) return;
+        }
+    }
+}
+
+static void push_drill_outputs(BuildGrid& g, GridPos anchor, drill_node& d, const drill_const_data& info)
+{
+    if (!info.auto_output) return;
+    BlockSize sz = info.get_size();
+
+    for (int s = 0; s < info.slot_count; s++)
+    {
+        if (d.storage[s].id == 0 || d.storage[s].count == 0) continue;
+
+        for (int x = anchor.x - 1; x <= anchor.x + sz.x && d.storage[s].count > 0; x++)
+        {
+            for (int y = anchor.y - 1; y <= anchor.y + sz.y && d.storage[s].count > 0; y++)
+            {
+                for (int z = anchor.z - 1; z <= anchor.z + sz.z && d.storage[s].count > 0; z++)
+                {
+                    if (x >= anchor.x && x < anchor.x + sz.x &&
+                        y >= anchor.y && y < anchor.y + sz.y &&
+                        z >= anchor.z && z < anchor.z + sz.z) continue;
+
+                    int outAxes = (x < anchor.x || x >= anchor.x + sz.x ? 1 : 0) +
+                                  (y < anchor.y || y >= anchor.y + sz.y ? 1 : 0) +
+                                  (z < anchor.z || z >= anchor.z + sz.z ? 1 : 0);
+                    if (outAxes != 1) continue;
+
+                    GridPos np = { x, y, z };
+if (insert_item_to_conveyor(g, np, d.storage[s].id, 1, false, anchor))
+{
+d.storage[s].count -= 1;
+if (d.storage[s].count == 0) d.storage[s].id = 0;
+}
+}
+}
+}
+}
+}
+void tick_all_drills()
+{
+float dt = GetFrameTime();
+for (auto& gPair : world_grids)
+{
+BuildGrid& g = gPair.second;
+Quaternion invRot = QuaternionInvert(g.rotation);
+for (auto& pair : g.drills)
+{
+            drill_node& d = pair.second;
+            if (d.type_id >= drill_types.size()) continue;
+            const drill_const_data& info = drill_types[d.type_id];
+            if (info.power_usage < 0 && !d.has_power)
+            {
+                d.is_mining = false;
+                continue;
+            }
+
+// 1. Автовыдача в соседние конвейеры своей платформы
+push_drill_outputs(g, pair.first, d, info);
+// 2. Вычисление локального AABB текущей добывающей зоны
+int activeBlocks = info.pierce_all ? info.reach_blocks : (int)std::ceil(d.current_reach);
+if (activeBlocks < 1) activeBlocks = 1;
+if (activeBlocks > info.reach_blocks) activeBlocks = info.reach_blocks;
+int bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ;
+int hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ;
+get_drill_grid_boxes(info, pair.first, d.dir, activeBlocks,
+bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ);
+BoundingBox localBeamBox = {
+{ hMinX * 10.0f - 5.0f, hMinY * 10.0f - 5.0f, hMinZ * 10.0f - 5.0f },
+{ hMaxX * 10.0f + 5.0f, hMaxY * 10.0f + 5.0f, hMaxZ * 10.0f + 5.0f }
+};
+            struct TargetMet { GridPos chunkCoord; int idx; float distSq; };
+            std::vector<TargetMet> hitMeteors;
+            Vector3 drillCenterWorld = g.gridToWorld(pair.first);
+            GridPos baseChunk = WorldToChunkCoord(drillCenterWorld);
+
+            // Проверяем все 27 чанков (3x3x3) вокруг чанка бура, включая логические чанки дальних баз
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    for (int dz = -1; dz <= 1; dz++)
+                    {
+                        GridPos nChunk = { baseChunk.x + dx, baseChunk.y + dy, baseChunk.z + dz };
+                        int shardIdx = GetShardIndexForChunk(nChunk);
+                        if (shardIdx < 0 || shardIdx >= NUM_SHARDS) continue;
+
+                        const auto chunkIt = shards[shardIdx].chunks.find(nChunk);
+                        if (chunkIt == shards[shardIdx].chunks.end()) continue;
+
+                        const auto& mList = chunkIt->second.meteors;
+                        for (int i = 0; i < (int)mList.size(); i++)
+                        {
+                            if (mList[i].hp == 0 || mList[i].radius == 0) continue;
+                            Vector3 mPosWorld = mList[i].spawn_grid.toWorld();
+                            Vector3 mPosLocal = Vector3RotateByQuaternion(Vector3Subtract(mPosWorld, g.origin), invRot);
+                            float r = (float)mList[i].radius * (float)radius_m;
+                            if (CheckCollisionBoxSphere(localBeamBox, mPosLocal, r))
+                            {
+                                hitMeteors.push_back({ nChunk, i, Vector3DistanceSqr(drillCenterWorld, mPosWorld) });
+                            }
+                        }
+                    }
+                }
+            }
+// Если в луче бура нет космических метеоритов — проверяем рудные жилы планеты (если бур на планете)
+if (hitMeteors.empty() && g.on_planet)
+{
+    int pIdx = -1;
+    for (size_t p = 0; p < world_planets.size(); p++)
+    {
+        if (world_planets[p].id == g.planet_id) { pIdx = (int)p; break; }
+    }
+
+    if (pIdx >= 0)
+    {
+        PlanetData& pd = world_planets[pIdx];
+        struct TargetPlanetOre { size_t idx; float distSq; };
+        std::vector<TargetPlanetOre> hitOres;
+
+        for (size_t o = 0; o < pd.spawned_ores.size(); o++)
+        {
+            const PlanetOreNode& node = pd.spawned_ores[o];
+            if (node.hp == 0) continue;
+
+            Vector3 oPosLocal = Vector3RotateByQuaternion(Vector3Subtract(node.world_pos, g.origin), invRot);
+            if (CheckCollisionBoxSphere(localBeamBox, oPosLocal, node.radius))
+            {
+                hitOres.push_back({ o, Vector3DistanceSqr(drillCenterWorld, node.world_pos) });
+            }
+        }
+
+        if (!hitOres.empty())
+        {
+            if (!info.pierce_all)
+            {
+                std::sort(hitOres.begin(), hitOres.end(), [](const TargetPlanetOre& a, const TargetPlanetOre& b) {
+                    return a.distSq < b.distSq;
+                });
+                hitOres.resize(1);
+            }
+            else
+            {
+                d.current_reach = (float)info.reach_blocks;
+            }
+
+            d.is_mining = true;
+            if (info.work_sound_path != "none" && !info.work_sound_path.empty())
+            {
+                RegisterActiveSoundEmitter(info.work_sound_path, drillCenterWorld);
+            }
+            d.timer += dt;
+            if (d.timer >= info.tick_interval)
+            {
+                d.timer -= info.tick_interval;
+                for (size_t k = 0; k < hitOres.size(); k++)
+                {
+                    PlanetOreNode& node = pd.spawned_ores[hitOres[k].idx];
+                    const PlanetOreType* oreInfo = GetPlanetOreTypeById(node.ore_type_id);
+                    if (!oreInfo || oreInfo->drops.empty()) continue;
+
+                    unsigned stepDmg = (info.dmg > 0) ? info.dmg : 1;
+                    unsigned actualHits = (node.hp >= stepDmg) ? stepDmg : node.hp;
+                    node.hp -= actualHits;
+
+                    int roll = GetRandomValue(1, 100);
+                    for (size_t dr = 0; dr < oreInfo->drops.size(); dr++)
+                    {
+                        const PlanetOreDrop& rule = oreInfo->drops[dr];
+                        if (rule.item_id != 0 && roll >= rule.min_chance && roll <= rule.max_chance)
+                        {
+                            unsigned totalDrop = (unsigned)rule.count * actualHits;
+                            while (totalDrop > 0)
+                            {
+                                uint8_t chunk = (totalDrop > 255) ? 255 : (uint8_t)totalDrop;
+                                store_mined_slot(d, info, slot(rule.item_id, chunk));
+                                totalDrop -= chunk;
+                            }
+                        }
+                    }
+
+                    if (node.hp == 0)
+                    {
+                        pd.removed_ores.insert(node.node_id);
+                    }
+                }
+            }
+            continue;
+        }
+    }
+}
+
+if (!info.pierce_all)
+{
+if (hitMeteors.empty())
+{
+d.is_mining = false;
+if (d.current_reach < (float)info.reach_blocks)
+{
+d.current_reach += dt * 2.5f;
+if (d.current_reach > (float)info.reach_blocks) d.current_reach = (float)info.reach_blocks;
+}
+continue;
+}
+else
+{
+std::sort(hitMeteors.begin(), hitMeteors.end(), [](const TargetMet& a, const TargetMet& b) {
+return a.distSq < b.distSq;
+});
+hitMeteors.resize(1);
+}
+}
+else
+{
+d.current_reach = (float)info.reach_blocks;
+if (hitMeteors.empty())
+{
+d.is_mining = false;
+continue;
+}
+}
+d.is_mining = true;
+if (info.work_sound_path != "none" && !info.work_sound_path.empty())
+{
+    RegisterActiveSoundEmitter(info.work_sound_path, drillCenterWorld);
+}
+d.timer += dt;
+if (d.timer < info.tick_interval) continue;
+d.timer -= info.tick_interval;
+for (int k = (int)hitMeteors.size() - 1; k >= 0; k--)
+{
+    GridPos cCoord = hitMeteors[k].chunkCoord;
+    int shardIdx = GetShardIndexForChunk(cCoord);
+    if (shardIdx < 0 || shardIdx >= NUM_SHARDS) continue;
+
+    auto chunkIt = shards[shardIdx].chunks.find(cCoord);
+    if (chunkIt == shards[shardIdx].chunks.end()) continue;
+
+    int idx = hitMeteors[k].idx;
+    if (idx < 0 || idx >= (int)chunkIt->second.meteors.size()) continue;
+
+    const meteor& met = chunkIt->second.meteors[idx];
+    if (!can_fit_meteor_drops(d, info, met)) continue;
+
+    GridPos metPos = met.spawn_grid;
+    out_3slot mined;
+    bool destroyed = false;
+    if (DamageOrDestroyMeteor(metPos, info.dmg, &mined, &destroyed))
+    {
+        store_mined_slot(d, info, mined.i1);
+        store_mined_slot(d, info, mined.i2);
+        store_mined_slot(d, info, mined.i3);
+    }
+}
+}
+}
+}
+bool raycast_drill(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist)
+{
+bool found = false;
+float closest = maxDist;
+for (const auto& gPair : world_grids)
+{
+const BuildGrid& g = gPair.second;
+Ray localRay = MakeLocalRay(cam, g);
+for (const auto& pair : g.drills)
+{
+const drill_node& d = pair.second;
+if (d.type_id >= drill_types.size()) continue;
+BlockSize sz = drill_types[d.type_id].get_size();
+Vector3 anchorLocal = pair.first.toWorld();
+BoundingBox box = {
+{ anchorLocal.x - 5.0f, anchorLocal.y - 5.0f, anchorLocal.z - 5.0f },
+{ anchorLocal.x - 5.0f + sz.x * 10.0f, anchorLocal.y - 5.0f + sz.y * 10.0f, anchorLocal.z - 5.0f + sz.z * 10.0f }
+};
+RayCollision hit = GetRayCollisionBox(localRay, box);
+if (hit.hit && hit.distance <= closest)
+{
+if (Vector3DotProduct(localRay.direction, Vector3Subtract(hit.point, localRay.position)) > 0.0f)
+{
+closest = hit.distance;
+outTarget = { g.id, pair.first };
+outDist = hit.distance;
+found = true;
+}
+}
+}
+}
+return found;
+}
+void dismantle_drill(GridTarget target, inventori& inv, Vector3 dropPos)
+{
+auto gIt = world_grids.find(target.grid_id);
+if (gIt == world_grids.end()) return;
+BuildGrid& g = gIt->second;
+auto it = g.drills.find(target.pos);
+if (it == g.drills.end()) return;
+const drill_node& d = it->second;
+auto returnItem = [&](slot s) {
+if (s.id == 0 || s.predmet == 0) return;
+slot rem = inv.add(s);
+if (rem.id != 0 && rem.predmet > 0) droped.push_back(drop(dropPos, rem));
+};
+if (d.type_id < drill_types.size())
+{
+const drill_const_data& info = drill_types[d.type_id];
+if (d.net_id != 0 && info.power_usage != 0)
+{
+update_network_power_delta(g, d.net_id, -info.power_usage);
+}
+returnItem(slot(info.target_id, 1));
+for (int s = 0; s < info.slot_count; s++)
+{
+unsigned rem = d.storage[s].count;
+while (rem > 0)
+{
+uint8_t chunk = (rem > 255) ? 255 : (uint8_t)rem;
+returnItem(slot(d.storage[s].id, chunk));
+rem -= chunk;
+}
+}
+}
+if (has_opened_drill && opened_drill_target == target) has_opened_drill = false;
+g.drills.erase(it);
+}
+void draw_drill_preview(const drill_const_data& info, Vector3 aimWorldPos, uint8_t dir)
+{
+uint32_t snapGridId = 0;
+GridPos anchor;
+if (!find_snap_grid(aimWorldPos, 100.0f, snapGridId, anchor))
+{
+BlockSize sz = info.get_size();
+DrawCubeWires(aimWorldPos, sz.x * 10.0f, sz.y * 10.0f, sz.z * 10.0f, RED);
+return;
+}
+const BuildGrid& g = world_grids[snapGridId];
+bool canPlace = can_place_drill_on_grid(g, info, anchor, dir);
+Color bodyCol = canPlace ? GREEN : RED;
+Color beamCol = canPlace ? SKYBLUE : ORANGE;
+int bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ;
+int hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ;
+get_drill_grid_boxes(info, anchor, dir, info.reach_blocks,
+bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ);
+Vector3 axis; float angle;
+QuaternionToAxisAngle(g.rotation, &axis, &angle);
+Vector3 bLocalCenter = { (bMinX + bMaxX) * 5.0f, (bMinY + bMaxY) * 5.0f, (bMinZ + bMaxZ) * 5.0f };
+Vector3 bWorldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(bLocalCenter, g.rotation));
+Vector3 bSize = { (bMaxX - bMinX + 1) * 10.0f, (bMaxY - bMinY + 1) * 10.0f, (bMaxZ - bMinZ + 1) * 10.0f };
+rlPushMatrix();
+rlTranslatef(bWorldCenter.x, bWorldCenter.y, bWorldCenter.z);
+rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
+DrawCubeWires({ 0, 0, 0 }, bSize.x, bSize.y, bSize.z, bodyCol);
+rlPopMatrix();
+Vector3 hLocalCenter = { (hMinX + hMaxX) * 5.0f, (hMinY + hMaxY) * 5.0f, (hMinZ + hMaxZ) * 5.0f };
+Vector3 hWorldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(hLocalCenter, g.rotation));
+Vector3 hSize = { (hMaxX - hMinX + 1) * 10.0f, (hMaxY - hMinY + 1) * 10.0f, (hMaxZ - hMinZ + 1) * 10.0f };
+rlPushMatrix();
+rlTranslatef(hWorldCenter.x, hWorldCenter.y, hWorldCenter.z);
+rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
+DrawCubeWires({ 0, 0, 0 }, hSize.x, hSize.y, hSize.z, beamCol);
+rlPopMatrix();
+}
+void draw_drill_hud_tooltip(const Camera3D& cam)
+{
+GridTarget target;
+float dist = 0.0f;
+if (!raycast_drill(cam, 60.0f, target, dist)) return;
+auto gIt = world_grids.find(target.grid_id);
+if (gIt == world_grids.end()) return;
+const BuildGrid& g = gIt->second;
+auto it = g.drills.find(target.pos);
+if (it == g.drills.end()) return;
+const drill_node& d = it->second;
+if (d.type_id >= drill_types.size()) return;
+const drill_const_data& info = drill_types[d.type_id];
+BlockSize sz = info.get_size();
+Vector3 localCenter = {
+(target.pos.x + (sz.x - 1) * 0.5f) * 10.0f,
+(target.pos.y + (sz.y - 1) * 0.5f) * 10.0f,
+(target.pos.z + (sz.z - 1) * 0.5f) * 10.0f
+};
+Vector3 centerWorld = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
+Vector3 camDir = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+if (Vector3DotProduct(camDir, Vector3Subtract(centerWorld, cam.position)) <= 0.0f) return;
+Vector2 startPos = GetWorldToScreen(centerWorld, cam);
+Vector2 kneePos = { startPos.x + 45.0f, startPos.y - 45.0f };
+Vector2 endPos = { kneePos.x + 210.0f, kneePos.y };
+Color lineCol = d.is_mining ? GREEN : SKYBLUE;
+DrawCircleV(startPos, 4.0f, GOLD);
+DrawLineEx(startPos, kneePos, 2.0f, lineCol);
+DrawLineEx(kneePos, endPos, 2.0f, lineCol);
+static const std::array<const char*, 6> dirNames = { "+X", "-X", "+Y", "-Y", "+Z", "-Z" };
+const char* dirStr = (d.dir < 6) ? dirNames[d.dir] : "?";
+DrawTextRu(TextFormat("DRILL [%s] | %s | [E] Open [X] Del", dirStr, d.is_mining ? "MINING" : "IDLE"), (int)kneePos.x + 6, (int)kneePos.y - 22, 14, WHITE);
+std::string bufStr = "Storage:";
+for (int s = 0; s < info.slot_count; s++)
+{
+if (d.storage[s].id != 0 && d.storage[s].count > 0)
+bufStr += TextFormat(" #%u(%u)", d.storage[s].id, (unsigned)d.storage[s].count);
+}
+if (bufStr == "Storage:") bufStr += " Empty";
+DrawTextRu(bufStr.c_str(), (int)kneePos.x + 6, (int)kneePos.y + 6, 13, LIGHTGRAY);
+}
+void draw_drill_gui(inventori& inv)
+{
+if (!has_opened_drill) return;
+auto gIt = world_grids.find(opened_drill_target.grid_id);
+if (gIt == world_grids.end()) { has_opened_drill = false; return; }
+BuildGrid& g = gIt->second;
+auto it = g.drills.find(opened_drill_target.pos);
+if (it == g.drills.end()) { has_opened_drill = false; return; }
+drill_node& d = it->second;
+if (d.type_id >= drill_types.size()) return;
+const drill_const_data& info = drill_types[d.type_id];
+const int slotSize = 64;
+const int pad = 12;
+int invGridW = 8 * (60 + 10);
+int invCenterStartX = (GetScreenWidth() - invGridW) / 2;
+int panelW = std::max(260, (int)info.slot_count * (slotSize + pad) + 30);
+int panelH = 160;
+int panelX = invCenterStartX + invGridW + 25;
+int panelY = GetScreenHeight() / 3;
+DrawUiPanelBg(ui_textures.panel_drill, { (float)panelX, (float)panelY, (float)panelW, (float)panelH }, WHITE, Fade(BLACK, 0.88f), SKYBLUE);
+DrawTextRu("DRILL STORAGE (Click / Shift+RMB Take All)", panelX + 12, panelY + 12, 14, GOLD);
+Vector2 mouse = GetMousePosition();
+bool isShiftHeld = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+int totalSlotsW = info.slot_count * slotSize + (info.slot_count - 1) * pad;
+int startX = panelX + (panelW - totalSlotsW) / 2;
+int startY = panelY + 55;
+for (int s = 0; s < info.slot_count; s++)
+{
+int sx = startX + s * (slotSize + pad);
+int sy = startY;
+Rectangle r = { (float)sx, (float)sy, (float)slotSize, (float)slotSize };
+bool hover = CheckCollisionPointRec(mouse, r);
+DrawUiPanelBg(ui_textures.slot_machine, r, hover ? GOLD : WHITE, Fade(DARKGRAY, hover ? 0.7f : 0.45f), hover ? GOLD : ORANGE);
+if (d.storage[s].id != 0 && d.storage[s].count > 0)
+{
+unsigned id = d.storage[s].id;
+if (id < item_textures.size() && item_textures[id].id != 0)
+{
+Texture2D tex = item_textures[id];
+Rectangle src = { 0.0f, 0.0f, (float)tex.width, (float)tex.height };
+Rectangle dst = { (float)sx + 4, (float)sy + 4, (float)slotSize - 8, (float)slotSize - 8 };
+DrawTexturePro(tex, src, dst, { 0.0f, 0.0f }, 0.0f, WHITE);
+}
+else
+{
+DrawTextRu(TextFormat("#%u", id), sx + 12, sy + 20, 18, WHITE);
+}
+DrawTextRu(TextFormat("x%u", (unsigned)d.storage[s].count), sx + 5, sy + slotSize - 18, 15, WHITE);
+if (hover && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || (isShiftHeld && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))))
+{
+uint8_t toMove = (d.storage[s].count > 100) ? 100 : (uint8_t)d.storage[s].count;
+slot rem = inv.add(slot(d.storage[s].id, toMove));
+uint8_t actuallyAdded = toMove - (uint8_t)rem.predmet;
+d.storage[s].count -= actuallyAdded;
+if (d.storage[s].count == 0) d.storage[s].id = 0;
+}
+}
+}
+}
+void draw_all_drills()
+{
+for (const auto& gPair : world_grids)
+{
+const BuildGrid& g = gPair.second;
+Vector3 gridAxis; float gridAngle;
+QuaternionToAxisAngle(g.rotation, &gridAxis, &gridAngle);
+for (const auto& pair : g.drills)
+{
+const drill_node& d = pair.second;
+if (d.type_id >= drill_types.size()) continue;
+const drill_const_data& info = drill_types[d.type_id];
+int bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ;
+int hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ;
+int curBlocks = info.pierce_all ? info.reach_blocks : (int)std::ceil(d.current_reach);
+if (curBlocks < 1) curBlocks = 1;
+get_drill_grid_boxes(info, pair.first, d.dir, curBlocks,
+bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ);
+Vector3 bLocalCenter = { (bMinX + bMaxX) * 5.0f, (bMinY + bMaxY) * 5.0f, (bMinZ + bMaxZ) * 5.0f };
+Vector3 bWorldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(bLocalCenter, g.rotation));
+Vector3 bSize = { (bMaxX - bMinX + 1) * 10.0f, (bMaxY - bMinY + 1) * 10.0f, (bMaxZ - bMinZ + 1) * 10.0f };
+GridPos off = d.get_dir_offset();
+Vector3 localDir = { (float)off.x, (float)off.y, (float)off.z };
+Quaternion qLocalRot = QuaternionFromVector3ToVector3({ 1.0f, 0.0f, 0.0f }, localDir);
+Quaternion qFinalRot = QuaternionMultiply(g.rotation, qLocalRot);
+Vector3 rotAxis = { 0.0f, 1.0f, 0.0f };
+float rotAng = 0.0f;
+QuaternionToAxisAngle(qFinalRot, &rotAxis, &rotAng);
+bool hasBodyModel = (info.body_model != nullptr && info.body_model->meshCount > 0 && info.body_model->meshes != nullptr);
+// 1. Корпус бура
+if (hasBodyModel)
+{
+    DrawModelEx(*info.body_model, bWorldCenter, rotAxis, rotAng * RAD2DEG, { 1.0f, 1.0f, 1.0f }, WHITE);
+}
+else
+{
+    rlPushMatrix();
+    rlTranslatef(bWorldCenter.x, bWorldCenter.y, bWorldCenter.z);
+    rlRotatef(gridAngle * RAD2DEG, gridAxis.x, gridAxis.y, gridAxis.z);
+    DrawCube({ 0, 0, 0 }, bSize.x - 0.4f, bSize.y - 0.4f, bSize.z - 0.4f, DARKGRAY);
+    DrawCubeWires({ 0, 0, 0 }, bSize.x, bSize.y, bSize.z, d.is_mining ? GREEN : SKYBLUE);
+    rlPopMatrix();
+}
+// 2. Буровая штанга / луч
+Vector3 hLocalCenter = { (hMinX + hMaxX) * 5.0f, (hMinY + hMaxY) * 5.0f, (hMinZ + hMaxZ) * 5.0f };
+Vector3 hWorldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(hLocalCenter, g.rotation));
+Vector3 hSize = { (hMaxX - hMinX + 1) * 10.0f, (hMaxY - hMinY + 1) * 10.0f, (hMaxZ - hMinZ + 1) * 10.0f };
+bool hasHeadModel = (info.head_model != nullptr && info.head_model->meshCount > 0 && info.head_model->meshes != nullptr);
+if (hasHeadModel)
+{
+    DrawModelEx(*info.head_model, hWorldCenter, rotAxis, rotAng * RAD2DEG, { 1.0f, 1.0f, 1.0f }, WHITE);
+}
+else
+{
+Color beamCol = d.is_mining ? Fade(ORANGE, 0.45f) : Fade(SKYBLUE, 0.25f);
+rlPushMatrix();
+rlTranslatef(hWorldCenter.x, hWorldCenter.y, hWorldCenter.z);
+rlRotatef(gridAngle * RAD2DEG, gridAxis.x, gridAxis.y, gridAxis.z);
+DrawCube({ 0, 0, 0 }, hSize.x * 0.6f, hSize.y * 0.6f, hSize.z * 0.6f, beamCol);
+DrawCubeWires({ 0, 0, 0 }, hSize.x, hSize.y, hSize.z, d.is_mining ? GOLD : SKYBLUE);
+rlPopMatrix();
+}
+}
+}
+}

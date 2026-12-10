@@ -1,0 +1,2 @@
+# item_id  rad  sup_rad  link_rad  pwr_use  model_path
+23         0    5        10        0        models/power_pole.glb

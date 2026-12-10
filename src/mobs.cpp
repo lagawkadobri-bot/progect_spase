@@ -1,0 +1,1564 @@
+#include "mobs.hpp"
+#include "buildings.hpp"
+#include "planets.hpp"
+#include "player.hpp"
+#include "world_env.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <random>
+#include <sstream>
+
+MobManager mob_manager;
+
+namespace
+{
+    std::mt19937& GetRng()
+    {
+        static std::mt19937 rng(133742u);
+        return rng;
+    }
+
+    int RandInt(int a, int b)
+    {
+        if (a > b) std::swap(a, b);
+        std::uniform_int_distribution<int> dist(a, b);
+        return dist(GetRng());
+    }
+
+    float RandFloat(float a, float b)
+    {
+        if (a > b) std::swap(a, b);
+        std::uniform_real_distribution<float> dist(a, b);
+        return dist(GetRng());
+    }
+
+    std::string Trim(const std::string& s)
+    {
+        size_t start = s.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) return "";
+        size_t end = s.find_last_not_of(" \t\r\n");
+        return s.substr(start, end - start + 1);
+    }
+
+    // Парсер диапазона чисел формата "15" или "10-20" или "-18--12"
+    bool ParseIntRangeToken(const std::string& token, MobIntRange& outRange)
+    {
+        std::string t = Trim(token);
+        if (t.empty()) return false;
+
+        size_t dash = t.find('-', 1);
+        if (dash == std::string::npos)
+        {
+            int val = std::atoi(t.c_str());
+            outRange.min_val = val;
+            outRange.max_val = val;
+            return true;
+        }
+
+        std::string left = t.substr(0, dash);
+        std::string right = t.substr(dash + 1);
+        outRange.min_val = std::atoi(left.c_str());
+        outRange.max_val = std::atoi(right.c_str());
+        if (outRange.min_val > outRange.max_val)
+            std::swap(outRange.min_val, outRange.max_val);
+        return true;
+    }
+
+    bool ParseFloatRangeToken(const std::string& token, MobFloatRange& outRange)
+    {
+        std::string t = Trim(token);
+        if (t.empty()) return false;
+
+        size_t dash = t.find('-', 1);
+        if (dash == std::string::npos)
+        {
+            float val = (float)std::atof(t.c_str());
+            outRange.min_val = val;
+            outRange.max_val = val;
+            return true;
+        }
+
+        std::string left = t.substr(0, dash);
+        std::string right = t.substr(dash + 1);
+        outRange.min_val = (float)std::atof(left.c_str());
+        outRange.max_val = (float)std::atof(right.c_str());
+        if (outRange.min_val > outRange.max_val)
+            std::swap(outRange.min_val, outRange.max_val);
+        return true;
+    }
+
+    // Парсер разброса A-B -> диапазон [-A, +B]
+    bool ParseSpreadToken(const std::string& token, MobSpreadRange& outSpread)
+    {
+        std::string t = Trim(token);
+        size_t dash = t.find('-');
+        if (dash == std::string::npos)
+        {
+            float val = std::fabs((float)std::atof(t.c_str()));
+            outSpread.neg_deg = val;
+            outSpread.pos_deg = val;
+            return true;
+        }
+        outSpread.neg_deg = std::fabs((float)std::atof(t.substr(0, dash).c_str()));
+        outSpread.pos_deg = std::fabs((float)std::atof(t.substr(dash + 1).c_str()));
+        return true;
+    }
+
+    // Парсер списков ID с настраиваемым лимитом (10 для фракций, 5 для биомов), остановка на "none"
+    std::vector<int> ParseIdList(const std::string& valueStr, size_t maxCount = 10)
+    {
+        std::vector<int> result;
+        std::istringstream iss(valueStr);
+        std::string tok;
+        while (iss >> tok && result.size() < maxCount)
+        {
+            if (tok == "none" || tok == "NONE")
+                break;
+            result.push_back(std::atoi(tok.c_str()));
+        }
+        return result;
+    }
+
+    // Вычисление точки и нормали поверхности планеты под/над worldPos
+    bool SamplePlanetSurface(int planetIdx, Vector3 worldPos, Vector3& outSurfacePos, Vector3& outNormal)
+    {
+        if (planetIdx < 0 || planetIdx >= (int)world_planets.size())
+            return false;
+
+        const PlanetData& pl = world_planets[planetIdx];
+        Vector3 radial = Vector3Subtract(worldPos, pl.center);
+        float dist = Vector3Length(radial);
+        if (dist < 0.001f)
+            outNormal = { 0.0f, 1.0f, 0.0f };
+        else
+            outNormal = Vector3Scale(radial, 1.0f / dist);
+
+        float dropDist = 0.0f;
+        Vector3 probeHigh = Vector3Add(pl.center, Vector3Scale(outNormal, pl.sea_level_radius + pl.layer_height * 16.0f));
+        if (GetPlanetSurfaceDistanceBelow(planetIdx, probeHigh, pl.layer_height * 40.0f, dropDist))
+        {
+            outSurfacePos = Vector3Subtract(probeHigh, Vector3Scale(outNormal, dropDist));
+            return true;
+        }
+
+        outSurfacePos = Vector3Add(pl.center, Vector3Scale(outNormal, pl.sea_level_radius));
+        return true;
+    }
+
+    bool IsPointInsideAnyPlanet(Vector3 worldPos, float extraMargin = 0.0f)
+    {
+        for (const auto& pl : world_planets)
+        {
+            float dist = Vector3Distance(worldPos, pl.center);
+            if (dist <= pl.sea_level_radius + extraMargin)
+                return true;
+        }
+        return false;
+    }
+
+    // Матрица поворота из ортонормированного базиса (+X вперёд, +Y вверх, +Z вправо)
+    Quaternion BasisToQuaternion(Vector3 forward, Vector3 up)
+    {
+        Vector3 f = Vector3Normalize(forward);
+        if (Vector3LengthSqr(f) < 0.0001f) f = { 1.0f, 0.0f, 0.0f };
+
+        Vector3 u = Vector3Normalize(up);
+        if (Vector3LengthSqr(u) < 0.0001f) u = { 0.0f, 1.0f, 0.0f };
+
+        Vector3 r = Vector3CrossProduct(f, u);
+        if (Vector3LengthSqr(r) < 0.0001f)
+        {
+            Vector3 alt = (std::fabs(f.y) < 0.9f) ? Vector3{ 0.0f, 1.0f, 0.0f } : Vector3{ 0.0f, 0.0f, 1.0f };
+            r = Vector3CrossProduct(f, alt);
+        }
+        r = Vector3Normalize(r);
+        u = Vector3Normalize(Vector3CrossProduct(r, f));
+
+        Matrix m = {
+            f.x, u.x, r.x, 0.0f,
+            f.y, u.y, r.y, 0.0f,
+            f.z, u.z, r.z, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        return QuaternionFromMatrix(m);
+    }
+
+    bool ContainsId(const std::vector<int>& list, int id)
+    {
+        return std::find(list.begin(), list.end(), id) != list.end();
+    }
+}
+
+int MobIntRange::Roll() const
+{
+    return RandInt(min_val, max_val);
+}
+
+float MobFloatRange::Roll() const
+{
+    return RandFloat(min_val, max_val);
+}
+
+float MobSpreadRange::RollDeg() const
+{
+    return RandFloat(-neg_deg, pos_deg);
+}
+
+MobManager::~MobManager()
+{
+    Unload();
+}
+
+void MobManager::Init()
+{
+    active_mobs.clear();
+    projectiles.clear();
+    floating_texts.clear();
+    next_mob_uid = 1;
+    next_proj_uid = 1;
+    auto_spawn_timer = 0.0f;
+}
+
+void MobManager::Unload()
+{
+    active_mobs.clear();
+    projectiles.clear();
+    floating_texts.clear();
+
+    for (auto& kv : model_cache)
+    {
+        if (kv.second.meshCount > 0)
+            UnloadModel(kv.second);
+    }
+    model_cache.clear();
+
+    for (auto& kv : sound_cache)
+    {
+        if (kv.second.frameCount > 0)
+            UnloadSound(kv.second);
+    }
+    sound_cache.clear();
+}
+
+Model* MobManager::GetOrLoadModel(const std::string& path)
+{
+    if (path.empty() || path == "none" || path == "NONE")
+        return nullptr;
+
+    auto it = model_cache.find(path);
+    if (it != model_cache.end())
+        return (it->second.meshCount > 0) ? &it->second : nullptr;
+
+    if (!FileExists(path.c_str()))
+    {
+        model_cache[path] = Model{ 0 };
+        return nullptr;
+    }
+
+    Model mdl = LoadModel(path.c_str());
+    model_cache[path] = mdl;
+    return (model_cache[path].meshCount > 0) ? &model_cache[path] : nullptr;
+}
+
+void MobManager::PlayCachedSound(const std::string& path)
+{
+    if (path.empty() || path == "none" || path == "NONE")
+        return;
+
+    auto it = sound_cache.find(path);
+    if (it == sound_cache.end())
+    {
+        if (!FileExists(path.c_str()))
+        {
+            sound_cache[path] = Sound{ 0 };
+            return;
+        }
+        sound_cache[path] = LoadSound(path.c_str());
+        it = sound_cache.find(path);
+    }
+
+    if (it != sound_cache.end() && it->second.frameCount > 0)
+    {
+        PlaySound(it->second);
+    }
+}
+
+bool MobManager::LoadConfig(const std::string& filepath)
+{
+    std::ifstream file = OpenModConfig(filepath);
+    if (!file.is_open())
+        return false;
+
+    // Пропускаем UTF-8 BOM (EF BB BF), если файл сохранён с ним
+    char bom[3] = { 0, 0, 0 };
+    file.read(bom, 3);
+    if (!((unsigned char)bom[0] == 0xEF && (unsigned char)bom[1] == 0xBB && (unsigned char)bom[2] == 0xBF))
+    {
+        file.clear();
+        file.seekg(0, std::ios::beg);
+    }
+
+    mob_types.clear();
+    type_id_list.clear();
+
+    MobType current;
+    bool in_section = false;
+
+    auto CommitMob = [&]()
+    {
+        if (!in_section) return;
+        if (current.id <= 0)
+            return;
+
+        current.spawn_config.spawn_group_size.min_val = std::clamp(current.spawn_config.spawn_group_size.min_val, 1, 5);
+        current.spawn_config.spawn_group_size.max_val = std::clamp(current.spawn_config.spawn_group_size.max_val, 1, 5);
+        if (current.spawn_config.spawn_group_size.min_val > current.spawn_config.spawn_group_size.max_val)
+            std::swap(current.spawn_config.spawn_group_size.min_val, current.spawn_config.spawn_group_size.max_val);
+
+        GetOrLoadModel(current.model_path);
+        if (!current.hurt_sound_path.empty() && current.hurt_sound_path != "none")
+        {
+            if (sound_cache.find(current.hurt_sound_path) == sound_cache.end() && FileExists(current.hurt_sound_path.c_str()))
+                sound_cache[current.hurt_sound_path] = LoadSound(current.hurt_sound_path.c_str());
+        }
+        for (const auto& atk : current.attacks)
+        {
+            if (atk.enabled && !atk.shoot_sound_path.empty() && atk.shoot_sound_path != "none")
+            {
+                if (sound_cache.find(atk.shoot_sound_path) == sound_cache.end() && FileExists(atk.shoot_sound_path.c_str()))
+sound_cache[atk.shoot_sound_path] = LoadSound(atk.shoot_sound_path.c_str());
+}
+}
+mob_types[current.id] = current;
+type_id_list.push_back(current.id);
+};
+std::string rawLine;
+while (std::getline(file, rawLine))
+{
+std::string line = Trim(rawLine);
+if (line.empty() || line[0] == '#' || line[0] == ';' || (line.size() >= 2 && line[0] == '/' && line[1] == '/'))
+continue;
+if (line == "[MOB]")
+{
+CommitMob();
+current = MobType{};
+in_section = true;
+continue;
+}
+if (!in_section)
+continue;
+size_t eq = line.find('=');
+if (eq == std::string::npos)
+continue;
+std::string key = Trim(line.substr(0, eq));
+std::string val = Trim(line.substr(eq + 1));
+if (key == "id") current.id = std::atoi(val.c_str());
+else if (key == "name") current.name = val;
+else if (key == "environment")
+current.env = (val == "PLANET" || val == "planet") ? MobEnvironment::PLANET : MobEnvironment::SPACE;
+else if (key == "model_path") current.model_path = val;
+else if (key == "hurt_sound_path") current.hurt_sound_path = val;
+else if (key == "biome_ids") current.spawn_config.biome_ids = ParseIdList(val, 5);
+else if (key == "spawn_frequency" || key == "spawn_weight")
+current.spawn_config.spawn_frequency = std::max(0.0f, (float)std::atof(val.c_str()));
+else if (key == "spawn_group_size")
+ParseIntRangeToken(val, current.spawn_config.spawn_group_size);
+else if (key == "friendly_ids") current.friendly_ids = ParseIdList(val, 10);
+else if (key == "aggressive_ids") current.aggressive_ids = ParseIdList(val, 10);
+else if (key == "fear_ids") current.fear_ids = ParseIdList(val, 10);
+else if (key == "hitbox_type")
+current.hitbox_type = (val == "BOX" || val == "box") ? MobHitboxType::BOX : MobHitboxType::SPHERE;
+else if (key == "hitbox_radius") current.hitbox_radius = (float)std::atof(val.c_str());
+else if (key == "hitbox_size")
+{
+std::istringstream iss(val);
+iss >> current.hitbox_size.x >> current.hitbox_size.y >> current.hitbox_size.z;
+}
+else if (key == "max_hp") current.max_hp = std::max(0, std::atoi(val.c_str()));
+else if (key == "defense") current.defense = std::max(0, std::atoi(val.c_str()));
+else if (key == "max_wander_radius") current.max_wander_radius = std::max(0.0f, (float)std::atof(val.c_str()));
+else if (key == "base_speed") current.base_speed = std::max(0.0f, (float)std::atof(val.c_str()));
+else if (key == "run_speed") current.run_speed = std::max(0.0f, (float)std::atof(val.c_str()));
+else if (key == "sense_friendly") current.sense_friendly = std::max(0.0f, (float)std::atof(val.c_str()));
+else if (key == "sense_aggro") current.sense_aggro = std::max(0.0f, (float)std::atof(val.c_str()));
+else if (key == "sense_fear") current.sense_fear = std::max(0.0f, (float)std::atof(val.c_str()));
+else if (key == "chase_memory_time") current.chase_memory_time = std::max(0.0f, (float)std::atof(val.c_str()));
+else if (key == "attack_1" || key == "attack_2" || key == "attack_3")
+{
+int idx = (key == "attack_1") ? 0 : (key == "attack_2" ? 1 : 2);
+std::istringstream iss(val);
+std::string firstTok;
+iss >> firstTok;
+if (firstTok == "none" || firstTok == "NONE" || firstTok.empty())
+{
+current.attacks[idx].enabled = false;
+}
+else
+{
+MobAttackConfig slot;
+slot.enabled = true;
+ParseIntRangeToken(firstTok, slot.projectile_count);
+std::string radTok, spdTok, dmgTok, spXTok, spYTok, rngTok, sndTok, trigTok, cdTok;
+if (iss >> radTok >> spdTok >> dmgTok >> spXTok >> spYTok >> rngTok >> sndTok >> trigTok >> cdTok)
+{
+slot.projectile_radius = (float)std::atof(radTok.c_str());
+ParseFloatRangeToken(spdTok, slot.projectile_speed);
+ParseIntRangeToken(dmgTok, slot.damage);
+ParseSpreadToken(spXTok, slot.spread_x);
+ParseSpreadToken(spYTok, slot.spread_y);
+ParseFloatRangeToken(rngTok, slot.max_range);
+slot.shoot_sound_path = sndTok;
+MobFloatRange trigRange;
+ParseFloatRangeToken(trigTok, trigRange);
+slot.trigger_min_dist = trigRange.min_val;
+slot.trigger_max_dist = trigRange.max_val;
+slot.cooldown_ticks = std::max(1, std::atoi(cdTok.c_str()));
+std::string sumIdTok;
+int sumTrig = 0;
+if (iss >> sumIdTok)
+{
+if (sumIdTok == "none" || sumIdTok == "NONE")
+slot.summon_mob_id = 0;
+else
+slot.summon_mob_id = std::max(0, std::atoi(sumIdTok.c_str()));
+if (iss >> sumTrig)
+slot.summon_trigger = std::clamp(sumTrig, 0, 2);
+}
+current.attacks[idx] = slot;
+}
+}
+}
+else if (key == "on_hit_action")
+{
+std::istringstream iss(val);
+int actId = 0;
+iss >> actId;
+current.on_hit_action.action_id = actId;
+if (actId == 4)
+{
+std::string distTok;
+if (iss >> distTok)
+ParseFloatRangeToken(distTok, current.on_hit_action.retreat_dist);
+}
+}
+}
+CommitMob();
+return !mob_types.empty();
+}
+const MobType* MobManager::GetMobType(int typeId) const
+{
+auto it = mob_types.find(typeId);
+return (it != mob_types.end()) ? &it->second : nullptr;
+}
+void MobManager::BuildPatrolGrid(MobInstance& mob, const MobType& type) const
+{
+mob.patrol_sectors.clear();
+mob.current_sector_idx = -1;
+if (type.max_wander_radius <= 0.0f)
+return;
+constexpr float SECTOR_SIZE = 25.0f;
+int steps = (int)std::ceil(type.max_wander_radius / SECTOR_SIZE);
+if (type.env == MobEnvironment::PLANET && mob.planet_id >= 0 && mob.planet_id < (int)world_planets.size())
+{
+Vector3 up = mob.up;
+Vector3 ref = (std::fabs(up.y) < 0.9f) ? Vector3{ 0.0f, 1.0f, 0.0f } : Vector3{ 1.0f, 0.0f, 0.0f };
+Vector3 tangentX = Vector3Normalize(Vector3CrossProduct(up, ref));
+Vector3 tangentZ = Vector3Normalize(Vector3CrossProduct(tangentX, up));
+for (int ix = -steps; ix <= steps; ++ix)
+{
+for (int iz = -steps; iz <= steps; ++iz)
+{
+float ox = ix * SECTOR_SIZE;
+float oz = iz * SECTOR_SIZE;
+if (ox * ox + oz * oz > type.max_wander_radius * type.max_wander_radius)
+continue;
+Vector3 approxPos = Vector3Add(mob.spawn_pos,
+Vector3Add(Vector3Scale(tangentX, ox), Vector3Scale(tangentZ, oz)));
+Vector3 surfPos, surfNorm;
+SamplePlanetSurface(mob.planet_id, approxPos, surfPos, surfNorm);
+PatrolSector sec;
+sec.center = Vector3Add(surfPos, Vector3Scale(surfNorm, 1.2f));
+sec.time_since_visited = RandFloat(0.0f, 30.0f);
+mob.patrol_sectors.push_back(sec);
+}
+}
+}
+else
+{
+for (int ix = -steps; ix <= steps; ++ix)
+{
+for (int iy = -steps; iy <= steps; ++iy)
+{
+for (int iz = -steps; iz <= steps; ++iz)
+{
+Vector3 offset = { ix * SECTOR_SIZE, iy * SECTOR_SIZE, iz * SECTOR_SIZE };
+if (Vector3Length(offset) > type.max_wander_radius)
+continue;
+Vector3 candidate = Vector3Add(mob.spawn_pos, offset);
+if (IsPointInsideAnyPlanet(candidate, 5.0f))
+continue;
+PatrolSector sec;
+sec.center = candidate;
+sec.time_since_visited = RandFloat(0.0f, 30.0f);
+mob.patrol_sectors.push_back(sec);
+}
+}
+}
+}
+}
+int MobManager::SelectNextPatrolSector(const MobInstance& mob) const
+{
+if (mob.patrol_sectors.empty())
+return -1;
+int bestIdx = -1;
+float bestTime = -1.0f;
+float bestDistSq = 1e30f;
+for (int i = 0; i < (int)mob.patrol_sectors.size(); ++i)
+{
+const PatrolSector& sec = mob.patrol_sectors[i];
+float dSq = Vector3DistanceSqr(mob.pos, sec.center);
+if (sec.time_since_visited > bestTime + 0.001f)
+{
+bestTime = sec.time_since_visited;
+bestDistSq = dSq;
+bestIdx = i;
+}
+else if (std::fabs(sec.time_since_visited - bestTime) <= 0.001f)
+{
+if (dSq < bestDistSq)
+{
+bestDistSq = dSq;
+bestIdx = i;
+}
+}
+}
+return bestIdx;
+}
+uint64_t MobManager::SpawnMob(int typeId, Vector3 worldPos, uint64_t summonerUid, uint64_t forceUid)
+{
+const MobType* type = GetMobType(typeId);
+if (!type || typeId <= 0)
+return 0;
+MobInstance mob;
+if (forceUid > 0)
+{
+mob.uid = forceUid;
+if (forceUid >= next_mob_uid)
+next_mob_uid = forceUid + 1;
+}
+else
+{
+mob.uid = next_mob_uid++;
+}
+mob.type_id = typeId;
+mob.summoner_uid = summonerUid;
+mob.hp = type->max_hp;
+mob.state = (type->base_speed > 0.0f) ? MobAIState::PATROL : MobAIState::IDLE;
+if (type->env == MobEnvironment::PLANET)
+{
+int pIdx = GetPlanetAtWorldPos(worldPos);
+if (pIdx < 0 && !world_planets.empty())
+{
+float bestD = 1e30f;
+for (int i = 0; i < (int)world_planets.size(); ++i)
+{
+float d = Vector3Distance(worldPos, world_planets[i].center);
+if (d < bestD) { bestD = d; pIdx = i; }
+}
+}
+mob.planet_id = pIdx;
+if (pIdx >= 0)
+{
+Vector3 surfPos, surfNorm;
+SamplePlanetSurface(pIdx, worldPos, surfPos, surfNorm);
+mob.up = surfNorm;
+mob.pos = Vector3Add(surfPos, Vector3Scale(surfNorm, 1.2f));
+}
+else
+{
+mob.pos = worldPos;
+mob.up = { 0.0f, 1.0f, 0.0f };
+}
+}
+else
+{
+mob.pos = worldPos;
+mob.up = { 0.0f, 1.0f, 0.0f };
+for (const auto& pl : world_planets)
+{
+Vector3 diff = Vector3Subtract(mob.pos, pl.center);
+float d = Vector3Length(diff);
+float safeR = pl.sea_level_radius + 35.0f;
+if (d < safeR)
+{
+Vector3 dir = (d > 0.01f) ? Vector3Scale(diff, 1.0f / d) : Vector3{ 0.0f, 1.0f, 0.0f };
+mob.pos = Vector3Add(pl.center, Vector3Scale(dir, safeR));
+}
+}
+}
+Vector3 randDir = { RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
+randDir = Vector3Subtract(randDir, Vector3Scale(mob.up, Vector3DotProduct(randDir, mob.up)));
+if (Vector3LengthSqr(randDir) < 0.001f)
+randDir = Vector3CrossProduct(mob.up, Vector3{ 0.0f, 0.0f, 1.0f });
+mob.forward = Vector3Normalize(randDir);
+mob.orientation = BasisToQuaternion(mob.forward, mob.up);
+mob.spawn_pos = mob.pos;
+mob.home_chunk = WorldToChunkCoord(mob.pos);
+BuildPatrolGrid(mob, *type);
+active_mobs.push_back(std::move(mob));
+return active_mobs.back().uid;
+}
+void MobManager::ClearAllMobs()
+{
+active_mobs.clear();
+projectiles.clear();
+floating_texts.clear();
+}
+std::vector<MobInstance> MobManager::ExtractMobsInChunk(GridPos chunkCoord)
+{
+    std::vector<MobInstance> extracted;
+    for (size_t i = 0; i < active_mobs.size(); )
+    {
+        GridPos mobChunk = WorldToChunkCoord(active_mobs[i].pos);
+        if (mobChunk == chunkCoord)
+        {
+            active_mobs[i].home_chunk = mobChunk;
+            extracted.push_back(std::move(active_mobs[i]));
+            active_mobs.erase(active_mobs.begin() + (ptrdiff_t)i);
+        }
+        else
+        {
+            ++i;
+        }
+    }
+    return extracted;
+}
+
+void MobManager::RestoreMobs(const std::vector<MobInstance>& savedMobs)
+{
+for (const auto& saved : savedMobs)
+{
+const MobType* type = GetMobType(saved.type_id);
+if (!type)
+continue;
+// Избегаем дубликатов по UID
+bool exists = false;
+for (const auto& m : active_mobs)
+{
+if (m.uid == saved.uid && saved.uid > 0)
+{
+exists = true;
+break;
+}
+}
+if (exists)
+continue;
+MobInstance restored = saved;
+if (restored.uid == 0)
+restored.uid = next_mob_uid++;
+else if (restored.uid >= next_mob_uid)
+next_mob_uid = restored.uid + 1;
+restored.home_chunk = WorldToChunkCoord(restored.pos);
+restored.has_target = false;
+restored.state = (type->base_speed > 0.0f) ? MobAIState::PATROL : MobAIState::IDLE;
+if (restored.patrol_sectors.empty() && type->max_wander_radius > 0.0f)
+BuildPatrolGrid(restored, *type);
+active_mobs.push_back(std::move(restored));
+}
+}
+size_t MobManager::CountMobsInChunk(GridPos chunkCoord) const
+{
+size_t count = 0;
+for (const auto& m : active_mobs)
+{
+if (WorldToChunkCoord(m.pos) == chunkCoord)
+++count;
+}
+return count;
+}
+int MobManager::CountActiveMinionsOf(uint64_t summonerUid) const
+{
+if (summonerUid == 0)
+return 0;
+int count = 0;
+for (const auto& m : active_mobs)
+{
+if (m.summoner_uid == summonerUid)
+++count;
+}
+return count;
+}
+void MobManager::TrySummonFromAttack(int summonMobId, Vector3 spawnPos, uint64_t summonerUid, int maxActiveMobs, int maxPerSummoner)
+{
+if (summonMobId <= 0)
+return;
+if ((int)active_mobs.size() >= maxActiveMobs)
+return;
+if (summonerUid > 0 && maxPerSummoner > 0 && CountActiveMinionsOf(summonerUid) >= maxPerSummoner)
+return;
+Vector3 jitter = { RandFloat(-3.0f, 3.0f), RandFloat(-1.5f, 1.5f), RandFloat(-3.0f, 3.0f) };
+SpawnMob(summonMobId, Vector3Add(spawnPos, jitter), summonerUid);
+}
+bool MobManager::CheckSphereHitbox(const MobInstance& mob, const MobType& type, Vector3 point, float sphereRadius) const
+{
+if (type.hitbox_type == MobHitboxType::SPHERE)
+{
+float sumR = type.hitbox_radius + sphereRadius;
+return Vector3DistanceSqr(mob.pos, point) <= sumR * sumR;
+}
+Vector3 f = Vector3Normalize(mob.forward);
+Vector3 u = Vector3Normalize(mob.up);
+Vector3 r = Vector3Normalize(Vector3CrossProduct(f, u));
+u = Vector3CrossProduct(r, f);
+Vector3 rel = Vector3Subtract(point, mob.pos);
+float lx = Vector3DotProduct(rel, f);
+float ly = Vector3DotProduct(rel, u);
+float lz = Vector3DotProduct(rel, r);
+Vector3 half = Vector3Scale(type.hitbox_size, 0.5f);
+float cx = std::clamp(lx, -half.x, half.x);
+float cy = std::clamp(ly, -half.y, half.y);
+float cz = std::clamp(lz, -half.z, half.z);
+float dx = lx - cx;
+float dy = ly - cy;
+float dz = lz - cz;
+return (dx * dx + dy * dy + dz * dz) <= (sphereRadius * sphereRadius);
+}
+bool MobManager::CheckSegmentHitbox(const MobInstance& mob, const MobType& type, Vector3 segStart, Vector3 segEnd, float segRadius) const
+{
+Vector3 seg = Vector3Subtract(segEnd, segStart);
+float len = Vector3Length(seg);
+int steps = std::max(1, (int)std::ceil(len / std::max(0.25f, segRadius + 0.5f)));
+for (int i = 0; i <= steps; ++i)
+{
+float t = (float)i / (float)steps;
+Vector3 p = Vector3Lerp(segStart, segEnd, t);
+if (CheckSphereHitbox(mob, type, p, segRadius))
+return true;
+}
+return false;
+}
+bool MobManager::DamageMob(uint64_t mobUid, int incomingDamage, Vector3 hitPos, MobUpdateResult* outResult)
+{
+for (size_t i = 0; i < active_mobs.size(); ++i)
+{
+MobInstance& mob = active_mobs[i];
+if (mob.uid != mobUid)
+continue;
+const MobType* type = GetMobType(mob.type_id);
+if (!type)
+return false;
+if (type->max_hp == 0)
+return true;
+if (incomingDamage < 0)
+{
+int healAmount = -incomingDamage;
+int actualHeal = std::min(healAmount, type->max_hp - mob.hp);
+mob.hp += actualHeal;
+if (actualHeal > 0)
+{
+MobFloatingText ft;
+ft.pos = Vector3Add(hitPos, Vector3Scale(mob.up, 1.5f));
+ft.text = "+" + std::to_string(actualHeal);
+ft.color = GREEN;
+floating_texts.push_back(ft);
+}
+return true;
+}
+int final_dmg = incomingDamage - type->defense;
+if (final_dmg < 0)
+final_dmg = 0;
+mob.hp = std::max(0, mob.hp - final_dmg);
+mob.hit_flash_timer = 0.16f;
+PlayCachedSound(type->hurt_sound_path);
+MobFloatingText ft;
+ft.pos = Vector3Add(hitPos, Vector3Scale(mob.up, 1.5f));
+ft.text = (final_dmg > 0) ? ("-" + std::to_string(final_dmg)) : "БРОНЯ";
+ft.color = (final_dmg > 0) ? ORANGE : SKYBLUE;
+floating_texts.push_back(ft);
+        // При получении урона моб мгновенно агрится на игрока (если игрок не в списке союзников)
+        if (!ContainsId(type->friendly_ids, 0))
+        {
+            mob.has_target = true;
+            mob.target_is_player = true;
+            mob.target_mob_uid = 0;
+            mob.last_known_target_pos = hitPos;
+            mob.memory_timer = std::max(type->chase_memory_time, 5.0f);
+        }
+
+if (mob.hp <= 0)
+{
+if (outResult)
+{
+MobDeathEvent ev;
+ev.mob_uid = mob.uid;
+ev.type_id = mob.type_id;
+ev.pos = mob.pos;
+ev.chunk = WorldToChunkCoord(mob.pos);
+outResult->death_events.push_back(ev);
+}
+active_mobs.erase(active_mobs.begin() + (ptrdiff_t)i);
+}
+return true;
+}
+return false;
+}
+void MobManager::ProcessPlayerLaserShots(std::vector<laser_shot>& playerShots, int shotDamage, MobUpdateResult& outResult)
+{
+if (playerShots.empty() || active_mobs.empty())
+return;
+float dt = GetFrameTime();
+if (dt <= 0.0f) dt = 0.016f;
+for (size_t s = 0; s < playerShots.size(); )
+{
+const laser_shot& shot = playerShots[s];
+Vector3 prevPos = Vector3Subtract(shot.pos, Vector3Scale(shot.dir, shot.speed * dt));
+bool hitAny = false;
+for (size_t m = 0; m < active_mobs.size(); ++m)
+{
+const MobInstance& mob = active_mobs[m];
+const MobType* type = GetMobType(mob.type_id);
+if (!type) continue;
+if (CheckSegmentHitbox(mob, *type, prevPos, shot.pos, 0.35f))
+{
+DamageMob(mob.uid, shotDamage, shot.pos, &outResult);
+hitAny = true;
+break;
+}
+}
+if (hitAny)
+playerShots.erase(playerShots.begin() + (ptrdiff_t)s);
+else
+++s;
+}
+}
+void MobManager::UpdateOrientation(MobInstance& mob, Vector3 desiredForward, Vector3 desiredUp, float dt)
+{
+Vector3 u = Vector3Normalize(desiredUp);
+if (Vector3LengthSqr(u) < 0.001f) u = mob.up;
+mob.up = u;
+Vector3 f = Vector3Subtract(desiredForward, Vector3Scale(u, Vector3DotProduct(desiredForward, u)));
+if (Vector3LengthSqr(f) > 0.0001f)
+{
+f = Vector3Normalize(f);
+float turnRate = std::clamp(dt * 8.0f, 0.0f, 1.0f);
+mob.forward = Vector3Normalize(Vector3Lerp(mob.forward, f, turnRate));
+}
+mob.orientation = BasisToQuaternion(mob.forward, mob.up);
+}
+void MobManager::SnapMobToSurfaceOrSpace(MobInstance& mob, const MobType& type)
+{
+if (type.env == MobEnvironment::PLANET && mob.planet_id >= 0 && mob.planet_id < (int)world_planets.size())
+{
+Vector3 surfPos, surfNorm;
+SamplePlanetSurface(mob.planet_id, mob.pos, surfPos, surfNorm);
+mob.up = surfNorm;
+float hoverHeight = (type.hitbox_type == MobHitboxType::BOX) ? (type.hitbox_size.y * 0.5f) : type.hitbox_radius;
+mob.pos = Vector3Add(surfPos, Vector3Scale(surfNorm, std::max(0.8f, hoverHeight)));
+}
+else if (type.env == MobEnvironment::SPACE)
+{
+for (const auto& pl : world_planets)
+{
+Vector3 diff = Vector3Subtract(mob.pos, pl.center);
+float d = Vector3Length(diff);
+float minR = pl.sea_level_radius + 15.0f;
+if (d < minR)
+{
+Vector3 n = (d > 0.01f) ? Vector3Scale(diff, 1.0f / d) : Vector3{ 0.0f, 1.0f, 0.0f };
+mob.pos = Vector3Add(pl.center, Vector3Scale(n, minR));
+}
+}
+}
+mob.home_chunk = WorldToChunkCoord(mob.pos);
+}
+void MobManager::ExecuteAttack(MobInstance& mob, const MobType& type, int slotIdx, Vector3 aimTargetPos, const MobUpdateContext& ctx)
+{
+if (slotIdx < 0 || slotIdx >= 3)
+return;
+const MobAttackConfig& slot = type.attacks[slotIdx];
+if (!slot.enabled)
+return;
+mob.attack_cooldowns[slotIdx] = slot.GetCooldownSeconds();
+PlayCachedSound(slot.shoot_sound_path);
+Vector3 baseDir = Vector3Subtract(aimTargetPos, mob.pos);
+if (Vector3LengthSqr(baseDir) < 0.0001f)
+baseDir = mob.forward;
+else
+baseDir = Vector3Normalize(baseDir);
+Vector3 f = baseDir;
+Vector3 u = mob.up;
+Vector3 r = Vector3CrossProduct(f, u);
+if (Vector3LengthSqr(r) < 0.0001f)
+r = Vector3CrossProduct(f, Vector3{ 0.0f, 0.0f, 1.0f });
+r = Vector3Normalize(r);
+u = Vector3Normalize(Vector3CrossProduct(r, f));
+int count = std::max(1, slot.projectile_count.Roll());
+for (int i = 0; i < count; ++i)
+{
+float yawRad = slot.spread_x.RollDeg() * DEG2RAD;
+float pitchRad = slot.spread_y.RollDeg() * DEG2RAD;
+Vector3 dirYaw = Vector3RotateByAxisAngle(f, u, yawRad);
+Vector3 dirFinal = Vector3Normalize(Vector3RotateByAxisAngle(dirYaw, r, pitchRad));
+Vector3 spawnPoint = Vector3Add(mob.pos, Vector3Scale(f, 1.2f));
+float rolledRange = std::max(0.0f, slot.max_range.Roll());
+if (slot.summon_mob_id > 0 && slot.summon_trigger == 1)
+{
+TrySummonFromAttack(slot.summon_mob_id, spawnPoint, mob.uid, ctx.max_active_mobs, ctx.max_summoned_per_mob);
+}
+if (rolledRange <= 0.0001f)
+{
+if (slot.summon_mob_id > 0 && slot.summon_trigger == 2)
+{
+TrySummonFromAttack(slot.summon_mob_id, spawnPoint, mob.uid, ctx.max_active_mobs, ctx.max_summoned_per_mob);
+}
+continue;
+}
+MobProjectile proj;
+proj.id = next_proj_uid++;
+proj.owner_mob_uid = mob.uid;
+proj.owner_type_id = mob.type_id;
+proj.attack_slot = slotIdx + 1;
+proj.pos = spawnPoint;
+proj.dir = dirFinal;
+proj.speed = std::max(1.0f, slot.projectile_speed.Roll());
+proj.radius = std::max(0.05f, slot.projectile_radius);
+proj.damage = slot.damage.Roll();
+proj.max_distance = rolledRange;
+proj.traveled_distance = 0.0f;
+proj.summon_mob_id = slot.summon_mob_id;
+proj.summon_trigger = slot.summon_trigger;
+projectiles.push_back(proj);
+}
+}
+void MobManager::UpdateMobAI(MobInstance& mob, const MobType& type, const MobUpdateContext& ctx, MobUpdateResult& outResult)
+{
+float dt = ctx.dt;
+if (mob.hit_flash_timer > 0.0f)
+mob.hit_flash_timer = std::max(0.0f, mob.hit_flash_timer - dt);
+for (int i = 0; i < 3; ++i)
+{
+if (mob.attack_cooldowns[i] > 0.0f)
+mob.attack_cooldowns[i] = std::max(0.0f, mob.attack_cooldowns[i] - dt);
+}
+for (auto& sec : mob.patrol_sectors)
+sec.time_since_visited += dt;
+bool foundFear = false;
+Vector3 fearPos = { 0.0f, 0.0f, 0.0f };
+float bestFearDist = type.sense_fear;
+float distToPlayer = Vector3Distance(mob.pos, ctx.player_pos);
+if (type.sense_fear > 0.0f && ContainsId(type.fear_ids, 0) && distToPlayer <= bestFearDist)
+{
+foundFear = true;
+fearPos = ctx.player_pos;
+bestFearDist = distToPlayer;
+}
+if (type.sense_fear > 0.0f && !type.fear_ids.empty())
+{
+for (const auto& other : active_mobs)
+{
+if (other.uid == mob.uid) continue;
+if (!ContainsId(type.fear_ids, other.type_id)) continue;
+float d = Vector3Distance(mob.pos, other.pos);
+if (d <= bestFearDist)
+{
+foundFear = true;
+fearPos = other.pos;
+bestFearDist = d;
+}
+}
+}
+if (foundFear)
+{
+mob.state = MobAIState::FLEE;
+mob.has_target = false;
+Vector3 away = Vector3Subtract(mob.pos, fearPos);
+if (Vector3LengthSqr(away) < 0.001f) away = mob.forward;
+away = Vector3Normalize(away);
+if (type.run_speed > 0.0f)
+{
+mob.vel = Vector3Scale(away, type.run_speed);
+mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+SnapMobToSurfaceOrSpace(mob, type);
+UpdateOrientation(mob, away, mob.up, dt);
+}
+return;
+}
+bool hasHealAttack = false;
+for (const auto& atk : type.attacks)
+{
+if (atk.enabled && atk.damage.min_val < 0)
+hasHealAttack = true;
+}
+bool foundEnemy = false;
+bool enemyIsPlayer = false;
+uint64_t enemyMobUid = 0;
+Vector3 enemyPos = { 0.0f, 0.0f, 0.0f };
+float bestTargetDist = 1e30f;
+if (type.sense_aggro > 0.0f && ContainsId(type.aggressive_ids, 0) && distToPlayer <= type.sense_aggro)
+{
+foundEnemy = true;
+enemyIsPlayer = true;
+enemyPos = ctx.player_pos;
+bestTargetDist = distToPlayer;
+}
+    for (const auto& other : active_mobs)
+    {
+        // Само-цель (для авто-спавна ульем) выбирается только если поблизости нет реальных врагов (игрока)
+        bool isSelf = (other.uid == mob.uid);
+        if (isSelf && !ContainsId(type.aggressive_ids, type.id))
+            continue;
+
+        float d = isSelf ? (type.sense_aggro * 0.99f) : Vector3Distance(mob.pos, other.pos);
+
+        if (type.sense_aggro > 0.0f && ContainsId(type.aggressive_ids, other.type_id) && d <= type.sense_aggro)
+        {
+            if (d < bestTargetDist)
+            {
+                foundEnemy = true;
+                enemyIsPlayer = false;
+                enemyMobUid = other.uid;
+                enemyPos = other.pos;
+                bestTargetDist = d;
+            }
+        }
+
+else if (hasHealAttack && type.sense_friendly > 0.0f && ContainsId(type.friendly_ids, other.type_id) && d <= type.sense_friendly)
+{
+const MobType* otherType = GetMobType(other.type_id);
+if (otherType && otherType->max_hp > 0 && other.hp < otherType->max_hp && d < bestTargetDist)
+{
+foundEnemy = true;
+enemyIsPlayer = false;
+enemyMobUid = other.uid;
+enemyPos = other.pos;
+bestTargetDist = d;
+}
+}
+}
+if (foundEnemy)
+{
+mob.has_target = true;
+mob.target_is_player = enemyIsPlayer;
+mob.target_mob_uid = enemyMobUid;
+mob.last_known_target_pos = enemyPos;
+mob.memory_timer = type.chase_memory_time;
+}
+else if (mob.has_target)
+{
+if (mob.target_is_player)
+mob.last_known_target_pos = ctx.player_pos;
+else
+{
+bool stillAlive = false;
+for (const auto& other : active_mobs)
+{
+if (other.uid == mob.target_mob_uid)
+{
+mob.last_known_target_pos = other.pos;
+stillAlive = true;
+break;
+}
+}
+if (!stillAlive)
+mob.memory_timer = 0.0f;
+}
+mob.memory_timer -= dt;
+if (mob.memory_timer <= 0.0f)
+{
+mob.has_target = false;
+}
+}
+if (mob.has_target && type.max_wander_radius > 0.0f)
+{
+float targetDistFromSpawn = Vector3Distance(mob.last_known_target_pos, mob.spawn_pos);
+float mobDistFromSpawn = Vector3Distance(mob.pos, mob.spawn_pos);
+if (targetDistFromSpawn > type.max_wander_radius * 1.15f && mobDistFromSpawn >= type.max_wander_radius)
+{
+mob.has_target = false;
+mob.state = MobAIState::RETURN_TO_SPAWN;
+}
+}
+if (mob.state == MobAIState::RETREAT_HIT_AND_RUN && mob.has_target)
+{
+float dist = Vector3Distance(mob.pos, mob.last_known_target_pos);
+if (dist >= mob.hit_and_run_target_dist || type.run_speed <= 0.0f)
+{
+mob.state = MobAIState::CHASE;
+}
+else
+{
+Vector3 away = Vector3Subtract(mob.pos, mob.last_known_target_pos);
+if (Vector3LengthSqr(away) < 0.001f) away = Vector3Scale(mob.forward, -1.0f);
+away = Vector3Normalize(away);
+Vector3 nextPos = Vector3Add(mob.pos, Vector3Scale(away, type.run_speed * dt));
+if (type.max_wander_radius <= 0.0f || Vector3Distance(nextPos, mob.spawn_pos) <= type.max_wander_radius)
+{
+mob.pos = nextPos;
+SnapMobToSurfaceOrSpace(mob, type);
+UpdateOrientation(mob, away, mob.up, dt);
+}
+else
+{
+mob.state = MobAIState::CHASE;
+}
+return;
+}
+}
+if (mob.has_target)
+{
+Vector3 toTarget = Vector3Subtract(mob.last_known_target_pos, mob.pos);
+float distToTarget = Vector3Length(toTarget);
+Vector3 dirToTarget = (distToTarget > 0.001f) ? Vector3Scale(toTarget, 1.0f / distToTarget) : mob.forward;
+UpdateOrientation(mob, dirToTarget, mob.up, dt);
+bool inAnyAttackRange = false;
+for (int s = 0; s < 3; ++s)
+{
+const MobAttackConfig& slot = type.attacks[s];
+if (!slot.enabled) continue;
+if (distToTarget >= slot.trigger_min_dist && distToTarget <= slot.trigger_max_dist)
+{
+inAnyAttackRange = true;
+if (mob.attack_cooldowns[s] <= 0.0f)
+{
+ExecuteAttack(mob, type, s, mob.last_known_target_pos, ctx);
+}
+}
+}
+if (inAnyAttackRange)
+{
+mob.state = MobAIState::ATTACK;
+mob.vel = { 0.0f, 0.0f, 0.0f };
+}
+else
+{
+mob.state = MobAIState::CHASE;
+if (type.run_speed > 0.0f)
+{
+Vector3 step = Vector3Scale(dirToTarget, type.run_speed * dt);
+Vector3 candidatePos = Vector3Add(mob.pos, step);
+if (type.max_wander_radius <= 0.0f || Vector3Distance(candidatePos, mob.spawn_pos) <= type.max_wander_radius)
+{
+mob.vel = Vector3Scale(dirToTarget, type.run_speed);
+mob.pos = candidatePos;
+SnapMobToSurfaceOrSpace(mob, type);
+}
+}
+}
+return;
+}
+if (type.max_wander_radius > 0.0f && Vector3Distance(mob.pos, mob.spawn_pos) > type.max_wander_radius)
+{
+mob.state = MobAIState::RETURN_TO_SPAWN;
+if (type.base_speed > 0.0f)
+{
+Vector3 toSpawn = Vector3Normalize(Vector3Subtract(mob.spawn_pos, mob.pos));
+mob.vel = Vector3Scale(toSpawn, type.run_speed > 0.0f ? type.run_speed : type.base_speed);
+mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+SnapMobToSurfaceOrSpace(mob, type);
+UpdateOrientation(mob, toSpawn, mob.up, dt);
+}
+return;
+}
+if (type.base_speed <= 0.0f)
+{
+mob.state = MobAIState::IDLE;
+mob.vel = { 0.0f, 0.0f, 0.0f };
+return;
+}
+if (type.max_wander_radius > 0.0f && !mob.patrol_sectors.empty())
+{
+mob.state = MobAIState::PATROL;
+if (mob.current_sector_idx < 0 || mob.current_sector_idx >= (int)mob.patrol_sectors.size())
+{
+mob.current_sector_idx = SelectNextPatrolSector(mob);
+if (mob.current_sector_idx >= 0)
+{
+float distToSec = Vector3Distance(mob.pos, mob.patrol_sectors[mob.current_sector_idx].center);
+mob.sector_travel_timer = 0.0f;
+float rawTime = std::round((distToSec / std::max(0.1f, type.base_speed)) * 1.2f);
+mob.sector_max_travel_time = std::max(2.0f, rawTime);
+mob.dwell_timer = 0.0f;
+}
+}
+if (mob.current_sector_idx >= 0)
+{
+PatrolSector& targetSec = mob.patrol_sectors[mob.current_sector_idx];
+float distToCenter = Vector3Distance(mob.pos, targetSec.center);
+if (distToCenter <= 3.5f)
+{
+mob.vel = { 0.0f, 0.0f, 0.0f };
+mob.dwell_timer += dt;
+if (mob.dwell_timer >= 1.0f)
+{
+targetSec.time_since_visited = 0.0f;
+mob.dwell_timer = 0.0f;
+mob.current_sector_idx = -1;
+}
+}
+else
+{
+mob.sector_travel_timer += dt;
+if (mob.sector_travel_timer > mob.sector_max_travel_time)
+{
+targetSec.time_since_visited = 0.0f;
+mob.sector_travel_timer = 0.0f;
+mob.current_sector_idx = -1;
+}
+else
+{
+Vector3 moveDir = Vector3Normalize(Vector3Subtract(targetSec.center, mob.pos));
+mob.vel = Vector3Scale(moveDir, type.base_speed);
+mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+SnapMobToSurfaceOrSpace(mob, type);
+UpdateOrientation(mob, moveDir, mob.up, dt);
+}
+}
+}
+return;
+}
+mob.state = MobAIState::PATROL;
+mob.dwell_timer -= dt;
+if (mob.dwell_timer <= 0.0f)
+{
+mob.dwell_timer = RandFloat(3.0f, 7.0f);
+Vector3 randTurn = { RandFloat(-1.0f, 1.0f), RandFloat(-0.4f, 0.4f), RandFloat(-1.0f, 1.0f) };
+Vector3 newDir = Vector3Normalize(Vector3Add(mob.forward, randTurn));
+UpdateOrientation(mob, newDir, mob.up, 1.0f);
+}
+mob.vel = Vector3Scale(mob.forward, type.base_speed);
+mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+SnapMobToSurfaceOrSpace(mob, type);
+UpdateOrientation(mob, mob.forward, mob.up, dt);
+}
+void MobManager::UpdateProjectiles(const MobUpdateContext& ctx, MobUpdateResult& outResult)
+{
+float dt = ctx.dt;
+for (size_t i = 0; i < projectiles.size(); )
+{
+MobProjectile& proj = projectiles[i];
+float stepDist = proj.speed * dt;
+Vector3 prevPos = proj.pos;
+proj.pos = Vector3Add(proj.pos, Vector3Scale(proj.dir, stepDist));
+proj.traveled_distance += stepDist;
+bool destroyProj = (proj.traveled_distance >= proj.max_distance);
+if (!destroyProj && IsPointInsideAnyPlanet(proj.pos, -0.5f))
+destroyProj = true;
+if (!destroyProj)
+{
+float hitR = ctx.player_radius + proj.radius;
+if (Vector3DistanceSqr(proj.pos, ctx.player_pos) <= hitR * hitR)
+{
+MobDamagePlayerEvent ev;
+ev.attacker_uid = proj.owner_mob_uid;
+ev.attacker_type_id = proj.owner_type_id;
+ev.damage = proj.damage;
+ev.hit_pos = proj.pos;
+outResult.player_damage_events.push_back(ev);
+if (proj.damage > 0)
+{
+for (auto& owner : active_mobs)
+{
+if (owner.uid != proj.owner_mob_uid) continue;
+const MobType* ownerType = GetMobType(owner.type_id);
+if (!ownerType) break;
+int act = ownerType->on_hit_action.action_id;
+if (act >= 1 && act <= 3)
+{
+ExecuteAttack(owner, *ownerType, act - 1, ctx.player_pos, ctx);
+}
+else if (act == 4)
+{
+owner.state = MobAIState::RETREAT_HIT_AND_RUN;
+owner.hit_and_run_target_dist = ownerType->on_hit_action.retreat_dist.Roll();
+}
+break;
+}
+}
+destroyProj = true;
+}
+}
+if (!destroyProj)
+{
+const MobType* ownerType = GetMobType(proj.owner_type_id);
+for (size_t m = 0; m < active_mobs.size(); ++m)
+{
+MobInstance& targetMob = active_mobs[m];
+if (targetMob.uid == proj.owner_mob_uid)
+continue;
+const MobType* targetType = GetMobType(targetMob.type_id);
+if (!targetType)
+continue;
+if (ownerType)
+{
+bool isFriendly = ContainsId(ownerType->friendly_ids, targetMob.type_id);
+if (proj.damage < 0 && !isFriendly) continue;
+if (proj.damage > 0 && isFriendly) continue;
+}
+if (CheckSegmentHitbox(targetMob, *targetType, prevPos, proj.pos, proj.radius))
+{
+uint64_t hitTargetUid = targetMob.uid;
+Vector3 hitTargetPos = targetMob.pos;
+DamageMob(hitTargetUid, proj.damage, proj.pos, &outResult);
+if (proj.damage > 0 && ownerType)
+{
+for (auto& owner : active_mobs)
+{
+if (owner.uid != proj.owner_mob_uid) continue;
+int act = ownerType->on_hit_action.action_id;
+if (act >= 1 && act <= 3)
+{
+ExecuteAttack(owner, *ownerType, act - 1, hitTargetPos, ctx);
+}
+else if (act == 4)
+{
+owner.state = MobAIState::RETREAT_HIT_AND_RUN;
+owner.hit_and_run_target_dist = ownerType->on_hit_action.retreat_dist.Roll();
+}
+break;
+}
+}
+destroyProj = true;
+break;
+}
+}
+}
+if (destroyProj)
+{
+if (proj.summon_mob_id > 0 && proj.summon_trigger == 2)
+{
+TrySummonFromAttack(proj.summon_mob_id, proj.pos, proj.owner_mob_uid, ctx.max_active_mobs, ctx.max_summoned_per_mob);
+}
+projectiles.erase(projectiles.begin() + (ptrdiff_t)i);
+}
+else
+++i;
+}
+}
+void MobManager::UpdateAutoSpawn(const MobUpdateContext& ctx)
+{
+if (!ctx.enable_auto_spawn || type_id_list.empty())
+return;
+if ((int)active_mobs.size() >= ctx.max_active_mobs)
+return;
+auto_spawn_timer -= ctx.dt;
+if (auto_spawn_timer > 0.0f)
+return;
+auto_spawn_timer = 0.8f;
+int playerPlanet = GetPlanetAtWorldPos(ctx.player_pos);
+MobEnvironment targetEnv = (playerPlanet >= 0) ? MobEnvironment::PLANET : MobEnvironment::SPACE;
+std::vector<const MobType*> candidates;
+float totalWeight = 0.0f;
+for (int id : type_id_list)
+{
+const MobType* t = GetMobType(id);
+if (!t || t->env != targetEnv)
+continue;
+if (t->spawn_config.spawn_frequency <= 0.0f)
+continue;
+if (!t->spawn_config.biome_ids.empty() && ctx.current_biome_id >= 0)
+{
+if (!ContainsId(t->spawn_config.biome_ids, ctx.current_biome_id))
+continue;
+}
+candidates.push_back(t);
+totalWeight += t->spawn_config.spawn_frequency;
+}
+if (candidates.empty() || totalWeight <= 0.0f)
+return;
+float roll = RandFloat(0.0f, totalWeight);
+const MobType* chosenType = candidates.back();
+float accum = 0.0f;
+for (const MobType* cand : candidates)
+{
+accum += cand->spawn_config.spawn_frequency;
+if (roll <= accum)
+{
+chosenType = cand;
+break;
+}
+}
+    float simLimit = (ctx.mob_simulation_dist > 0.0f) ? ctx.mob_simulation_dist : ctx.max_render_dist;
+    float minD = std::max(30.0f, ctx.auto_spawn_min_dist);
+    float maxD = std::max(minD + 20.0f, std::min(ctx.auto_spawn_max_dist, simLimit * 0.85f));
+    float dist = RandFloat(minD, maxD);
+
+Vector3 randDir = { RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
+if (Vector3LengthSqr(randDir) < 0.001f) randDir = { 1.0f, 0.0f, 0.0f };
+randDir = Vector3Normalize(randDir);
+Vector3 groupCenter = Vector3Add(ctx.player_pos, Vector3Scale(randDir, dist));
+int groupCount = std::clamp(chosenType->spawn_config.spawn_group_size.Roll(), 1, 5);
+for (int g = 0; g < groupCount; ++g)
+{
+if ((int)active_mobs.size() >= ctx.max_active_mobs)
+break;
+Vector3 offset = { 0.0f, 0.0f, 0.0f };
+if (g > 0)
+{
+float angle = (float)g * (2.0f * PI / (float)groupCount) + RandFloat(-0.35f, 0.35f);
+float spreadR = RandFloat(3.5f, 8.5f);
+offset = { std::cos(angle) * spreadR, RandFloat(-2.0f, 2.0f), std::sin(angle) * spreadR };
+}
+SpawnMob(chosenType->id, Vector3Add(groupCenter, offset), 0);
+}
+}
+MobUpdateResult MobManager::Update(const MobUpdateContext& ctx)
+{
+MobUpdateResult result;
+if (ctx.dt <= 0.0f)
+return result;
+    float simDist = std::max(100.0f, ctx.mob_simulation_dist);
+    float simDistSq = simDist * simDist;
+
+    // Если чанковый стриминг выключен — удаляем мобов за пределами дистанции симуляции / деспавна
+    if (!ctx.use_chunk_streaming)
+    {
+        float effectiveDespawn = std::max(ctx.despawn_radius, simDist * 1.25f);
+        for (size_t i = 0; i < active_mobs.size(); )
+        {
+            if (Vector3Distance(active_mobs[i].pos, ctx.player_pos) > effectiveDespawn)
+                active_mobs.erase(active_mobs.begin() + (ptrdiff_t)i);
+            else
+                ++i;
+        }
+    }
+
+    // Обновление ИИ только для мобов внутри дистанции симуляции (дальние замораживаются до приближения)
+    for (size_t i = 0; i < active_mobs.size(); ++i)
+    {
+        if (Vector3DistanceSqr(active_mobs[i].pos, ctx.player_pos) > simDistSq)
+            continue;
+
+        const MobType* type = GetMobType(active_mobs[i].type_id);
+        if (!type) continue;
+        UpdateMobAI(active_mobs[i], *type, ctx, result);
+    }
+
+// Обновление снарядов
+UpdateProjectiles(ctx, result);
+// Обновление всплывающих индикаторов урона/лечения
+for (size_t i = 0; i < floating_texts.size(); )
+{
+floating_texts[i].timer += ctx.dt;
+floating_texts[i].pos.y += ctx.dt * 1.6f;
+if (floating_texts[i].timer >= floating_texts[i].max_time)
+floating_texts.erase(floating_texts.begin() + (ptrdiff_t)i);
+else
+++i;
+}
+// Автоспавн вокруг игрока (если не переопределено внешним чанковым спавнером)
+UpdateAutoSpawn(ctx);
+return result;
+}
+void MobManager::Draw3D(const Camera3D& cam, float enemyRenderDist) const
+{
+    float renderLimit = std::max(50.0f, enemyRenderDist);
+    float renderLimitSq = renderLimit * renderLimit;
+
+for (const auto& mob : active_mobs)
+{
+const MobType* type = GetMobType(mob.type_id);
+if (!type) continue;
+if (Vector3DistanceSqr(cam.position, mob.pos) > renderLimitSq)
+continue;
+Color tint = (mob.hit_flash_timer > 0.0f && type->max_hp > 0) ? RED : WHITE;
+Model* mdl = nullptr;
+if (!type->model_path.empty() && type->model_path != "none")
+{
+auto it = model_cache.find(type->model_path);
+if (it != model_cache.end() && it->second.meshCount > 0)
+mdl = const_cast<Model*>(&it->second);
+}
+        constexpr float TEMP_VISUAL_SCALE = 5.0f;
+
+        if (mdl)
+        {
+            Vector3 axis = { 0.0f, 1.0f, 0.0f };
+            float angle = 0.0f;
+            QuaternionToAxisAngle(mob.orientation, &axis, &angle);
+            DrawModelEx(*mdl, mob.pos, axis, angle * RAD2DEG, Vector3{ TEMP_VISUAL_SCALE, TEMP_VISUAL_SCALE, TEMP_VISUAL_SCALE }, tint);
+        }
+        else
+        {
+            Color bodyColor = (type->max_hp == 0) ? PURPLE : ((type->env == MobEnvironment::PLANET) ? ORANGE : MAROON);
+            if (mob.hit_flash_timer > 0.0f && type->max_hp > 0)
+                bodyColor = WHITE;
+
+            if (type->hitbox_type == MobHitboxType::SPHERE)
+            {
+                DrawSphere(mob.pos, type->hitbox_radius * TEMP_VISUAL_SCALE, bodyColor);
+                DrawSphereWires(mob.pos, type->hitbox_radius * TEMP_VISUAL_SCALE, 8, 8, BLACK);
+            }
+            else
+            {
+                Vector3 scaledSize = Vector3Scale(type->hitbox_size, TEMP_VISUAL_SCALE);
+                DrawCubeV(mob.pos, scaledSize, bodyColor);
+                DrawCubeWiresV(mob.pos, scaledSize, BLACK);
+            }
+
+            Vector3 nose = Vector3Add(mob.pos, Vector3Scale(mob.forward, 2.2f * TEMP_VISUAL_SCALE));
+            DrawLine3D(mob.pos, nose, YELLOW);
+        }
+    }
+
+    for (const auto& proj : projectiles)
+    {
+        if (Vector3DistanceSqr(cam.position, proj.pos) > renderLimitSq)
+            continue;
+
+        Color pCol = (proj.damage < 0) ? LIME : RED;
+        DrawSphere(proj.pos, proj.radius * 5.0f, pCol);
+    }
+
+}
+void MobManager::DrawHUD(const Camera3D& cam, float maxHudDist) const
+{
+int screenW = GetScreenWidth();
+int screenH = GetScreenHeight();
+for (const auto& mob : active_mobs)
+{
+const MobType* type = GetMobType(mob.type_id);
+if (!type) continue;
+float dist = Vector3Distance(cam.position, mob.pos);
+if (dist > maxHudDist) continue;
+Vector3 toMob = Vector3Subtract(mob.pos, cam.position);
+Vector3 camFwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+if (Vector3DotProduct(toMob, camFwd) <= 0.0f)
+continue;
+float topOffset = (type->hitbox_type == MobHitboxType::BOX) ? (type->hitbox_size.y * 0.65f + 0.8f) : (type->hitbox_radius + 1.0f);
+Vector3 headWorld = Vector3Add(mob.pos, Vector3Scale(mob.up, topOffset));
+Vector2 screenPos = GetWorldToScreen(headWorld, cam);
+if (screenPos.x < -100 || screenPos.x > screenW + 100 || screenPos.y < -100 || screenPos.y > screenH + 100)
+continue;
+int fontSize = 16;
+int textW = MeasureText(type->name.c_str(), fontSize);
+int drawX = (int)screenPos.x - textW / 2;
+int drawY = (int)screenPos.y - 26;
+DrawTextRu(type->name.c_str(), drawX, drawY, fontSize, RAYWHITE);
+if (type->max_hp > 0)
+{
+int barW = 76;
+int barH = 7;
+int barX = (int)screenPos.x - barW / 2;
+int barY = drawY + 18;
+float hpRatio = std::clamp((float)mob.hp / (float)type->max_hp, 0.0f, 1.0f);
+DrawRectangle(barX - 1, barY - 1, barW + 2, barH + 2, BLACK);
+DrawRectangle(barX, barY, (int)(barW * hpRatio), barH, (hpRatio > 0.35f) ? GREEN : RED);
+char hpBuf[32];
+std::snprintf(hpBuf, sizeof(hpBuf), "%d/%d", mob.hp, type->max_hp);
+DrawTextRu(hpBuf, barX, barY + 9, 12, LIGHTGRAY);
+}
+}
+for (const auto& ft : floating_texts)
+{
+Vector3 toFt = Vector3Subtract(ft.pos, cam.position);
+Vector3 camFwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+if (Vector3DotProduct(toFt, camFwd) <= 0.0f)
+continue;
+Vector2 sp = GetWorldToScreen(ft.pos, cam);
+DrawTextRu(ft.text.c_str(), (int)sp.x - 16, (int)sp.y, 18, ft.color);
+}
+}

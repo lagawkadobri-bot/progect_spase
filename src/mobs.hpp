@@ -1,0 +1,334 @@
+#pragma once
+
+#include "core_types.hpp"
+#include <array>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// Forward declaration из player.hpp для работы со снарядами игрока без циклических include
+struct laser_shot;
+
+// Внешняя функция отрисовки кириллицы (определена в ядре/UI проекта)
+extern void DrawTextRu(const char* text, int posX, int posY, int fontSize, Color color);
+
+enum class MobEnvironment : uint8_t
+{
+    SPACE = 0,
+    PLANET = 1
+};
+
+enum class MobHitboxType : uint8_t
+{
+    SPHERE = 0,
+    BOX = 1
+};
+
+enum class MobAIState : uint8_t
+{
+    IDLE = 0,
+    PATROL = 1,
+    CHASE = 2,
+    ATTACK = 3,
+    FLEE = 4,
+    RETREAT_HIT_AND_RUN = 5,
+    RETURN_TO_SPAWN = 6
+};
+
+struct MobIntRange
+{
+    int min_val = 0;
+    int max_val = 0;
+
+    int Roll() const;
+};
+
+struct MobFloatRange
+{
+    float min_val = 0.0f;
+    float max_val = 0.0f;
+
+    float Roll() const;
+};
+
+struct MobSpreadRange
+{
+    float neg_deg = 0.0f; // A -> [-A, +B]
+    float pos_deg = 0.0f; // B -> [-A, +B]
+
+    float RollDeg() const;
+};
+
+// Настройки естественного спавна моба по биомам и группам
+struct MobSpawnConfig
+{
+    std::vector<int> biome_ids;              // До 5 ID биомов; если пусто (none) — спавнится везде
+    float spawn_frequency = 1.0f;            // Вес/шанс спавна (0 = только призыв или ручной спавн)
+    MobIntRange spawn_group_size = { 1, 1 }; // Размер группы от 1 до 5
+};
+
+// Конфигурация слота атаки (включая механику призыва мобов)
+struct MobAttackConfig
+{
+    bool enabled = false;
+    MobIntRange projectile_count = { 1, 1 };
+    float projectile_radius = 0.3f;
+    MobFloatRange projectile_speed = { 50.0f, 50.0f };
+    MobIntRange damage = { 10, 10 }; // < 0 означает лечение цели
+    MobSpreadRange spread_x = { 0.0f, 0.0f }; // Локальный разброс по рысканью (deg)
+    MobSpreadRange spread_y = { 0.0f, 0.0f }; // Локальный разброс по тангажу (deg)
+    MobFloatRange max_range = { 30.0f, 30.0f };
+    std::string shoot_sound_path = "none";
+
+    float trigger_min_dist = 0.0f;
+    float trigger_max_dist = 30.0f;
+    int cooldown_ticks = 10; // В десятых долях секунды (1 = 0.1 сек)
+
+    // Параметры призыва мобов внутри атаки
+    int summon_mob_id = 0;  // 0 или none = не призывает; > 0 = ID моба из mobs.txt
+    int summon_trigger = 0; // 0 = откл, 1 = при выстреле, 2 = при исчезновении/попадании снаряда
+
+    float GetCooldownSeconds() const { return cooldown_ticks * 0.1f; }
+};
+
+using MobAttackSlot = MobAttackConfig;
+
+struct MobOnHitAction
+{
+    int action_id = 0; // 0 = ничего, 1..3 = комбо-атака, 4 = отступить на дистанцию
+    MobFloatRange retreat_dist = { 20.0f, 30.0f };
+};
+
+struct MobType
+{
+    int id = 0; // Строго > 0 (0 зарезервирован за Игроком)
+    std::string name = "Unknown Mob";
+    MobEnvironment env = MobEnvironment::SPACE;
+
+    std::string model_path = "none";
+    std::string hurt_sound_path = "none";
+
+    MobSpawnConfig spawn_config;
+
+    std::vector<int> friendly_ids;   // До 10 ID (0 = игрок)
+    std::vector<int> aggressive_ids; // До 10 ID (0 = игрок)
+    std::vector<int> fear_ids;       // До 10 ID (0 = игрок)
+
+    MobHitboxType hitbox_type = MobHitboxType::SPHERE;
+    float hitbox_radius = 1.5f;
+    Vector3 hitbox_size = { 2.0f, 2.0f, 2.0f }; // Локальный +X всегда вперёд по взгляду
+
+    int max_hp = 100; // 0 = бессмертный
+    int defense = 0;
+
+    float max_wander_radius = 0.0f; // 0 = без привязки к точке спавна
+    float base_speed = 5.0f;
+    float run_speed = 10.0f;
+
+    float sense_friendly = 20.0f;
+    float sense_aggro = 30.0f;
+    float sense_fear = 0.0f;
+    float chase_memory_time = 5.0f;
+
+    std::array<MobAttackConfig, 3> attacks;
+    MobOnHitAction on_hit_action;
+};
+
+struct PatrolSector
+{
+    Vector3 center = { 0.0f, 0.0f, 0.0f };
+    float time_since_visited = 0.0f;
+};
+
+struct MobProjectile
+{
+    uint64_t id = 0;
+    uint64_t owner_mob_uid = 0;
+    int owner_type_id = 0;
+    int attack_slot = 0;
+
+    Vector3 pos = { 0.0f, 0.0f, 0.0f };
+    Vector3 dir = { 1.0f, 0.0f, 0.0f }; // Нормализованный вектор полёта
+    float speed = 50.0f;
+    float radius = 0.3f;
+    int damage = 10; // < 0 = лечение
+    float max_distance = 50.0f;
+    float traveled_distance = 0.0f;
+
+    int summon_mob_id = 0;
+    int summon_trigger = 0;
+};
+
+struct MobFloatingText
+{
+    Vector3 pos = { 0.0f, 0.0f, 0.0f };
+    std::string text;
+    Color color = WHITE;
+    float timer = 0.0f;
+    float max_time = 0.9f;
+};
+
+struct MobInstance
+{
+    uint64_t uid = 0;
+    int type_id = 0;
+    uint64_t summoner_uid = 0; // UID моба-призывателя (0, если заспавнен миром)
+
+    GridPos home_chunk = { 0, 0, 0 }; // Чанк 4x4x4 км, к которому привязан моб
+
+    Vector3 pos = { 0.0f, 0.0f, 0.0f };
+    Vector3 vel = { 0.0f, 0.0f, 0.0f };
+    Vector3 forward = { 1.0f, 0.0f, 0.0f }; // Локальная ось +X (взгляд моба)
+    Vector3 up = { 0.0f, 1.0f, 0.0f };      // Локальная ось +Y (нормаль планеты или верх в космосе)
+    Quaternion orientation = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+    int hp = 100;
+    float hit_flash_timer = 0.0f;
+
+    MobAIState state = MobAIState::IDLE;
+
+    // Привязка к зоне спавна и сетка 25x25м
+    Vector3 spawn_pos = { 0.0f, 0.0f, 0.0f };
+    int planet_id = -1;
+    std::vector<PatrolSector> patrol_sectors;
+    int current_sector_idx = -1;
+    float dwell_timer = 0.0f;
+    float sector_travel_timer = 0.0f;
+    float sector_max_travel_time = 2.0f;
+
+    // Память и цели ИИ
+    bool has_target = false;
+    bool target_is_player = false;
+    uint64_t target_mob_uid = 0;
+    Vector3 last_known_target_pos = { 0.0f, 0.0f, 0.0f };
+    float memory_timer = 0.0f;
+    float sense_timer = 0.0f;
+
+    // Отступление после попадания (on_hit_action == 4)
+    float hit_and_run_target_dist = 0.0f;
+
+    // Кулдауны 3-х слотов атак
+    std::array<float, 3> attack_cooldowns = { 0.0f, 0.0f, 0.0f };
+};
+
+// События взаимодействия с внешним миром (без циклических зависимостей)
+struct MobDamagePlayerEvent
+{
+    uint64_t attacker_uid = 0;
+    int attacker_type_id = 0;
+    int damage = 0; // Положительный = урон, отрицательный = лечение
+    Vector3 hit_pos = { 0.0f, 0.0f, 0.0f };
+};
+
+struct MobDeathEvent
+{
+    uint64_t mob_uid = 0;
+    int type_id = 0;
+    Vector3 pos = { 0.0f, 0.0f, 0.0f };
+    GridPos chunk = { 0, 0, 0 };
+};
+
+struct MobUpdateResult
+{
+    std::vector<MobDamagePlayerEvent> player_damage_events;
+    std::vector<MobDeathEvent> death_events;
+};
+
+struct MobUpdateContext
+{
+    float dt = 0.016f;
+    Vector3 player_pos = { 0.0f, 0.0f, 0.0f };
+    float player_radius = 1.0f;
+    int player_hp = 100;
+    int player_max_hp = 100;
+    int current_biome_id = -1;          // ID текущего биома игрока для фильтрации спавна
+    float mob_simulation_dist = 1200.0f; // Дистанция просчёта ИИ и физики мобов
+    float enemy_render_dist = 800.0f;    // Дистанция отображения врагов/мобов в 3D
+    float max_render_dist = 4000.0f;     // Общая дальность рендера мира (резерв)
+    float despawn_radius = 4000.0f;      // Дистанция деспавна (если use_chunk_streaming == false)
+    float auto_spawn_min_dist = 90.0f;
+    float auto_spawn_max_dist = 450.0f;
+    int max_active_mobs = 48;
+    int max_summoned_per_mob = 6; // Лимит активных миньонов на одного призывателя
+    bool enable_auto_spawn = true;
+    bool use_chunk_streaming = false; // true = спавном и выгрузкой управляет менеджер чанков
+};
+
+class MobManager
+{
+private:
+    std::unordered_map<int, MobType> mob_types;
+    std::vector<int> type_id_list;
+
+    std::vector<MobInstance> active_mobs;
+    std::vector<MobProjectile> projectiles;
+    std::vector<MobFloatingText> floating_texts;
+
+    // Кэш ассетов (модели и звуки загружаются один раз по пути)
+    std::unordered_map<std::string, Model> model_cache;
+    std::unordered_map<std::string, Sound> sound_cache;
+
+    uint64_t next_mob_uid = 1;
+    uint64_t next_proj_uid = 1;
+    float auto_spawn_timer = 0.0f;
+
+    // Внутренние методы загрузки ресурсов
+    Model* GetOrLoadModel(const std::string& path);
+    void PlayCachedSound(const std::string& path);
+
+    // Генерация сетки патрулирования 25x25м
+    void BuildPatrolGrid(MobInstance& mob, const MobType& type) const;
+    int SelectNextPatrolSector(const MobInstance& mob) const;
+
+    // Проверка попадания в хитбокс моба (SPHERE / OBB с +X вперёд)
+    bool CheckSphereHitbox(const MobInstance& mob, const MobType& type, Vector3 point, float sphereRadius) const;
+    bool CheckSegmentHitbox(const MobInstance& mob, const MobType& type, Vector3 segStart, Vector3 segEnd, float segRadius) const;
+
+    // Ориентация и движение
+    void UpdateOrientation(MobInstance& mob, Vector3 desiredForward, Vector3 desiredUp, float dt);
+    void SnapMobToSurfaceOrSpace(MobInstance& mob, const MobType& type);
+
+    // Вспомогательный спавн призванного миньона с проверкой лимитов
+    int CountActiveMinionsOf(uint64_t summonerUid) const;
+    void TrySummonFromAttack(int summonMobId, Vector3 spawnPos, uint64_t summonerUid, int maxActiveMobs, int maxPerSummoner);
+
+    // ИИ, сенсоры и стрельба
+    void UpdateMobAI(MobInstance& mob, const MobType& type, const MobUpdateContext& ctx, MobUpdateResult& outResult);
+    void ExecuteAttack(MobInstance& mob, const MobType& type, int slotIdx, Vector3 aimTargetPos, const MobUpdateContext& ctx);
+    void UpdateProjectiles(const MobUpdateContext& ctx, MobUpdateResult& outResult);
+    void UpdateAutoSpawn(const MobUpdateContext& ctx);
+
+public:
+    MobManager() = default;
+    ~MobManager();
+
+    void Init();
+    void Unload();
+    bool LoadConfig(const std::string& filepath = "mobs.txt");
+
+    size_t GetLoadedMobTypesCount() const { return mob_types.size(); }
+    const MobType* GetMobType(int typeId) const;
+    const std::vector<MobInstance>& GetActiveMobs() const { return active_mobs; }
+    std::vector<MobInstance>& GetActiveMobsMutable() { return active_mobs; }
+
+    // Ручной и системный спавн моба (summonerUid = 0 для обычного спавна, forceUid > 0 при загрузке из сохранения)
+    uint64_t SpawnMob(int typeId, Vector3 worldPos, uint64_t summonerUid = 0, uint64_t forceUid = 0);
+    void ClearAllMobs();
+
+    // API синхронизации с чанками (4x4x4 км)
+    std::vector<MobInstance> ExtractMobsInChunk(GridPos chunkCoord);
+    void RestoreMobs(const std::vector<MobInstance>& savedMobs);
+    size_t CountMobsInChunk(GridPos chunkCoord) const;
+// Нанесение урона мобу (учитывает бессмертие max_hp == 0, броню defense и лечение < 0)
+bool DamageMob(uint64_t mobUid, int incomingDamage, Vector3 hitPos, MobUpdateResult* outResult = nullptr);
+// Проверка попадания лучей/снарядов игрока (vector<laser_shot> из player.hpp) по мобам
+void ProcessPlayerLaserShots(std::vector<laser_shot>& playerShots, int shotDamage, MobUpdateResult& outResult);
+// Основной шаг симуляции
+MobUpdateResult Update(const MobUpdateContext& ctx);
+    // 3D отрисовка моделей/хитбоксов/снарядов с учётом настройки дистанции отображения врагов
+    void Draw3D(const Camera3D& cam, float enemyRenderDist = 800.0f) const;
+    void DrawHUD(const Camera3D& cam, float maxHudDist = 250.0f) const;
+
+};
+extern MobManager mob_manager;

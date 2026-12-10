@@ -1,0 +1,32 @@
+# id  texture_path                        pickup_sound_path             place_sound_path
+# --- Сырье (1..5) ---
+1     assets/items/Уголь.png              assets/sfx/ore_pick.wav       assets/sfx/ore_place.wav
+2     assets/items/Лёд.png                assets/sfx/ice_pick.wav       assets/sfx/ice_place.wav
+3     assets/items/Железная_руда.png      assets/sfx/ore_pick.wav       assets/sfx/ore_place.wav
+4     assets/items/Медная_руда.png        assets/sfx/ore_pick.wav       assets/sfx/ore_place.wav
+5     assets/items/Песок.png              assets/sfx/sand_pick.wav      assets/sfx/sand_place.wav
+
+# --- Металлы и детали (6..12) ---
+6     assets/items/Железный_слиток.png    assets/sfx/metal_pick.wav     assets/sfx/metal_place.wav
+7     assets/items/Медный_слиток.png      assets/sfx/metal_pick.wav     assets/sfx/metal_place.wav
+8     assets/items/Корпус.png             assets/sfx/metal_pick.wav     assets/sfx/metal_place.wav
+9     assets/items/Обшивка.png            assets/sfx/metal_pick.wav     assets/sfx/metal_place.wav
+10    assets/items/Провода.png            assets/sfx/tech_pick.wav      assets/sfx/tech_place.wav
+11    assets/items/Радиатор.png           assets/sfx/metal_pick.wav     assets/sfx/metal_place.wav
+12    assets/items/Чип.png                assets/sfx/tech_pick.wav      assets/sfx/tech_place.wav
+
+# --- Наука (13) ---
+13    assets/items/Научная_колба.png      assets/sfx/glass_pick.wav     assets/sfx/glass_place.wav
+
+# --- Постройки и логистика (14..23) ---
+14    assets/items/Фундамент.png          assets/sfx/build_pick.wav     assets/sfx/build_place.wav
+15    assets/items/Печь.png               assets/sfx/build_pick.wav     assets/sfx/build_place.wav
+16    assets/items/Крафт_завод.png        assets/sfx/build_pick.wav     assets/sfx/build_place.wav
+17    assets/items/Генератор.png          assets/sfx/build_pick.wav     assets/sfx/build_place.wav
+18    assets/items/Бур.png                assets/sfx/build_pick.wav     assets/sfx/build_place.wav
+19    assets/items/Конвейер.png           assets/sfx/build_pick.wav     assets/sfx/build_place.wav
+20    assets/items/Скоростной_конвейер.png assets/sfx/build_pick.wav    assets/sfx/build_place.wav
+21    assets/items/Манипулятор.png        assets/sfx/build_pick.wav     assets/sfx/build_place.wav
+22    assets/items/Стековый_манипулятор.png assets/sfx/build_pick.wav   assets/sfx/build_place.wav
+23    assets/items/ЛЭП.png                assets/sfx/tech_pick.wav      assets/sfx/tech_place.wav
+24    assets/items/Лаборатория.png        assets/sfx/build_pick.wav     assets/sfx/build_place.wav

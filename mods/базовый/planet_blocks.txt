@@ -1,0 +1,2 @@
+# id  base_hp  drop_item_id  drop_count  noise_freq  noise_mult  prevalence  tex_path
+1     10       5             1           1.0         1.0         1.0         assets/planets/silicon_stone.png

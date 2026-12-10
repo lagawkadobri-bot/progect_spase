@@ -1,0 +1,9 @@
+# item_id  speed  sx sy sz  auto_out  power_usage  model_path             recipe_count  [rec_ids...]                  work_sound_path
+# [0] Печь (автовыход 1, тратит 2 Вт, плавит слитки)
+15         4      1  1  1   1         -2           models/smelter.glb     2             0 1                           assets/sfx/smelter_loop.wav
+
+# [1] Крафт-завод (ручной/манипуляторный выход 0, скорость 3 — чуть медленнее игрока, тратит 3 Вт, крафтит все детали и постройки)
+16         3      2  1  2   0         -3           models/assembler.glb   15            2 3 4 5 6 7 8 9 10 11 12 13 15 16 17  assets/sfx/assembler_loop.wav
+
+# [2] Генератор (выход 0, даёт +10 Вт, жжёт Уголь + Лёд по рецепту)
+17         4      2  1  2   0         10           models/generator.glb   1             14                            assets/sfx/generator_loop.wav

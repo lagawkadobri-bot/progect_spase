@@ -1,0 +1,1693 @@
+#include "structurs.hpp"
+#include "planets.hpp"
+#include "mobs.hpp"
+#include "world_env.hpp"
+
+extern MobManager mob_manager;
+std::vector<laser_shot> shots;
+
+struct PlayerAudioBank
+{
+    bool initialized = false;
+    Sound hurt[3] = { {0}, {0}, {0} };
+    Sound hit_soft[3] = { {0}, {0}, {0} };
+    Sound hit_hard[3] = { {0}, {0}, {0} };
+    Sound shoot[3] = { {0}, {0}, {0} };
+    Sound pickup[3] = { {0}, {0}, {0} };
+    Sound drop_snd[3] = { {0}, {0}, {0} };
+    Sound mining_loop = { 0 };
+    Sound overheat_hiss = { 0 };
+};
+
+static PlayerAudioBank player_audio;
+
+static Sound TryLoadSoundSafe(const char* filename)
+{
+    if (!IsAudioDeviceReady()) return Sound{ 0 };
+
+    std::vector<std::string> candidates;
+    if (!active_mod_dir.empty())
+    {
+        candidates.push_back((active_mod_dir / "sounds" / filename).u8string());
+    }
+    candidates.push_back(std::string("sounds/") + filename);
+    candidates.push_back(std::string("../sounds/") + filename);
+    candidates.push_back(std::string("../../sounds/") + filename);
+    candidates.push_back(std::string("assets/sounds/") + filename);
+    candidates.push_back(std::string("../assets/sounds/") + filename);
+
+    for (const std::string& path : candidates)
+    {
+        if (FileExists(path.c_str()))
+        {
+            Sound s = LoadSound(path.c_str());
+            if (s.frameCount > 0) return s;
+        }
+    }
+    return Sound{ 0 };
+}
+
+static void EnsurePlayerAudioLoaded()
+{
+    if (player_audio.initialized) return;
+    if (!IsAudioDeviceReady())
+    {
+        InitAudioDevice();
+    }
+    if (!IsAudioDeviceReady()) return;
+
+    player_audio.initialized = true;
+
+    player_audio.hurt[0] = TryLoadSoundSafe("hurt_1.wav");
+    player_audio.hurt[1] = TryLoadSoundSafe("hurt_2.wav");
+    player_audio.hurt[2] = TryLoadSoundSafe("hurt_3.wav");
+
+    player_audio.hit_soft[0] = TryLoadSoundSafe("hit_soft_1.wav");
+    player_audio.hit_soft[1] = TryLoadSoundSafe("hit_soft_2.wav");
+    player_audio.hit_soft[2] = TryLoadSoundSafe("hit_soft_3.wav");
+
+    player_audio.hit_hard[0] = TryLoadSoundSafe("hit_hard_1.wav");
+    player_audio.hit_hard[1] = TryLoadSoundSafe("hit_hard_2.wav");
+    player_audio.hit_hard[2] = TryLoadSoundSafe("hit_hard_3.wav");
+
+    player_audio.shoot[0] = TryLoadSoundSafe("shoot_1.wav");
+    player_audio.shoot[1] = TryLoadSoundSafe("shoot_2.wav");
+    player_audio.shoot[2] = TryLoadSoundSafe("shoot_3.wav");
+
+    player_audio.pickup[0] = TryLoadSoundSafe("pickup_1.wav");
+    player_audio.pickup[1] = TryLoadSoundSafe("pickup_2.wav");
+    player_audio.pickup[2] = TryLoadSoundSafe("pickup_3.wav");
+
+    player_audio.drop_snd[0] = TryLoadSoundSafe("drop_1.wav");
+    player_audio.drop_snd[1] = TryLoadSoundSafe("drop_2.wav");
+    player_audio.drop_snd[2] = TryLoadSoundSafe("drop_3.wav");
+
+    player_audio.mining_loop = TryLoadSoundSafe("mining_loop.wav");
+    player_audio.overheat_hiss = TryLoadSoundSafe("overheat_hiss.wav");
+}
+
+void PlayDropPickupSound()
+{
+    EnsurePlayerAudioLoaded();
+    int validIndices[3];
+    int validCount = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        if (player_audio.pickup[i].frameCount > 0) validIndices[validCount++] = i;
+    }
+    if (validCount > 0)
+    {
+        PlaySound(player_audio.pickup[validIndices[GetRandomValue(0, validCount - 1)]]);
+    }
+}
+
+void PlayDropThrowSound()
+{
+    EnsurePlayerAudioLoaded();
+    int validIndices[3];
+    int validCount = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        if (player_audio.drop_snd[i].frameCount > 0) validIndices[validCount++] = i;
+    }
+    if (validCount > 0)
+    {
+        PlaySound(player_audio.drop_snd[validIndices[GetRandomValue(0, validCount - 1)]]);
+    }
+}
+
+
+static void PlayRandomSoundFrom3(Sound (&arr)[3])
+{
+    EnsurePlayerAudioLoaded();
+    int validIndices[3];
+    int validCount = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        if (arr[i].frameCount > 0)
+        {
+            validIndices[validCount++] = i;
+        }
+    }
+    if (validCount > 0)
+    {
+        int pick = validIndices[GetRandomValue(0, validCount - 1)];
+        PlaySound(arr[pick]);
+    }
+}
+
+// Вспомогательная функция: поворачивает и растягивает 3D-модель (laser.glb) между двумя точками
+static void DrawLaserModelBeam(Model model, Vector3 start, Vector3 end, float thickness, Color tint)
+{
+    Vector3 diff = Vector3Subtract(end, start);
+    float length = Vector3Length(diff);
+    if (length <= 0.01f) return;
+
+    Vector3 dir = Vector3Scale(diff, 1.0f / length);
+    Vector3 midPoint = Vector3Lerp(start, end, 0.5f);
+
+    Vector3 modelAxis = { 0.0f, 1.0f, 0.0f }; 
+    Vector3 scale = { thickness, length, thickness };
+
+    BoundingBox box = GetModelBoundingBox(model);
+    Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
+
+    Matrix matCenter = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
+    Quaternion q = QuaternionFromVector3ToVector3(modelAxis, dir);
+    Matrix matRot = QuaternionToMatrix(q);
+    Matrix matScale = MatrixScale(scale.x, scale.y, scale.z);
+    Matrix matTrans = MatrixTranslate(midPoint.x, midPoint.y, midPoint.z);
+
+    model.transform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matCenter, matScale), matRot), matTrans);
+
+    DrawModel(model, { 0.0f, 0.0f, 0.0f }, 1.0f, tint);
+}
+
+void gg::reset_physics()
+{
+    data.speed_enertion = { 0.0f, 0.0f, 0.0f };
+    data.roll_velocity = 0.0f;
+    data.psi = 0.0f;
+    data.energy_timer = 0.0f;
+    data.heat_idle_timer = 0.0f;
+    data.shoot_wait_ticks = 0;
+    data.mine_wait_ticks = 0.0f;
+    data.mining_heat_ticks = 0;
+    data.scan_timer = 0.0f;
+    data.is_scanning = false;
+    data.camera.fovy = 90.0f;
+    data.mouse_position = GetMousePosition();
+    damage_vignette_alpha = 0.0f;
+    last_tracked_hp = data.hp;
+    visor_cracks.clear();
+    soft_hit_sound_cooldown = 0.0f;
+    overheat_damage_triggered = false;
+    if (is_mining_sound_active && player_audio.mining_loop.frameCount > 0)
+    {
+        StopSound(player_audio.mining_loop);
+    }
+    if (player_audio.overheat_hiss.frameCount > 0 && IsSoundPlaying(player_audio.overheat_hiss))
+    {
+        StopSound(player_audio.overheat_hiss);
+    }
+    is_mining_sound_active = false;
+    shots.clear();
+}
+
+void gg::UpdateDamageAndCracks(int prevHp)
+{
+    const int maxHp = (max_hp > 0) ? max_hp : 200;
+    int curHp = std::clamp(data.hp, 0, maxHp);
+
+    if (curHp < prevHp)
+    {
+        damage_vignette_alpha = 1.0f;
+        PlayRandomSoundFrom3(player_audio.hurt);
+    }
+
+    // Пороги каждые 15% потерянного HP от max_hp: 85%, 70%, 55%, 40%, 25%, 10%
+    static const int pctThresholds[6] = { 85, 70, 55, 40, 25, 10 };
+
+    // Удаляем сколы, порог которых восстановлен лечением
+    for (int i = (int)visor_cracks.size() - 1; i >= 0; i--)
+    {
+        if (curHp > visor_cracks[i].threshold_hp)
+        {
+            visor_cracks.erase(visor_cracks.begin() + i);
+        }
+    }
+
+    // Добавляем новые сколы при пересечении порогов вниз
+    for (int t = 0; t < 6; t++)
+    {
+        int thr = (maxHp * pctThresholds[t]) / 100;
+        if (curHp <= thr)
+        {
+            bool exists = false;
+            for (const auto& c : visor_cracks)
+            {
+                if (c.threshold_hp == thr) { exists = true; break; }
+            }
+            if (!exists)
+            {
+                VisorCrack vc;
+                vc.threshold_hp = thr;
+                vc.variant = GetRandomValue(0, 2);
+
+                // Генерируем точку с отступом от самого центра прицела (0.36..0.64)
+                for (int attempt = 0; attempt < 16; attempt++)
+                {
+                    float nx = (float)GetRandomValue(80, 920) / 1000.0f;
+                    float ny = (float)GetRandomValue(80, 920) / 1000.0f;
+                    float dx = nx - 0.5f;
+                    float dy = ny - 0.5f;
+                    if ((dx * dx + dy * dy) > (0.16f * 0.16f))
+                    {
+                        vc.norm_x = nx;
+                        vc.norm_y = ny;
+                        break;
+                    }
+                }
+                vc.rotation = (float)GetRandomValue(0, 359);
+                vc.scale = (float)GetRandomValue(85, 130) / 100.0f;
+                visor_cracks.push_back(vc);
+            }
+        }
+    }
+
+    last_tracked_hp = curHp;
+}
+
+gg::gg(float x, float y, float z)
+{
+    max_hp = 200;
+    cannon_damage = 7;
+    data.hp = max_hp;
+    reset_physics();
+
+    data.camera.position = { x, y, z };
+    data.camera.target = { x, y, z + 1.0f }; 
+    data.camera.up = { 0.0f, 1.0f, 0.0f };   
+    data.camera.fovy = 90.0f;                 
+    data.camera.projection = CAMERA_PERSPECTIVE;
+
+    data.view_dir = { 0.0f, 0.0f, 1.0f };
+    data.xyz = { x, y, z };
+}
+
+void gg::apply_mob_events(const MobUpdateResult& mobRes)
+{
+    const int playerMaxHp = (max_hp > 0) ? max_hp : 200;
+    int prevHp = data.hp;
+
+    for (const MobDamagePlayerEvent& ev : mobRes.player_damage_events)
+    {
+        if (ev.damage > 0)
+        {
+            data.hp -= ev.damage;
+            if (data.hp < 0) data.hp = 0;
+        }
+        else if (ev.damage < 0)
+        {
+            data.hp -= ev.damage; // вычитание отрицательного числа увеличивает HP
+            if (data.hp > playerMaxHp) data.hp = playerMaxHp;
+        }
+    }
+
+    if (data.hp != prevHp || data.hp != last_tracked_hp)
+    {
+        UpdateDamageAndCracks(prevHp);
+    }
+}
+
+
+// Стрельба боевыми снарядами на ПКМ (с проверкой попадания по всем 4 шардам)
+void gg::shoot()
+{
+    float dt = GetFrameTime();
+
+    if (!IsActionDown(ACT_SHOOT) && !IsActionDown(ACT_MINE))
+    {
+        data.heat_idle_timer += dt;
+    }
+
+    if (IsActionDown(ACT_SHOOT) && !data.energy_locked && data.energy >= 3 && data.shoot_wait_ticks <= 0)
+    {
+        data.energy -= 3;
+        if (data.energy <= 10) data.energy_locked = true;
+        if (data.energy < 5) data.low_speed_mode = true;
+
+        data.shoot_wait_ticks = 1 + data.weapon_heat;
+
+        if (data.weapon_heat < 15)
+        {
+            data.weapon_heat++;
+        }
+        data.heat_idle_timer = 0.0f;
+
+        Vector3 forward = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
+        Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, data.camera.up));
+        Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
+
+        Vector3 muzzlePos = Vector3Add(data.camera.position, Vector3Scale(forward, 0.35f));
+        muzzlePos = Vector3Add(muzzlePos, Vector3Scale(right, 0.45f));
+        muzzlePos = Vector3Add(muzzlePos, Vector3Scale(up, -0.18f));
+
+        Vector3 aimTarget = Vector3Add(data.camera.position, Vector3Scale(forward, 100.0f));
+        Vector3 shotDir = Vector3Normalize(Vector3Subtract(aimTarget, muzzlePos));
+
+        shots.push_back({ muzzlePos, shotDir, 0.0f, 180.0f });
+        PlayRandomSoundFrom3(player_audio.shoot);
+    }
+
+    for (int i = (int)shots.size() - 1; i >= 0; i--)
+    {
+        float step = shots[i].speed * dt;
+        shots[i].pos = Vector3Add(shots[i].pos, Vector3Scale(shots[i].dir, step));
+        shots[i].dist_traveled += step;
+    }
+
+    if (!shots.empty())
+    {
+        MobUpdateResult mobRes;
+        int weaponDamage = (cannon_damage > 0) ? cannon_damage : 7;
+        mob_manager.ProcessPlayerLaserShots(shots, weaponDamage, mobRes);
+        apply_mob_events(mobRes);
+    }
+
+    for (int i = (int)shots.size() - 1; i >= 0; i--)
+    {
+        Vector3 sPos = shots[i].pos;
+        bool hitMeteor = false;
+
+        for (int s = 0; s < NUM_SHARDS && !hitMeteor; s++)
+        {
+            const auto& mList = shards[s].meteors;
+            for (size_t m = 0; m < mList.size(); m++)
+            {
+                const meteor& met = mList[m];
+                if (met.radius == 0 || met.hp == 0) continue;
+
+                float r = (float)met.radius * (float)radius_m;
+                Vector3 mPos = met.spawn_grid.toWorld();
+
+                // 1. Сверхбыстрое отсечение по осям (AABB) без квадратных корней
+                float dx = sPos.x - mPos.x;
+                if (std::fabs(dx) > r) continue;
+
+                float dy = sPos.y - mPos.y;
+                if (std::fabs(dy) > r) continue;
+
+                float dz = sPos.z - mPos.z;
+                if (std::fabs(dz) > r) continue;
+
+                // 2. Проверка попадания через квадрат расстояния (без sqrtf)
+                if ((dx * dx + dy * dy + dz * dz) <= (r * r))
+                {
+                    hitMeteor = true;
+                    break;
+                }
+            }
+        }
+
+        if (shots[i].dist_traveled >= 100.0f || hitMeteor)
+        {
+            shots[i] = shots.back();
+            shots.pop_back();
+        }
+    }
+}
+
+void gg::move() 
+{
+    float frameDt = GetFrameTime();
+    if (std::isnan(frameDt) || std::isinf(frameDt) || frameDt < 0.0f) frameDt = 0.0f;
+    float safeFrameDt = std::min(frameDt, 0.05f);
+
+    if (soft_hit_sound_cooldown > 0.0f)
+    {
+        soft_hit_sound_cooldown = std::max(0.0f, soft_hit_sound_cooldown - safeFrameDt);
+    }
+    if (damage_vignette_alpha > 0.0f)
+    {
+        damage_vignette_alpha = std::max(0.0f, damage_vignette_alpha - (safeFrameDt / 0.65f));
+    }
+    if (data.hp != last_tracked_hp)
+    {
+        UpdateDamageAndCracks(last_tracked_hp);
+    }
+
+    if (data.move_mod == false)
+    {
+        float safeDt = safeFrameDt;
+
+        // Защита от NaN / Inf в позиции и скорости до расчётов
+        if (std::isnan(data.xyz.x) || std::isnan(data.xyz.y) || std::isnan(data.xyz.z) ||
+            std::isinf(data.xyz.x) || std::isinf(data.xyz.y) || std::isinf(data.xyz.z))
+        {
+            data.xyz = { 0.0f, 2.0f, 0.0f };
+            data.speed_enertion = { 0.0f, 0.0f, 0.0f };
+        }
+        if (std::isnan(data.speed_enertion.x) || std::isnan(data.speed_enertion.y) || std::isnan(data.speed_enertion.z) ||
+            std::isinf(data.speed_enertion.x) || std::isinf(data.speed_enertion.y) || std::isinf(data.speed_enertion.z))
+        {
+            data.speed_enertion = { 0.0f, 0.0f, 0.0f };
+        }
+
+        // 1. ПОВОРОТ КАМЕРЫ МЫШЬЮ
+        Vector2 current_mouse = GetMousePosition();
+        float deltaX = current_mouse.x - data.mouse_position.x;
+        float deltaY = current_mouse.y - data.mouse_position.y;
+        data.mouse_position = current_mouse; 
+
+        // Отсекаем аномальный скачок курсора на первом кадре после спавна/разблокировки
+        if (std::fabs(deltaX) > 300.0f || std::fabs(deltaY) > 300.0f)
+        {
+            deltaX = 0.0f;
+            deltaY = 0.0f;
+        }
+
+        float sensitivity = 0.003f;
+        float invSignX = game_settings.invert_x ? -1.0f : 1.0f;
+        float invSignY = game_settings.invert_y ? -1.0f : 1.0f;
+
+        Vector3 forward = (Vector3LengthSqr(data.view_dir) > 0.0001f) ? Vector3Normalize(data.view_dir) : Vector3{ 0.0f, 0.0f, 1.0f };
+        Vector3 camUp = (Vector3LengthSqr(data.camera.up) > 0.0001f) ? Vector3Normalize(data.camera.up) : Vector3{ 0.0f, 1.0f, 0.0f };
+        Vector3 crossRight = Vector3CrossProduct(forward, camUp);
+        Vector3 right = (Vector3LengthSqr(crossRight) > 0.0001f) ? Vector3Normalize(crossRight) : Vector3{ 1.0f, 0.0f, 0.0f };
+        Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
+
+        Quaternion q_yaw = QuaternionFromAxisAngle(up, -deltaX * sensitivity * invSignX);
+        Quaternion q_pitch = QuaternionFromAxisAngle(right, -deltaY * sensitivity * invSignY);
+        Quaternion q_mouse = QuaternionMultiply(q_yaw, q_pitch);
+        data.view_dir = Vector3Normalize(Vector3RotateByQuaternion(forward, q_mouse));
+
+        float mouse_roll_force = 0.005f; 
+        data.roll_velocity -= deltaX * mouse_roll_force / 10.0f;
+        data.roll_velocity += (0.0f - data.psi) * 0.05f; 
+        data.roll_velocity *= 0.85f; 
+        data.roll_velocity = Clamp(data.roll_velocity, -0.25f, 0.25f);
+        data.psi += data.roll_velocity;
+
+        Quaternion q_roll = QuaternionFromAxisAngle(data.view_dir, data.roll_velocity);
+        data.camera.up = Vector3Normalize(Vector3RotateByQuaternion(up, q_roll));
+
+        // 2. ИНЕРЦИОННОЕ УСКОРЕНИЕ И ТОРМОЖЕНИЕ
+        Vector3 wishDir = { 0.0f, 0.0f, 0.0f };
+        if (IsActionDown(ACT_MOVE_FWD))   wishDir = Vector3Add(wishDir, data.view_dir);
+        if (IsActionDown(ACT_MOVE_BACK))  wishDir = Vector3Subtract(wishDir, data.view_dir);
+        if (IsActionDown(ACT_MOVE_LEFT))  wishDir = Vector3Subtract(wishDir, right);
+        if (IsActionDown(ACT_MOVE_RIGHT)) wishDir = Vector3Add(wishDir, right);
+
+        bool isMoving = (Vector3LengthSqr(wishDir) > 0.001f);
+        bool wantsSprint = IsActionDown(ACT_SPRINT);
+        bool isSprinting = isMoving && wantsSprint && !data.energy_locked;
+
+        float dtScale = safeDt * 60.0f;
+        if (dtScale > 2.0f) dtScale = 2.0f;
+
+        bool inPlanetOrbit = (GetPlanetAtWorldPos(data.xyz) != -1);
+        float orbitSpeedDiv = inPlanetOrbit ? 2.0f : 1.0f;
+
+        if (isMoving)
+        {
+            wishDir = Vector3Normalize(wishDir);
+
+            float accel = (isSprinting ? 0.45f : 0.2f) / orbitSpeedDiv;
+            float maxTargetSpeed = (isSprinting ? 14.0f : 7.0f) / orbitSpeedDiv;
+            if (data.low_speed_mode) maxTargetSpeed = 3.5f / orbitSpeedDiv;
+
+            data.speed_enertion = Vector3Add(data.speed_enertion, Vector3Scale(wishDir, accel * dtScale));
+
+            float curSpeed = Vector3Length(data.speed_enertion);
+            if (curSpeed > maxTargetSpeed && curSpeed > 0.0001f)
+            {
+                float drop = 0.25f * dtScale;
+                float newSpeed = curSpeed - drop;
+                if (newSpeed < maxTargetSpeed) newSpeed = maxTargetSpeed;
+                data.speed_enertion = Vector3Scale(data.speed_enertion, newSpeed / curSpeed);
+            }
+        }
+        else
+        {
+            float curSpeed = Vector3Length(data.speed_enertion);
+            if (curSpeed > 0.001f)
+            {
+                float decel = (curSpeed > 2.0f) ? 0.5f : 0.3f;
+                float newSpeed = curSpeed - (decel * dtScale);
+                if (newSpeed <= 0.0f)
+                {
+                    data.speed_enertion = { 0.0f, 0.0f, 0.0f };
+                }
+                else
+                {
+                    data.speed_enertion = Vector3Scale(data.speed_enertion, newSpeed / curSpeed);
+                }
+            }
+        }
+
+        // Жесткий потолок скорости до применения перемещения
+        const float maxAllowedSpeed = 18.0f / orbitSpeedDiv;
+        float speedBeforeMove = Vector3Length(data.speed_enertion);
+        if (std::isnan(speedBeforeMove) || std::isinf(speedBeforeMove))
+        {
+            data.speed_enertion = { 0.0f, 0.0f, 0.0f };
+        }
+        else if (speedBeforeMove > maxAllowedSpeed)
+        {
+            data.speed_enertion = Vector3Scale(data.speed_enertion, maxAllowedSpeed / speedBeforeMove);
+        }
+
+        Vector3 nextPos = Vector3Add(data.xyz, Vector3Scale(data.speed_enertion, dtScale));
+        if (std::isnan(nextPos.x) || std::isnan(nextPos.y) || std::isnan(nextPos.z) ||
+            std::isinf(nextPos.x) || std::isinf(nextPos.y) || std::isinf(nextPos.z))
+        {
+            data.speed_enertion = { 0.0f, 0.0f, 0.0f };
+        }
+        else
+        {
+            data.xyz = nextPos;
+        }
+
+        // 3. ОПТИМИЗИРОВАННАЯ ПРОВЕРКА СТОЛКНОВЕНИЙ ПО ВСЕМ 4 ШАРДАМ
+        const float playerRadius = 1.5f;
+        bool hardHitOccurred = false;
+        bool softHitOccurred = false;
+
+        for (int s = 0; s < NUM_SHARDS; s++)
+        {
+            const auto& mList = shards[s].meteors;
+            for (size_t i = 0; i < mList.size(); i++)
+            {
+                const meteor& met = mList[i];
+                if (met.radius == 0 || met.hp == 0) continue;
+
+                Vector3 mPos = met.spawn_grid.toWorld();
+                float hitRadius = ((float)met.radius * radius_m) + playerRadius;
+
+                float dx = data.xyz.x - mPos.x;
+                if (std::fabs(dx) >= hitRadius) continue;
+
+                float dy = data.xyz.y - mPos.y;
+                if (std::fabs(dy) >= hitRadius) continue;
+
+                float dz = data.xyz.z - mPos.z;
+                if (std::fabs(dz) >= hitRadius) continue;
+
+                float distSq = dx * dx + dy * dy + dz * dz;
+                if (distSq < (hitRadius * hitRadius))
+                {
+                    float dist = std::sqrt(distSq);
+                    Vector3 pushNormal = (dist > 0.0001f)
+                        ? Vector3{ dx / dist, dy / dist, dz / dist }
+                        : Vector3{ 0.0f, 1.0f, 0.0f };
+
+                    float penetration = hitRadius - dist;
+                    if (penetration < 0.0f) penetration = 0.0f;
+
+                    data.xyz = Vector3Add(mPos, Vector3Scale(pushNormal, hitRadius + 0.05f));
+
+                    float impactSpeed = Vector3Length(data.speed_enertion);
+                    if (impactSpeed > 8.5f)
+                    {
+                        int damage = (int)((impactSpeed - 8.5f) * 5.0f);
+                        if (damage < 1) damage = 1;
+                        data.hp = (data.hp > damage) ? (data.hp - damage) : 0;
+                        hardHitOccurred = true;
+                    }
+                    else if (impactSpeed > 0.35f)
+                    {
+                        softHitOccurred = true;
+                    }
+
+                    float bounceForce = 0.8f + (penetration * 0.6f) + (impactSpeed * 0.4f);
+                    if (bounceForce > 8.0f) bounceForce = 8.0f;
+                    data.speed_enertion = Vector3Scale(pushNormal, bounceForce);
+                }
+            }
+        }
+
+        // 4. ЕДИНАЯ ПРОВЕРКА СТОЛКНОВЕНИЙ КОРАБЛЯ СО ВСЕМИ ПОСТРОЙКАМИ ПЛАТФОРМ
+        Vector3 posBeforeBlocks = data.xyz;
+        float speedBeforeBlocks = Vector3Length(data.speed_enertion);
+        int hpBeforeBlocks = data.hp;
+        int currentHp = data.hp;
+        resolve_blocks_collision(data.xyz, data.speed_enertion, currentHp, playerRadius);
+        data.hp = (int)Clamp((float)currentHp, 0.0f, (float)max_hp);
+
+
+        if (data.hp < hpBeforeBlocks)
+        {
+            hardHitOccurred = true;
+        }
+        else if (Vector3DistanceSqr(posBeforeBlocks, data.xyz) > 0.0004f && speedBeforeBlocks > 0.35f)
+        {
+            softHitOccurred = true;
+        }
+
+        if (hardHitOccurred)
+        {
+            PlayRandomSoundFrom3(player_audio.hit_hard);
+        }
+        else if (softHitOccurred && soft_hit_sound_cooldown <= 0.0f)
+        {
+            PlayRandomSoundFrom3(player_audio.hit_soft);
+            soft_hit_sound_cooldown = 0.25f;
+        }
+
+        if (data.hp != last_tracked_hp)
+        {
+            UpdateDamageAndCracks(last_tracked_hp);
+        }
+
+        // Финальная страховка после коллизий с постройками и гравитацией
+        float finalSpeed = Vector3Length(data.speed_enertion);
+        if (std::isnan(finalSpeed) || std::isinf(finalSpeed) ||
+            std::isnan(data.xyz.x) || std::isnan(data.xyz.y) || std::isnan(data.xyz.z) ||
+            std::isinf(data.xyz.x) || std::isinf(data.xyz.y) || std::isinf(data.xyz.z))
+        {
+            data.speed_enertion = { 0.0f, 0.0f, 0.0f };
+            finalSpeed = 0.0f;
+        }
+        else if (finalSpeed > maxAllowedSpeed)
+        {
+            data.speed_enertion = Vector3Scale(data.speed_enertion, maxAllowedSpeed / finalSpeed);
+            finalSpeed = maxAllowedSpeed;
+        }
+
+        // 5. ДИНАМИЧЕСКИЙ FOV КАМЕРЫ (+20° НА МАКС. СКОРОСТИ) И ОБНОВЛЕНИЕ КАМЕРЫ
+        const float baseFov = 90.0f;
+        float maxVisualSpeed = 14.0f / orbitSpeedDiv;
+        float speedRatio = (maxVisualSpeed > 0.01f) ? Clamp(finalSpeed / maxVisualSpeed, 0.0f, 1.0f) : 0.0f;
+        float targetFov = baseFov + 20.0f * speedRatio;
+        data.camera.fovy = Lerp(data.camera.fovy, targetFov, Clamp(safeDt * 8.0f, 0.0f, 1.0f));
+
+        data.camera.position = data.xyz;
+        data.camera.target = Vector3Add(data.camera.position, data.view_dir);
+    }
+}
+// Добыча метеоров строго в чанке игрока с синхронизацией плоского списка шарда при изменении
+void gg::mine()
+{
+    bool anyMenuOpen = data.open || data.move_mod || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map;
+    bool miningActive = !anyMenuOpen && IsActionDown(ACT_MINE) && !data.energy_locked && data.energy > 0;
+
+    EnsurePlayerAudioLoaded();
+    if (miningActive)
+    {
+        if (player_audio.mining_loop.frameCount > 0 && !IsSoundPlaying(player_audio.mining_loop))
+        {
+            PlaySound(player_audio.mining_loop);
+        }
+        is_mining_sound_active = true;
+    }
+    else if (is_mining_sound_active)
+    {
+        if (player_audio.mining_loop.frameCount > 0 && IsSoundPlaying(player_audio.mining_loop))
+        {
+            StopSound(player_audio.mining_loop);
+        }
+        is_mining_sound_active = false;
+    }
+
+    if (TryMinePlanetBlock(data.camera, data, inv)) return;
+
+    if (miningActive && data.mine_wait_ticks <= 0.0f)
+    {
+        data.mine_wait_ticks = 1.0f + (data.weapon_heat * 0.2f);
+
+        Ray ray;
+        ray.position = data.camera.position;
+        ray.direction = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
+
+        GridPos baseChunk = WorldToChunkCoord(data.xyz);
+
+        int bestShardIdx = -1;
+        GridPos bestChunkCoord = { 0, 0, 0 };
+        size_t bestMeteorIdx = 0;
+        float closestDist = 100.0f;
+        RayCollision bestHit = { 0 };
+        bool foundHit = false;
+
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            for (int dy = -1; dy <= 1; dy++)
+            {
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    GridPos checkChunk = { baseChunk.x + dx, baseChunk.y + dy, baseChunk.z + dz };
+                    int shardIdx = GetShardIndexForChunk(checkChunk);
+
+                    auto chunkIt = shards[shardIdx].chunks.find(checkChunk);
+                    if (chunkIt == shards[shardIdx].chunks.end()) continue;
+
+                    const auto& chunkMeteors = chunkIt->second.meteors;
+                    for (size_t i = 0; i < chunkMeteors.size(); i++)
+                    {
+                        const meteor& m = chunkMeteors[i];
+                        if (m.hp == 0 || m.radius == 0) continue;
+
+                        Vector3 mPos = m.spawn_grid.toWorld();
+                        float mRad = (float)m.radius * radius_m;
+                        RayCollision hit = GetRayCollisionSphere(ray, mPos, mRad);
+                        if (hit.hit && hit.distance <= closestDist)
+                        {
+                            Vector3 to_target = Vector3Subtract(hit.point, data.camera.position);
+                            float direction_check = Vector3DotProduct(ray.direction, to_target);
+                            if (direction_check > 0.0f)
+                            {
+                                closestDist = hit.distance;
+                                bestShardIdx = shardIdx;
+                                bestChunkCoord = checkChunk;
+                                bestMeteorIdx = i;
+                                bestHit = hit;
+                                foundHit = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (foundHit && bestShardIdx != -1)
+        {
+            auto chunkIt = shards[bestShardIdx].chunks.find(bestChunkCoord);
+            if (chunkIt != shards[bestShardIdx].chunks.end() && bestMeteorIdx < chunkIt->second.meteors.size())
+            {
+                auto& chunkMeteors = chunkIt->second.meteors;
+                meteor& m = chunkMeteors[bestMeteorIdx];
+
+                SpawnMeteorSparks(bestHit.point, bestHit.normal, ORANGE, 14);
+                out_3slot loot = m.mine(data.dmg);
+                std::array<slot, 3> drops = { loot.i1, loot.i2, loot.i3 };
+                for (int d = 0; d < 3; d++)
+                {
+                    if (drops[d].id != 0 && drops[d].predmet > 0)
+                    {
+                        Vector3 safeDropPos = Vector3Add(data.xyz, Vector3Scale(data.view_dir, 4.0f));
+                        safeDropPos.y -= 0.5f;
+                        slot rem = inv.add(drops[d]);
+                        if (rem.id != 0 && rem.predmet > 0) droped.push_back(drop(safeDropPos, rem));
+                    }
+                }
+
+                update_known_meteor_hp(m.spawn_grid, m.hp, m.scanned, m.radius, m.ore_idx);
+
+                if (m.hp == 0)
+                {
+                    chunkMeteors[bestMeteorIdx] = chunkMeteors.back();
+                    chunkMeteors.pop_back();
+                }
+
+                shards[bestShardIdx].meteors.clear();
+                for (const auto& cPair : shards[bestShardIdx].chunks)
+                {
+                    const auto& list = cPair.second.meteors;
+                    shards[bestShardIdx].meteors.insert(shards[bestShardIdx].meteors.end(), list.begin(), list.end());
+                }
+                shards[bestShardIdx].dirty = true;
+            }
+        }
+    }
+}
+
+// Поднятие дропа
+bool gg::up_lut()
+{
+    if (!IsActionPressed(ACT_INTERACT)) return false;
+
+    Ray ray;
+    ray.position = data.camera.position;
+    ray.direction = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
+
+    int bestIdx = -1;
+    float closestDist = 40.0f;
+
+    for (int i = 0; i < (int)droped.size(); i++)
+    {
+        RayCollision hit = GetRayCollisionSphere(ray, droped[i].xyz, 1.35f);
+        if (hit.hit && hit.distance <= closestDist)
+        {
+            Vector3 toTarget = Vector3Subtract(hit.point, ray.position);
+            if (Vector3DotProduct(ray.direction, toTarget) > 0.0f)
+            {
+                closestDist = hit.distance;
+                bestIdx = i;
+            }
+        }
+    }
+
+    if (bestIdx == -1) return false;
+
+    slot picked = droped[bestIdx].up();
+    slot rem = inv.add(picked);
+
+    if (rem.predmet < picked.predmet)
+    {
+        PlayDropPickupSound();
+    }
+
+    if (rem.id != 0 && rem.predmet > 0)
+    {
+        droped[bestIdx].slote = rem;
+    }
+    else
+    {
+        droped[bestIdx] = droped.back();
+        droped.pop_back();
+    }
+
+    return true; // Предмет под прицелом обработан — блокируем взаимодействие с постройками на фоне!
+}
+
+void gg::scan()
+{
+    bool scanHeld = IsActionDown(ACT_SCAN);
+
+    if (!scanHeld || data.energy_locked || data.energy <= 0)
+    {
+        data.is_scanning = false;
+        data.scan_timer = 0.0f;
+        data.scan_target_grid = { 999999, 999999, 999999 };
+        return;
+    }
+
+    data.is_scanning = true;
+
+    const float maxScanBeamDist = 75.0f;
+    Ray ray;
+    ray.position = data.camera.position;
+    ray.direction = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
+
+    int hitShard = -1;
+    int hitIdx = -1;
+    float closest = maxScanBeamDist;
+
+    for (int s = 0; s < NUM_SHARDS; s++)
+    {
+        const auto& mList = shards[s].meteors;
+        for (int i = 0; i < (int)mList.size(); i++)
+        {
+            const meteor& m = mList[i];
+            if (m.hp == 0 || m.radius == 0) continue;
+
+            Vector3 mPos = m.spawn_grid.toWorld();
+            float r = (float)m.radius * (float)radius_m;
+
+            RayCollision hit = GetRayCollisionSphere(ray, mPos, r);
+            if (hit.hit && hit.distance <= closest)
+            {
+                Vector3 toTarget = Vector3Subtract(hit.point, ray.position);
+                if (Vector3DotProduct(ray.direction, toTarget) > 0.0f)
+                {
+                    closest = hit.distance;
+                    hitShard = s;
+                    hitIdx = i;
+                }
+            }
+        }
+    }
+
+    if (hitShard == -1 || hitIdx == -1)
+    {
+        data.scan_timer = 0.0f;
+        data.scan_target_grid = { 999999, 999999, 999999 };
+        return;
+    }
+
+    meteor& target = shards[hitShard].meteors[hitIdx];
+
+    if (target.scanned)
+    {
+        data.scan_timer = 1.0f;
+        data.scan_target_grid = target.spawn_grid;
+        return;
+    }
+
+    if (!(data.scan_target_grid == target.spawn_grid))
+    {
+        data.scan_target_grid = target.spawn_grid;
+        data.scan_timer = 0.0f;
+    }
+
+    const OreType& oreInfo = target.get_ore_info();
+    float duration = (oreInfo.scan_time > 0.1f) ? oreInfo.scan_time : 2.0f;
+
+    data.scan_timer += GetFrameTime() / duration;
+
+    if (data.scan_timer >= 1.0f)
+    {
+        data.scan_timer = 1.0f;
+        target.scanned = true;
+        update_known_meteor_hp(target.spawn_grid, target.hp, true, target.radius, target.ore_idx);
+
+        unsigned pts = (oreInfo.scan_points > 0) ? oreInfo.scan_points : 1;
+        scan_stats.scanned_meteors += pts;
+        add_scan_to_active_tech(1, pts);
+    }
+}
+
+extern Vector2 last_clicked_craft_btn_center;
+
+// Открытие инвентаря и тик энергии/крафта
+void gg::open_bacpac()
+{
+    Vector3 safeDropPos = Vector3Add(data.xyz, Vector3Scale(data.view_dir, 4.0f));
+    safeDropPos.y -= 0.5f;
+
+    auto giveCraftedResult = [&](out_2slot crafted) {
+        if (crafted.i1.id != 0 && crafted.i1.predmet > 0)
+        {
+            slot ost1 = inv.add(crafted.i1);
+            if (ost1.id != 0 && ost1.predmet > 0)
+            {
+                droped.push_back(drop(safeDropPos, ost1));
+            }
+        }
+        if (crafted.i2.id != 0 && crafted.i2.predmet > 0)
+        {
+            slot ost2 = inv.add(crafted.i2);
+            if (ost2.id != 0 && ost2.predmet > 0)
+            {
+                droped.push_back(drop(safeDropPos, ost2));
+            }
+        }
+    };
+
+    bool anyMenuOpen = data.open || data.move_mod || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map;
+
+    data.energy_timer += GetFrameTime();
+    while (data.energy_timer >= 0.1f)
+    {
+        data.energy_timer -= 0.1f;
+        data.energy += 2;
+
+        if (!potok_cr.empty() && !data.energy_locked)
+        {
+            data.energy -= 1;
+            giveCraftedResult(tik_crawt(data.sped_crawt));
+        }
+
+        if (!anyMenuOpen)
+        {
+            bool isMoving =IsActionDown(ACT_MOVE_FWD) || IsActionDown(ACT_MOVE_BACK) || IsActionDown(ACT_MOVE_LEFT) || IsActionDown(ACT_MOVE_RIGHT);
+            bool wantsSprint = IsActionDown(ACT_SPRINT);
+            bool isSprinting = isMoving && wantsSprint && !data.energy_locked;
+
+            if (isSprinting) data.energy -= 3;
+            else if (isMoving) data.energy -= 1;
+
+            if (data.is_scanning && !data.energy_locked && data.energy > 0)
+            {
+                data.energy -= 3; // Высокий расход энергии на работу сканера (80 ед./сек)
+            }
+
+            if (IsActionDown(ACT_MINE) && !data.energy_locked && data.energy > 0)
+            {
+                data.energy -= 1;
+                data.heat_idle_timer = 0.0f;
+
+                data.mining_heat_ticks++;
+                if (data.mining_heat_ticks >= 10)
+                {
+                    data.mining_heat_ticks = 0;
+                    if (data.weapon_heat < 15) data.weapon_heat++;
+                }
+            }
+            else
+            {
+                data.mining_heat_ticks = 0;
+            }
+        }
+        else
+        {
+            // При открытии меню сбрасываем накопление нагрева, но остужаем по стандартному таймеру (без эксплойта)
+            data.mining_heat_ticks = 0;
+            data.heat_idle_timer += 0.1f;
+            if (data.heat_idle_timer >= 1.0f && data.weapon_heat > 0)
+            {
+                data.weapon_heat--;
+            }
+        }
+
+        if (data.shoot_wait_ticks > 0) data.shoot_wait_ticks--;
+
+        if (data.mine_wait_ticks > 0.0f)
+        {
+            data.mine_wait_ticks -= 1.0f;
+            if (data.mine_wait_ticks < 0.0f) data.mine_wait_ticks = 0.0f;
+        }
+
+        if (data.heat_idle_timer >= 1.0f && data.weapon_heat > 0 && !anyMenuOpen)
+        {
+            data.weapon_heat--;
+        }
+
+        // Контроль 100% перегрева (15/15): нанесение 10% урона от max_hp с защитой от повтора
+        if (data.weapon_heat >= 15)
+        {
+            if (!overheat_damage_triggered)
+            {
+                overheat_damage_triggered = true;
+                int prevHp = data.hp;
+                int dmg = std::max(1, (max_hp * 10) / 100);
+                data.hp = (data.hp > dmg) ? (data.hp - dmg) : 0;
+                UpdateDamageAndCracks(prevHp);
+            }
+        }
+        else if (data.weapon_heat < 15)
+        {
+            overheat_damage_triggered = false;
+        }
+
+        if (data.energy > data.max_energy) data.energy = data.max_energy;
+        if (data.energy < 0) data.energy = 0;
+
+        if (data.energy <= 10) data.energy_locked = true;
+        else if (data.energy > 50) data.energy_locked = false;
+
+        if (data.energy < 5) data.low_speed_mode = true;
+        else if (data.energy > 20) data.low_speed_mode = false;
+    }
+
+    // Зацикленный звук шипения перегрева с громкостью 0.0f .. 1.0f пропорционально weapon_heat / 15.0f
+    EnsurePlayerAudioLoaded();
+    if (player_audio.overheat_hiss.frameCount > 0)
+    {
+        if (data.weapon_heat > 0)
+        {
+            float heatRatio = std::clamp((float)data.weapon_heat / 15.0f, 0.0f, 1.0f);
+            SetSoundVolume(player_audio.overheat_hiss, heatRatio);
+            if (!IsSoundPlaying(player_audio.overheat_hiss))
+            {
+                PlaySound(player_audio.overheat_hiss);
+            }
+        }
+        else if (IsSoundPlaying(player_audio.overheat_hiss))
+        {
+            StopSound(player_audio.overheat_hiss);
+        }
+    }
+
+    if (data.open == true && !has_opened_block && !has_opened_inserter && !has_opened_drill && !has_opened_tech_tree)
+    {
+        Vector3 safeDropPos = Vector3Add(data.xyz, Vector3Scale(data.view_dir, 4.0f));
+        safeDropPos.y -= 0.5f;
+        int s = inv.update_drag_and_drop(safeDropPos);
+        inv.draw();
+
+        int selected_craft = inv.draw_craft_list(cr);
+        if (selected_craft != -1 && selected_craft < (int)cr.size())
+        {
+            bool isShiftHeld = IsActionDown(ACT_SPRINT);
+            bool isMouseClick = IsActionDown(ACT_MINE) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+
+            auto calcTotalIngredients = [&](int recId, unsigned craftCount) -> int {
+                const crawt& rec = cr[recId];
+                int perOne = 0;
+                if (rec.in1.id != 0) perOne += (int)rec.in1.predmet;
+                if (rec.in2.id != 0) perOne += (int)rec.in2.predmet;
+                if (rec.in3.id != 0) perOne += (int)rec.in3.predmet;
+                return perOne * (int)craftCount;
+            };
+
+            if (isShiftHeld && isMouseClick)
+            {
+                unsigned perCraft = (unsigned)cr[selected_craft].out1.predmet;
+                if (perCraft == 0) perCraft = 1;
+
+                unsigned maxCount = 100 / perCraft;
+                if (maxCount < 1) maxCount = 1;
+
+                for (unsigned c = maxCount; c >= 1; c--)
+                {
+                    if (crawter(selected_craft, c))
+                    {
+                        SpawnCraftSparks(last_clicked_craft_btn_center, calcTotalIngredients(selected_craft, c));
+                        break;
+                    }
+                }
+            }
+            else if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+            {
+                if (crawter(selected_craft, 1))
+                {
+                    SpawnCraftSparks(last_clicked_craft_btn_center, calcTotalIngredients(selected_craft, 1));
+                }
+            }
+            else if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))
+            {
+                for (unsigned c = 5; c >= 1; c--)
+                {
+                    if (crawter(selected_craft, c))
+                    {
+                        SpawnCraftSparks(last_clicked_craft_btn_center, calcTotalIngredients(selected_craft, c));
+                        break;
+                    }
+                }
+            }
+        }
+
+        int cancel_idx = inv.draw_craft_queue(potok_cr, cr);
+        if (cancel_idx != -1 && cancel_idx < (int)potok_cr.size())
+        {
+            unsigned rec_id = potok_cr[cancel_idx].recipe_id;
+            int rem_count = potok_cr[cancel_idx].count;
+
+            if (rec_id < cr.size() && rem_count > 0)
+            {
+                for (int k = 0; k < rem_count; k++)
+                {
+                    if (cr[rec_id].in1.id != 0 && cr[rec_id].in1.predmet > 0)
+                    {
+                        slot ost = inv.add(cr[rec_id].in1);
+                        if (ost.id != 0 && ost.predmet > 0) droped.push_back(drop(data.camera.target, ost));
+                    }
+                    if (cr[rec_id].in2.id != 0 && cr[rec_id].in2.predmet > 0)
+                    {
+                        slot ost = inv.add(cr[rec_id].in2);
+                        if (ost.id != 0 && ost.predmet > 0) droped.push_back(drop(data.camera.target, ost));
+                    }
+                    if (cr[rec_id].in3.id != 0 && cr[rec_id].in3.predmet > 0)
+                    {
+                        slot ost = inv.add(cr[rec_id].in3);
+                        if (ost.id != 0 && ost.predmet > 0) droped.push_back(drop(data.camera.target, ost));
+                    }
+                }
+            }
+
+            potok_cr.erase(potok_cr.begin() + cancel_idx);
+        }
+
+        if (s == 1)
+        {
+            drop new_drop(data.camera.target, inv.dragged_item);
+            droped.push_back(new_drop);
+            inv.dragged_item = { 0, 0 };
+            PlayDropThrowSound();
+        }
+
+        UpdateAndDrawCraftSparks();
+    }
+}
+
+// Звёздное небо вокруг игрока
+static void DrawStarsSkybox(const Vector3& camPos)
+{
+    struct Star { Vector3 dir; Color col; float size; };
+    static std::vector<Star> stars;
+
+    if (stars.empty())
+    {
+        stars.reserve(1200);
+        for (int i = 0; i < 1200; i++)
+        {
+            Vector3 d = {
+                (float)GetRandomValue(-1000, 1000),
+                (float)GetRandomValue(-1000, 1000),
+                (float)GetRandomValue(-1000, 1000)
+            };
+            if (Vector3Length(d) == 0.0f) d.z = 1.0f;
+            d = Vector3Normalize(d);
+
+            int tint = GetRandomValue(0, 10);
+            Color c = WHITE;
+            if (tint < 3) c = { 180, 210, 255, 255 };
+            else if (tint > 7) c = { 255, 235, 190, 255 };
+
+            unsigned char alpha = (unsigned char)GetRandomValue(110, 255);
+            c.a = alpha;
+
+            float sz = (GetRandomValue(1, 10) > 8) ? 3.5f : 2.0f;
+            stars.push_back({ d, c, sz });
+        }
+    }
+
+    float skyDist = 2000.0f;
+    for (size_t i = 0; i < stars.size(); i++)
+    {
+        Vector3 pos = Vector3Add(camPos, Vector3Scale(stars[i].dir, skyDist));
+        DrawCube(pos, stars[i].size, stars[i].size, stars[i].size, stars[i].col);
+    }
+}
+
+// Космическая пыль в кубе 3x3x3 м вокруг головы игрока: висит в мировых координатах
+// и при выходе за границу куба телепортируется на противоположную грань вперёд по движению
+void gg::DrawSpaceDust() const
+{
+    static std::vector<Vector3> worldDustPool;
+    static bool initialized = false;
+
+    const float halfBox = 1.5f; // Куб 3x3x3 м (-1.5 .. +1.5 вокруг головы)
+    const float boxSize = 3.0f;
+
+    auto randOffset = []() -> float {
+        return (float)GetRandomValue(-1500, 1500) / 1000.0f;
+    };
+
+    if (!initialized)
+    {
+        worldDustPool.reserve(90);
+        for (int i = 0; i < 90; i++)
+        {
+            worldDustPool.push_back({
+                data.xyz.x + randOffset(),
+                data.xyz.y + randOffset(),
+                data.xyz.z + randOffset()
+            });
+        }
+        initialized = true;
+    }
+
+    float speed = Vector3Length(data.speed_enertion);
+    Vector3 streakDir = (speed > 0.05f)
+        ? Vector3Scale(data.speed_enertion, 1.0f / speed)
+        : Vector3Normalize(data.view_dir);
+    float streakLen = 0.015f + std::min(speed * 0.03f, 0.45f);
+
+    for (size_t i = 0; i < worldDustPool.size(); i++)
+    {
+        Vector3& wp = worldDustPool[i];
+        Vector3 rel = Vector3Subtract(wp, data.xyz);
+
+        // Если игрок телепортировался или загрузил сейв далеко — переносим пылинку в новый куб
+        if (std::fabs(rel.x) > 15.0f || std::fabs(rel.y) > 15.0f || std::fabs(rel.z) > 15.0f)
+        {
+            wp = { data.xyz.x + randOffset(), data.xyz.y + randOffset(), data.xyz.z + randOffset() };
+            rel = Vector3Subtract(wp, data.xyz);
+        }
+
+        // При выходе за грань куба перебрасываем на противоположную сторону (вперёд по курсу) со случайным смещением
+        if (rel.x < -halfBox)
+        {
+            wp.x = data.xyz.x + halfBox - std::fmod(-rel.x - halfBox, boxSize);
+            wp.y = data.xyz.y + randOffset();
+            wp.z = data.xyz.z + randOffset();
+        }
+        else if (rel.x > halfBox)
+        {
+            wp.x = data.xyz.x - halfBox + std::fmod(rel.x - halfBox, boxSize);
+            wp.y = data.xyz.y + randOffset();
+            wp.z = data.xyz.z + randOffset();
+        }
+
+        rel = Vector3Subtract(wp, data.xyz);
+        if (rel.y < -halfBox)
+        {
+            wp.y = data.xyz.y + halfBox - std::fmod(-rel.y - halfBox, boxSize);
+            wp.x = data.xyz.x + randOffset();
+            wp.z = data.xyz.z + randOffset();
+        }
+        else if (rel.y > halfBox)
+        {
+            wp.y = data.xyz.y - halfBox + std::fmod(rel.y - halfBox, boxSize);
+            wp.x = data.xyz.x + randOffset();
+            wp.z = data.xyz.z + randOffset();
+        }
+
+        rel = Vector3Subtract(wp, data.xyz);
+        if (rel.z < -halfBox)
+        {
+            wp.z = data.xyz.z + halfBox - std::fmod(-rel.z - halfBox, boxSize);
+            wp.x = data.xyz.x + randOffset();
+            wp.y = data.xyz.y + randOffset();
+        }
+        else if (rel.z > halfBox)
+        {
+            wp.z = data.xyz.z - halfBox + std::fmod(rel.z - halfBox, boxSize);
+            wp.x = data.xyz.x + randOffset();
+            wp.y = data.xyz.y + randOffset();
+        }
+
+        rel = Vector3Subtract(wp, data.xyz);
+        float dist = Vector3Length(rel);
+        if (dist < 0.25f) continue; // Не лезем прямо в объектив камеры
+
+        float edgeFade = 1.0f - Clamp(dist / 2.3f, 0.0f, 1.0f);
+        float alpha = (0.35f + std::min(speed * 0.05f, 0.55f)) * edgeFade;
+        if (alpha <= 0.04f) continue;
+
+        Vector3 worldEnd = Vector3Subtract(wp, Vector3Scale(streakDir, streakLen));
+        DrawLine3D(wp, worldEnd, Fade(SKYBLUE, alpha));
+    }
+}
+
+void gg::draw(const Model& laser_m, const Model& boom_m) const
+{
+    DrawSpaceDust();
+
+    Vector3 forward = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
+    Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, data.camera.up));
+    Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
+
+    Vector3 gunPos = Vector3Add(data.camera.position, Vector3Scale(forward, 0.6f));
+    gunPos = Vector3Add(gunPos, Vector3Scale(right, -0.45f));
+    gunPos = Vector3Add(gunPos, Vector3Scale(up, -0.15f));
+
+    for (size_t i = 0; i < shots.size(); i++)
+    {
+        Vector3 tailPos = shots[i].pos;
+        Vector3 headPos = Vector3Add(shots[i].pos, Vector3Scale(shots[i].dir, 3.5f));
+        DrawLaserModelBeam(laser_m, tailPos, headPos, 0.25f, WHITE);
+    }
+
+    // Не рисуем луч добычи и сканер, если открыто любое меню
+    if (data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map) return;
+
+    // Отрисовка луча ручного бура (добычи) при зажатии ACT_MINE
+    if (IsActionDown(ACT_MINE) && !data.energy_locked && data.energy > 0)
+    {
+        Ray mineRay = { data.camera.position, forward };
+        float hitDist = 100.0f;
+        bool hitAny = false;
+
+        GridPos baseChunk = WorldToChunkCoord(data.xyz);
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            for (int dy = -1; dy <= 1; dy++)
+            {
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    GridPos checkChunk = { baseChunk.x + dx, baseChunk.y + dy, baseChunk.z + dz };
+                    int shardIdx = GetShardIndexForChunk(checkChunk);
+
+                    auto chunkIt = shards[shardIdx].chunks.find(checkChunk);
+                    if (chunkIt == shards[shardIdx].chunks.end()) continue;
+
+                    const auto& chunkMeteors = chunkIt->second.meteors;
+                    for (size_t i = 0; i < chunkMeteors.size(); i++)
+                    {
+                        const meteor& m = chunkMeteors[i];
+                        if (m.hp == 0 || m.radius == 0) continue;
+                        Vector3 mPos = m.spawn_grid.toWorld();
+                        RayCollision col = GetRayCollisionSphere(mineRay, mPos, (float)m.radius * radius_m);
+                        if (col.hit && col.distance <= hitDist)
+                        {
+                            if (Vector3DotProduct(forward, Vector3Subtract(col.point, data.camera.position)) > 0.0f)
+                            {
+                                hitDist = col.distance;
+                                hitAny = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Vector3 beamEnd = Vector3Add(data.camera.position, Vector3Scale(forward, hitDist));
+        float pulse = 0.14f + 0.04f * std::sin((float)GetTime() * 35.0f);
+        Color beamColor = hitAny ? ORANGE : SKYBLUE;
+
+        DrawLaserModelBeam(laser_m, gunPos, beamEnd, pulse, beamColor);
+        if (hitAny && boom_m.meshCount > 0)
+        {
+            DrawModel(boom_m, beamEnd, 0.35f + pulse, YELLOW);
+        }
+    }
+
+    // 3D-анимация сканирующей зелёной сетки (как в Subnautica)
+    if (data.is_scanning && !data.energy_locked && data.energy > 0 && data.scan_target_grid.x != 999999)
+    {
+        for (int s = 0; s < NUM_SHARDS; s++)
+        {
+            const auto& mList = shards[s].meteors;
+            for (size_t i = 0; i < mList.size(); i++)
+            {
+                if (mList[i].spawn_grid == data.scan_target_grid && mList[i].hp > 0)
+                {
+                    Vector3 mPos = mList[i].spawn_grid.toWorld();
+                    float r = (float)mList[i].radius * (float)radius_m;
+
+                    // 1. Внешний зелёный каркас всего объекта
+                    if (meteor3d.meshCount > 0)
+                    {
+                        DrawModelWires(meteor3d, mPos, r * 1.02f, Fade(LIME, 0.35f));
+                    }
+                    else
+                    {
+                        DrawSphereWires(mPos, r * 1.02f, 12, 12, Fade(LIME, 0.35f));
+                    }
+
+                    // 2. Волна сканирования снизу вверх (-R .. +R), меняющая ширину по сечению объекта
+                    float waveT = std::fmod((float)GetTime() * 1.35f, 1.0f);
+                    float localY = -r + (2.0f * r * waveT);
+                    float sliceRadius = std::sqrt(std::max(0.0f, (r * r) - (localY * localY))) * 1.04f;
+
+                    Vector3 ringCenter = { mPos.x, mPos.y + localY, mPos.z };
+                    int segs = 28;
+                    for (int k = 0; k < segs; k++)
+                    {
+                        float a1 = (2.0f * PI * k) / segs;
+                        float a2 = (2.0f * PI * (k + 1)) / segs;
+                        Vector3 p1 = { ringCenter.x + std::cos(a1) * sliceRadius, ringCenter.y, ringCenter.z + std::sin(a1) * sliceRadius };
+                        Vector3 p2 = { ringCenter.x + std::cos(a2) * sliceRadius, ringCenter.y, ringCenter.z + std::sin(a2) * sliceRadius };
+                        DrawLine3D(p1, p2, GREEN);
+                        DrawLine3D({ p1.x, p1.y - 0.15f, p1.z }, { p2.x, p2.y - 0.15f, p2.z }, Fade(LIME, 0.6f));
+                    }
+
+                    // Тонкий луч от сканера игрока к центру сканируемого объекта
+                    DrawLine3D(gunPos, ringCenter, Fade(LIME, 0.55f));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void gg::draw_scanner_hud() const
+{
+    if (data.open) return;
+
+    const float maxScanDist = 1500.0f;
+
+    Ray ray;
+    ray.position = data.camera.position;
+    ray.direction = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
+
+    int hitShard = -1;
+    int hitIndex = -1;
+    float closestDist = maxScanDist;
+
+    for (int s = 0; s < NUM_SHARDS; s++)
+    {
+        const auto& mList = shards[s].meteors;
+        for (int i = 0; i < (int)mList.size(); i++)
+        {
+            const meteor& m = mList[i];
+            if (m.radius == 0 || m.hp == 0) continue;
+
+            Vector3 mWorldPos = m.spawn_grid.toWorld();
+            float r = (float)m.radius * (float)radius_m;
+            float maxCheck = maxScanDist + r;
+
+            // 1. Сверхбыстрое отсечение по осям (AABB)
+            float dx = mWorldPos.x - ray.position.x;
+            if (std::fabs(dx) > maxCheck) continue;
+
+            float dy = mWorldPos.y - ray.position.y;
+            if (std::fabs(dy) > maxCheck) continue;
+
+            float dz = mWorldPos.z - ray.position.z;
+            if (std::fabs(dz) > maxCheck) continue;
+
+            // 2. Отсечение по квадрату расстояния до поверхности сферы
+            float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > maxCheck * maxCheck) continue;
+
+            // 3. Проверка направления взгляда
+            float dot = dx * ray.direction.x + dy * ray.direction.y + dz * ray.direction.z;
+            if (dot < -r) continue;
+
+            // 4. Точное пересечение луча
+            RayCollision hit = GetRayCollisionSphere(ray, mWorldPos, r);
+            if (hit.hit && hit.distance <= closestDist)
+            {
+                closestDist = hit.distance;
+                hitShard = s;
+                hitIndex = i;
+            }
+        }
+    }
+
+    if (hitShard == -1 || hitIndex == -1) return;
+
+    const meteor& targetMeteor = shards[hitShard].meteors[hitIndex];
+    Vector3 centerWorld = targetMeteor.spawn_grid.toWorld();
+
+    Vector3 toCenter = Vector3Subtract(centerWorld, data.camera.position);
+    if (Vector3DotProduct(ray.direction, toCenter) <= 0.0f) return;
+
+    Vector2 startPos = GetWorldToScreen(centerWorld, data.camera);
+
+    float diagLen = 45.0f;
+    float shelfLen = 145.0f;
+
+    Vector2 kneePos = { startPos.x + diagLen, startPos.y - diagLen };
+    Vector2 endPos = { kneePos.x + shelfLen, kneePos.y };
+
+    bool inMiningRange = (closestDist <= 40.0f);
+    Color lineCol = inMiningRange ? GREEN : SKYBLUE;
+
+    DrawCircleLines((int)startPos.x, (int)startPos.y, 8.0f, lineCol);
+    DrawCircleV(startPos, 3.0f, GOLD);
+    DrawLineEx(startPos, kneePos, 2.0f, lineCol);
+    DrawLineEx(kneePos, endPos, 2.0f, lineCol);
+
+    const OreType& oreInfo = targetMeteor.get_ore_info();
+    unsigned oreAmount = targetMeteor.hp;
+
+    int iconSize = 28;
+    int iconX = (int)kneePos.x + 6;
+    int iconY = (int)kneePos.y - iconSize - 5;
+
+    if (!oreInfo.drops.empty())
+    {
+        int curX = iconX;
+        for (size_t d = 0; d < oreInfo.drops.size(); d++)
+        {
+            unsigned dropId = oreInfo.drops[d].item_id;
+            if (dropId == 0) continue;
+
+            bool hasTex = (dropId < item_textures.size() && item_textures[dropId].id != 0);
+            if (hasTex)
+            {
+                Texture2D tex = item_textures[dropId];
+                Rectangle src = { 0.0f, 0.0f, (float)tex.width, (float)tex.height };
+                Rectangle dst = { (float)curX, (float)iconY, (float)iconSize, (float)iconSize };
+                DrawTexturePro(tex, src, dst, { 0.0f, 0.0f }, 0.0f, WHITE);
+            }
+            else
+            {
+                DrawTextRu(TextFormat("#%u", dropId), curX, iconY + 6, 16, GOLD);
+            }
+            curX += iconSize + 4;
+        }
+        DrawTextRu(TextFormat("HP:%u", oreAmount), curX + 4, iconY + 6, 18, WHITE);
+    }
+    else
+    {
+        DrawTextRu(TextFormat("Empty | HP:%u", oreAmount), iconX, iconY + 6, 18, GRAY);
+    }
+
+    int infoY = (int)kneePos.y + 5;
+    DrawTextRu(TextFormat("Dist: %.0fm | R: %um", closestDist, (unsigned)targetMeteor.radius), iconX, infoY, 14, inMiningRange ? GREEN : LIGHTGRAY);
+}
+
+void gg::draw_damage_hud() const
+{
+    int sw = GetScreenWidth();
+    int sh = GetScreenHeight();
+
+    // 1. Сколы / трещины визора (остаются до восстановления HP выше порога)
+    for (size_t i = 0; i < visor_cracks.size(); i++)
+    {
+        const VisorCrack& vc = visor_cracks[i];
+        Vector2 c = { vc.norm_x * (float)sw, vc.norm_y * (float)sh };
+        float rBase = 55.0f * vc.scale;
+        float rotRad = vc.rotation * DEG2RAD;
+
+        Color mainCrackCol = Fade(Color{ 215, 240, 255, 255 }, 0.72f);
+        Color shadowCrackCol = Fade(Color{ 20, 35, 50, 255 }, 0.55f);
+
+        int rays = (vc.variant == 0) ? 7 : ((vc.variant == 1) ? 5 : 9);
+        for (int r = 0; r < rays; r++)
+        {
+            float ang = rotRad + (2.0f * PI * (float)r / (float)rays) + ((r % 2 == 0) ? 0.14f : -0.11f);
+            float len1 = rBase * (0.45f + 0.12f * (float)(r % 3));
+            float len2 = rBase * (0.95f + 0.18f * (float)((r + 1) % 3));
+
+            Vector2 p1 = { c.x + std::cos(ang) * len1, c.y + std::sin(ang) * len1 };
+            Vector2 p2 = { c.x + std::cos(ang + 0.12f) * len2, c.y + std::sin(ang + 0.12f) * len2 };
+
+            DrawLineEx({ c.x + 1.5f, c.y + 1.5f }, { p1.x + 1.5f, p1.y + 1.5f }, 2.2f, shadowCrackCol);
+            DrawLineEx(c, p1, 1.8f, mainCrackCol);
+            DrawLineEx(p1, p2, 1.3f, mainCrackCol);
+
+            // Поперечная паутинка между соседними лучами
+            float nextAng = rotRad + (2.0f * PI * (float)(r + 1) / (float)rays);
+            Vector2 pNext = { c.x + std::cos(nextAng) * (len1 * 0.85f), c.y + std::sin(nextAng) * (len1 * 0.85f) };
+            DrawLineEx(p1, pNext, 1.1f, Fade(mainCrackCol, 0.75f));
+
+            if (vc.variant == 2 && (r % 2 == 0))
+            {
+                Vector2 pBranch = { p1.x + std::cos(ang - 0.55f) * (rBase * 0.4f), p1.y + std::sin(ang - 0.55f) * (rBase * 0.4f) };
+                DrawLineEx(p1, pBranch, 1.1f, mainCrackCol);
+            }
+        }
+    }
+
+    // 2. Красная виньетка (каёмка) по периметру экрана при получении урона
+    if (damage_vignette_alpha > 0.005f)
+    {
+        const int layers = 16;
+        float maxBorder = std::min((float)sw, (float)sh) * 0.14f;
+        float step = maxBorder / (float)layers;
+
+        for (int l = 0; l < layers; l++)
+        {
+            float t = 1.0f - ((float)l / (float)layers);
+            float inset = (float)l * step;
+            float thick = step + 2.0f;
+            float a = damage_vignette_alpha * 0.72f * t;
+
+            Color edgeCol = Fade(Color{ 235, 18, 28, 255 }, a);
+
+            // Верхняя, нижняя, левая и правая полосы каёмки
+            DrawRectangle(0, (int)inset, sw, (int)thick, edgeCol);
+            DrawRectangle(0, (int)(sh - inset - thick), sw, (int)thick, edgeCol);
+            DrawRectangle((int)inset, (int)(inset + thick), (int)thick, (int)(sh - (inset + thick) * 2.0f), edgeCol);
+            DrawRectangle((int)(sw - inset - thick), (int)(inset + thick), (int)thick, (int)(sh - (inset + thick) * 2.0f), edgeCol);
+        }
+    }
+}
+
+void gg::interact_conveyor()
+{
+    if (IsActionPressed(ACT_INTERACT))
+    {
+        GridTarget hitConv;
+        float hitDist = 0.0f;
+        if (raycast_conveyor(data.camera, 60.0f, hitConv, hitDist))
+        {
+            auto gIt = world_grids.find(hitConv.grid_id);
+            if (gIt == world_grids.end()) return;
+            BuildGrid& g = gIt->second;
+
+            auto it = g.conveyors.find(hitConv.pos);
+            if (it == g.conveyors.end()) return;
+
+            conv_handle& h = it->second;
+            if (h.type_id >= conv_types.size() || h.pool_idx >= g.conv_pool.size()) return;
+
+            const conv_const_data& info = conv_types[h.type_id];
+            conv_payload& p = g.conv_pool[h.pool_idx];
+            slot& hand = inv.get_active_slot();
+
+            // 1. Если в руках есть предмет — пробуем положить 1 шт. на конвейер
+            if (hand.id != 0 && hand.predmet > 0)
+            {
+                if (insert_item_to_conveyor(g, hitConv.pos, (unsigned)hand.id, 1, false))
+                {
+                    hand.predmet -= 1;
+                    if (hand.predmet == 0) hand.id = 0;
+                    return;
+                }
+            }
+
+            // 2. Иначе забираем предмет с конвейера в общий рюкзак через inv.add()
+            auto tryTakeToBackpack = [&](uint32_t& itemSlot, uint32_t* countSlot) -> bool {
+                if (itemSlot == 0) return false;
+
+                // Пробуем добавить 1 единицу в инвентарь
+                slot rem = inv.add(slot(itemSlot, 1));
+                if (rem.predmet == 0)
+                {
+                    if (countSlot != nullptr)
+                    {
+                        *countSlot -= 1;
+                        if (*countSlot == 0) itemSlot = 0;
+                    }
+                    else
+                    {
+                        itemSlot = 0;
+                    }
+                    return true;
+                }
+                return false;
+            };
+
+            if (info.use_stack_counts)
+            {
+                if (tryTakeToBackpack(p.s1, &p.s3)) return;
+                if (tryTakeToBackpack(p.s2, &p.s4)) return;
+            }
+            else
+            {
+                if (tryTakeToBackpack(p.s1, nullptr)) return;
+                if (tryTakeToBackpack(p.s3, nullptr)) return;
+                if (tryTakeToBackpack(p.s2, nullptr)) return;
+                if (tryTakeToBackpack(p.s4, nullptr)) return;
+            }
+        }
+    }
+}

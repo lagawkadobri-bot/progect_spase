@@ -1,0 +1,102 @@
+#pragma once
+#include "core_types.hpp"
+#include "crawt.hpp"
+#include "mobs.hpp"
+
+struct laser_shot
+{
+    Vector3 pos;
+    Vector3 dir;
+    float dist_traveled = 0.0f;
+    float speed = 180.0f;
+};
+
+extern std::vector<laser_shot> shots;
+
+class inventori
+{
+private:
+    int craft_scroll_row = 0;
+    float drag_angle = 0.0f;
+    float drag_angular_vel = 0.0f;
+
+public:
+    uint8_t hot_id = 1;
+    std::array<slot, 40> bacpac;
+    slot dragged_item = { 0, 0 };
+    bool is_dragging = false;
+    int drag_source_index = -1;
+    uint8_t current_craft_folder = 0;
+
+    inventori();
+
+    slot add(slot item);
+    int update_drag_and_drop(Vector3 dropPos);
+    bool can_min_amount(unsigned item_id, unsigned amount);
+    void do_min_amount(unsigned item_id, unsigned amount);
+    bool can_min(slot m);
+    void do_min(slot m);
+
+    void draw();
+    int draw_craft_list(const std::vector<crawt>& cr);
+    int draw_craft_queue(const std::vector<potok_crawt>& potok_cr, const std::vector<crawt>& cr);
+
+    slot& get_active_slot();
+    const slot& get_active_slot() const;
+    void update_hot_bar();
+    void draw_hot_bar();
+
+    uint8_t get_hot_id() const { return hot_id; }
+    void set_hot_id(uint8_t id) { if (id >= 1 && id <= 8) hot_id = id; }
+};
+
+struct VisorCrack
+{
+    int threshold_hp = 85;
+    int variant = 0;       // 0..2
+    float norm_x = 0.2f;   // 0.0..1.0
+    float norm_y = 0.2f;   // 0.0..1.0
+    float rotation = 0.0f;
+    float scale = 1.0f;
+};
+
+class gg
+{
+private:
+    float damage_vignette_alpha = 0.0f;
+    int last_tracked_hp = 200;
+    std::vector<VisorCrack> visor_cracks;
+    bool is_mining_sound_active = false;
+    bool overheat_damage_triggered = false;
+    float soft_hit_sound_cooldown = 0.0f;
+
+    void UpdateDamageAndCracks(int prevHp);
+
+public:
+    int max_hp = 200;
+    int cannon_damage = 7;
+    data_gg data;
+    inventori inv;
+
+    gg(float x = 0, float y = 2, float z = 0);
+
+    void reset_physics();
+    void move();
+    void mine();
+    void shoot();
+    void apply_mob_events(const MobUpdateResult& mobRes);
+    void scan();
+    void draw_scanner_hud() const;
+    void draw_damage_hud() const;
+    void DrawSpaceDust() const;
+    bool up_lut();
+    void open_bacpac();
+    bool crawter(unsigned id, unsigned count = 1);
+    void interact_conveyor();
+    void draw(const Model& laser_m, const Model& boom_m) const;
+};
+
+void PlayDropPickupSound();
+void PlayDropThrowSound();
+void SpawnCraftSparks(Vector2 center, int totalIngredientsCount);
+void UpdateAndDrawCraftSparks();

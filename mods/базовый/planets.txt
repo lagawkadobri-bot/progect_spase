@@ -1,0 +1,2 @@
+# id   x      y   z      grav_r  sea_r  bed_r  layer_h  subdiv  b1 b2 b3 b4 b5  ore_cnt [ores...]  far_2d                  mid_3d                 block_model
+1      15000  0   15000  5000    4000   3600   8.0      4       1  1  1  1  1   4       1 2 3 4    assets/planets/p1_2d.png models/planet_mid.glb  models/prism_block.glb

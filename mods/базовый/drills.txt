@@ -1,0 +1,2 @@
+# target_id  sx sy sz  reach  full_sz  pierce  dmg  tick_sec  auto_out  allow_ins  slots  max_st  pwr_use  body_path              head_path              work_snd
+18         1  1  2   6      0        0       10   0.5       1         1          3      100     -4       models/drill_body.glb  models/drill_head.glb  assets/sfx/drill_loop.wav

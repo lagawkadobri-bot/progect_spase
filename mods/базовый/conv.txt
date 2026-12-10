@@ -1,0 +1,3 @@
+# target_id  speed_sec  lanes  fluid_mode  stack_mode  max_stack  allow_ins  dir_fac  y_offset  pwr_use  m_straight              m_turn_r              m_turn_l              m_t_right              m_t_left              m_t_sides              m_cross              m_vertical
+19         1.0        1      1           0           1          1          1        1.5       0        models/conv1 none none none none none none none
+20         0.5        2      1           0           1          1          1        1.5       0        models/conv2 none none none none none none none

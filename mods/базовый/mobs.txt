@@ -1,0 +1,124 @@
+# ==========================================
+# 1. Гнездо (Космический улей)
+# ==========================================
+[MOB]
+id = 1
+name = Космический улей
+environment = SPACE
+model_path = models/mob_hive.glb
+hurt_sound_path = assets/sfx/hive_hurt.wav
+biome_ids = none
+spawn_frequency = 1.0
+spawn_group_size = 1
+friendly_ids = none
+aggressive_ids = 0 1 none
+fear_ids = none
+hitbox_type = SPHERE
+hitbox_radius = 30.0
+max_hp = 300
+defense = 0
+max_wander_radius = 0.0
+base_speed = 0.0
+run_speed = 0.0
+sense_friendly = 0.0
+sense_aggro = 350.0
+sense_fear = 0.0
+chase_memory_time = 15.0
+# Каждые 2.5 сек (КД = 25) спавнит 1-2 тараканов (ID 2) в точке улья (дальность 0.0, урон 0, триггер 2)
+attack_1 = 1-2 0.5 1.0 0 0-0 0-0 0.0 assets/sfx/hive_spawn.wav 0.0-350.0 25 2 2
+attack_2 = none
+attack_3 = none
+on_hit_action = 1
+
+# ==========================================
+# 2. Космический таракан (Спавнится из улья)
+# ==========================================
+[MOB]
+id = 2
+name = Космический таракан
+environment = SPACE
+model_path = models/mob_roach.glb
+hurt_sound_path = assets/sfx/roach_hurt.wav
+biome_ids = none
+spawn_frequency = 0.0
+spawn_group_size = 1
+friendly_ids = 1 2 none
+aggressive_ids = 0 none
+fear_ids = none
+hitbox_type = SPHERE
+hitbox_radius = 3.0
+max_hp = 15
+defense = 2
+max_wander_radius = 200.0
+base_speed = 14.0
+run_speed = 26.0
+sense_friendly = 0.0
+sense_aggro = 250.0
+sense_fear = 0.0
+chase_memory_time = 12.0
+attack_1 = 1 0.8 45.0 6 5-5 5-5 15.0 assets/sfx/roach_bite.wav 0.0-15.0 12 none 0
+attack_2 = none
+attack_3 = none
+on_hit_action = 0
+
+# ==========================================
+# 3. Спящий дрон
+# ==========================================
+[MOB]
+id = 3
+name = Спящий дрон
+environment = SPACE
+model_path = models/mob_drone.glb
+hurt_sound_path = assets/sfx/mech_hurt.wav
+biome_ids = none
+spawn_frequency = 0.35
+spawn_group_size = 1
+friendly_ids = 3 4 none
+aggressive_ids = 0 1 2 none
+fear_ids = none
+hitbox_type = SPHERE
+hitbox_radius = 7.0
+max_hp = 50
+defense = 5
+max_wander_radius = 150.0
+base_speed = 0.0
+run_speed = 18.0
+sense_friendly = 0.0
+sense_aggro = 160.0
+sense_fear = 0.0
+chase_memory_time = 15.0
+attack_1 = 1 1.0 50.0 12 4-4 4-4 18.0 assets/sfx/drone_melee.wav 0.0-18.0 10 none 0
+attack_2 = 5 0.6 22.0 8 30-30 30-30 150.0 assets/sfx/drone_plasma.wav 18.0-160.0 6 none 0
+attack_3 = none
+on_hit_action = 0
+
+# ==========================================
+# 4. Орбитальная турель
+# ==========================================
+[MOB]
+id = 4
+name = Орбитальная турель
+environment = SPACE
+model_path = models/mob_turret.glb
+hurt_sound_path = assets/sfx/mech_hurt.wav
+biome_ids = none
+spawn_frequency = 0.65
+spawn_group_size = 2-4
+friendly_ids = 3 4 none
+aggressive_ids = 0 1 2 none
+fear_ids = none
+hitbox_type = SPHERE
+hitbox_radius = 5.0
+max_hp = 50
+defense = 4
+max_wander_radius = 0.0
+base_speed = 0.0
+run_speed = 0.0
+sense_friendly = 0.0
+sense_aggro = 160.0
+sense_fear = 0.0
+chase_memory_time = 5.0
+attack_1 = 1 0.45 65.0 10 0-0 0-0 165.0 assets/sfx/turret_shot.wav 0.0-160.0 5 none 0
+attack_2 = none
+attack_3 = none
+on_hit_action = 0

@@ -1,0 +1,3 @@
+# noise_min noise_max skybox_path              mCount [ore_idx cMin cMax]...      music_1                    music_2                    music_3
+-1.0        0.3       none                     2      2 0 500   3 501 1000       assets/music/space_1.ogg   assets/music/space_2.ogg   none
+0.3001      1.0       assets/sky/overgrown.png 2      0 0 600   1 601 1000       assets/music/flora_1.ogg   assets/music/flora_2.ogg   none
