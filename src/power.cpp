@@ -1,6 +1,8 @@
 #include "structurs.hpp"
+#include "turrets.hpp"
 #include <sstream>
 #include <queue>
+
 
 std::vector<power_const_data> power_types;
 
@@ -348,6 +350,7 @@ lab.has_power = (info->power_usage >= 0) ? true : g.power_grids[nid].powered;
 }
 else lab.has_power = (info->power_usage >= 0);
 }
+turret_manager.SyncPowerWithGrid(g.id);
 }
 void tick_power_grids()
 {

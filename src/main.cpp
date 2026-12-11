@@ -1823,7 +1823,7 @@ UpdateBuildingLoopSounds(player.data.xyz, frameDt);
 UpdateMeteorSparks(frameDt);
 
 MobUpdateContext mobCtx;
-mobCtx.dt = GetFrameTime();
+mobCtx.dt = frameDt;
 mobCtx.player_pos = player.data.xyz;
 mobCtx.player_radius = 1.5f;
 mobCtx.player_hp = player.data.hp;

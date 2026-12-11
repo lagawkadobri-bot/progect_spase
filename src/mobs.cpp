@@ -2,6 +2,7 @@
 #include "buildings.hpp"
 #include "planets.hpp"
 #include "player.hpp"
+#include "turrets.hpp"
 #include "world_env.hpp"
 
 #include <algorithm>
@@ -870,9 +871,16 @@ return true;
 int final_dmg = incomingDamage - type->defense;
 if (final_dmg < 0)
 final_dmg = 0;
-mob.hp = std::max(0, mob.hp - final_dmg);
-mob.hit_flash_timer = 0.16f;
-PlayCachedSound(type->hurt_sound_path);
+        mob.hp = std::max(0, mob.hp - final_dmg);
+        mob.hit_flash_timer = 0.16f;
+        PlayCachedSound(type->hurt_sound_path);
+
+        // Если моб-танк из рейдовой группы принял на себя удар — подаём сигнал всей стае начинать штурм!
+        if (mob.raid_id > 0 && mob.state != MobAIState::RAID_ASSAULT)
+        {
+            TriggerRaidAssault(mob.raid_id, mob.pos);
+        }
+
 MobFloatingText ft;
 ft.pos = Vector3Add(hitPos, Vector3Scale(mob.up, 1.5f));
 ft.text = (final_dmg > 0) ? ("-" + std::to_string(final_dmg)) : "БРОНЯ";
@@ -1178,6 +1186,313 @@ proj.summon_trigger = slot.summon_trigger;
 projectiles.push_back(proj);
 }
 }
+float MobManager::EstimateMobDPS(const MobType& type) const
+{
+    float bestDps = 0.0f;
+    for (const auto& atk : type.attacks)
+    {
+        if (!atk.enabled) continue;
+        float avgDmg = (float)(atk.damage.min_val + atk.damage.max_val) * 0.5f;
+        if (avgDmg <= 0.0f) continue;
+        float avgCount = (float)(atk.projectile_count.min_val + atk.projectile_count.max_val) * 0.5f;
+        float cd = std::max(0.1f, atk.GetCooldownSeconds());
+        float dps = (avgDmg * avgCount) / cd;
+        if (dps > bestDps) bestDps = dps;
+    }
+    return bestDps;
+}
+
+bool MobManager::EvaluateBestBaseTarget(MobInstance& mob, const MobType& type, float& outRequiredPower)
+{
+    if (type.sense_aggro <= 0.0f || !ContainsId(type.aggressive_ids, 0))
+        return false;
+
+    float myDps = EstimateMobDPS(type);
+    if (myDps <= 0.1f)
+        return false;
+
+    float mySpeed = std::max(1.0f, type.run_speed > 0.0f ? type.run_speed : type.base_speed);
+    float maxRange = type.sense_aggro * 1.35f;
+
+    bool foundAny = false;
+    float bestScoreTime = 1e30f;
+
+    MobTargetKind bestKind = MobTargetKind::NONE;
+    uint64_t bestTurretUid = 0;
+    uint32_t bestGridId = 0;
+    GridPos bestGridPos = { 0, 0, 0 };
+    Vector3 bestTargetPos = { 0.0f, 0.0f, 0.0f };
+    bool bestBypass = false;
+    float bestReqPower = 0.0f;
+
+    // 1. Приоритетно оцениваем все турели в радиусе агра
+    const auto& allTurrets = turret_manager.GetAllTurrets();
+    for (const auto& t : allTurrets)
+    {
+        if (t.hp <= 0) continue;
+        auto gIt = world_grids.find(t.grid_id);
+        if (gIt == world_grids.end()) continue;
+
+        const BuildGrid& g = gIt->second;
+        Vector3 tWorldPos = g.gridToWorld(t.anchor);
+        float dist = Vector3Distance(mob.pos, tWorldPos);
+        if (dist > maxRange) continue;
+
+        // Считаем сколько стен/фундаментов/блоков перекрывают прямую линию от моба до турели
+        int wallsBlocking = 0;
+        Vector3 rayDir = Vector3Normalize(Vector3Subtract(tWorldPos, mob.pos));
+        int sampleSteps = std::max(1, (int)(dist / 10.0f));
+        for (int s = 1; s < sampleSteps; ++s)
+        {
+            Vector3 samplePt = Vector3Add(mob.pos, Vector3Scale(rayDir, (float)s * 10.0f));
+            GridPos gp = g.worldToGrid(samplePt);
+            if (gp == t.anchor) continue;
+            if (g.foundations.count(gp) || g.blocks.count(gp) || g.drills.count(gp) || g.science_labs.count(gp))
+            {
+                wallsBlocking++;
+            }
+        }
+
+        // Оценочное ХП одной стены/фундамента ~ 150 HP
+        float wallBreakTime = (wallsBlocking * 150.0f) / myDps;
+        float turretKillTime = (float)t.hp / myDps;
+
+        // Вариант А: Идти напрямую и проламывать стены
+        float timeDirect = (dist / mySpeed) + wallBreakTime + turretKillTime;
+        // Вариант Б: Оббежать стены по флангу (+45% к дистанции пути, без траты времени на ломание стен)
+        float timeBypass = (wallsBlocking > 0) ? ((dist * 1.45f) / mySpeed + turretKillTime) : timeDirect;
+
+        bool useBypass = (wallsBlocking > 0 && timeBypass < timeDirect);
+        float effectiveTime = useBypass ? timeBypass : timeDirect;
+
+        // Оценка боевой мощи турели (ХП * ДПС турели)
+        const TurretType* tType = turret_manager.GetTurretType(t.type_id);
+        float turretDps = 25.0f;
+        if (tType)
+        {
+            float avgTDmg = (float)(tType->attack.damage.min_val + tType->attack.damage.max_val) * 0.5f;
+            float avgTCnt = (float)(tType->attack.projectile_count.min_val + tType->attack.projectile_count.max_val) * 0.5f;
+            turretDps = std::max(10.0f, (avgTDmg * avgTCnt) / std::max(0.1f, tType->attack.GetCooldownSeconds()));
+        }
+        float targetPower = (float)t.hp * turretDps * (1.0f + wallsBlocking * 0.25f);
+
+        if (effectiveTime < bestScoreTime)
+        {
+            bestScoreTime = effectiveTime;
+            foundAny = true;
+            bestKind = MobTargetKind::TURRET;
+            bestTurretUid = t.uid;
+            bestGridId = t.grid_id;
+            bestGridPos = t.anchor;
+            bestTargetPos = tWorldPos;
+            bestBypass = useBypass;
+            bestReqPower = targetPower;
+        }
+    }
+
+    // 2. Если турелей в радиусе нет — ищем ближайшую стену / фундамент / завод базы
+    if (!foundAny)
+    {
+        for (const auto& gPair : world_grids)
+        {
+            const BuildGrid& g = gPair.second;
+            if (g.is_empty()) continue;
+            if (Vector3Distance(mob.pos, g.origin) > maxRange + 250.0f) continue;
+
+            auto checkStruct = [&](GridPos gp, float structHp)
+            {
+                Vector3 wp = g.gridToWorld(gp);
+                float dist = Vector3Distance(mob.pos, wp);
+                if (dist > maxRange) return;
+
+                float timeToKill = (dist / mySpeed) + (structHp / myDps);
+                if (timeToKill < bestScoreTime)
+                {
+                    bestScoreTime = timeToKill;
+                    foundAny = true;
+                    bestKind = MobTargetKind::WALL_OR_BLOCK;
+                    bestTurretUid = 0;
+                    bestGridId = g.id;
+                    bestGridPos = gp;
+                    bestTargetPos = wp;
+                    bestBypass = false;
+                    bestReqPower = structHp * 5.0f;
+                }
+            };
+
+            for (const auto& fPair : g.foundations) checkStruct(fPair.first, 150.0f);
+            for (const auto& bPair : g.blocks)      checkStruct(bPair.first, 250.0f);
+            for (const auto& dPair : g.drills)      checkStruct(dPair.first, 200.0f);
+            for (const auto& lPair : g.science_labs)checkStruct(lPair.first, 200.0f);
+        }
+    }
+
+    if (foundAny)
+    {
+        mob.has_target = true;
+        mob.target_is_player = false;
+        mob.target_kind = bestKind;
+        mob.target_turret_uid = bestTurretUid;
+        mob.target_grid_id = bestGridId;
+        mob.target_grid_pos = bestGridPos;
+        mob.bypass_walls = bestBypass;
+        mob.last_known_target_pos = bestTargetPos;
+        mob.memory_timer = std::max(type.chase_memory_time, 6.0f);
+        outRequiredPower = bestReqPower;
+        return true;
+    }
+
+    return false;
+}
+
+void MobManager::FormOrJoinRaid(MobInstance& leader, const MobType& leaderType, float requiredPower)
+{
+    if (leader.raid_id == 0)
+    {
+        leader.raid_id = leader.uid;
+        leader.is_raid_leader = true;
+        leader.raid_gather_timer = 0.0f;
+
+        // Точка сбора стаи на безопасном расстоянии (110 м от цели в сторону лидера)
+        Vector3 fromTarget = Vector3Subtract(leader.pos, leader.last_known_target_pos);
+        if (Vector3LengthSqr(fromTarget) < 0.01f) fromTarget = Vector3Scale(leader.forward, -1.0f);
+        fromTarget = Vector3Normalize(fromTarget);
+        leader.raid_rally_pos = Vector3Add(leader.last_known_target_pos, Vector3Scale(fromTarget, 125.0f));
+    }
+
+    float groupPower = (float)std::max(1, leader.hp) * std::max(1.0f, EstimateMobDPS(leaderType));
+    float callRadius = std::max(180.0f, leaderType.sense_aggro * 1.8f);
+
+    // Созываем всех подвижных союзников (friendly_ids, у которых скорость != 0)
+    for (auto& ally : active_mobs)
+    {
+        if (ally.uid == leader.uid) continue;
+        if (ally.raid_id != 0 && ally.raid_id != leader.raid_id) continue;
+        if (!ContainsId(leaderType.friendly_ids, ally.type_id)) continue;
+
+        const MobType* allyType = GetMobType(ally.type_id);
+        if (!allyType) continue;
+
+        // Только подвижные мобы (скорость не равна 0)
+        if (allyType->run_speed <= 0.0f && allyType->base_speed <= 0.0f)
+            continue;
+
+        if (Vector3Distance(leader.pos, ally.pos) > callRadius)
+            continue;
+
+        ally.raid_id = leader.raid_id;
+        ally.is_raid_leader = false;
+        ally.has_target = true;
+        ally.target_is_player = false;
+        ally.target_kind = leader.target_kind;
+        ally.target_turret_uid = leader.target_turret_uid;
+        ally.target_grid_id = leader.target_grid_id;
+        ally.target_grid_pos = leader.target_grid_pos;
+        ally.bypass_walls = leader.bypass_walls;
+        ally.last_known_target_pos = leader.last_known_target_pos;
+        ally.raid_rally_pos = leader.raid_rally_pos;
+        ally.memory_timer = std::max(allyType->chase_memory_time, 8.0f);
+
+        if (leader.state == MobAIState::RAID_GATHERING)
+            ally.state = MobAIState::RAID_GATHERING;
+
+        groupPower += (float)std::max(1, ally.hp) * std::max(1.0f, EstimateMobDPS(*allyType));
+        if (groupPower >= requiredPower * 1.1f)
+            break;
+    }
+
+    // Если стая уже набрала достаточную силу — сразу начинаем организованное сближение (RAID_ADVANCE)
+    if (groupPower >= requiredPower)
+    {
+        for (auto& member : active_mobs)
+        {
+            if (member.raid_id == leader.raid_id)
+                member.state = MobAIState::RAID_ADVANCE;
+        }
+    }
+    else
+    {
+        leader.state = MobAIState::RAID_GATHERING;
+    }
+}
+
+void MobManager::TriggerRaidAssault(uint64_t raidId, Vector3 alertPos)
+{
+    if (raidId == 0) return;
+    for (auto& m : active_mobs)
+    {
+        if (m.raid_id != raidId) continue;
+        m.state = MobAIState::RAID_ASSAULT;
+        m.has_target = true;
+        if (Vector3LengthSqr(m.last_known_target_pos) < 0.01f)
+            m.last_known_target_pos = alertPos;
+    }
+}
+
+void MobManager::UpdateRaidsCoordination(float dt)
+{
+    // Группируем участников каждого активного рейда, определяем самого медленного (танка)
+    std::unordered_map<uint64_t, std::vector<size_t>> raids;
+    for (size_t i = 0; i < active_mobs.size(); ++i)
+    {
+        if (active_mobs[i].raid_id != 0)
+        {
+            raids[active_mobs[i].raid_id].push_back(i);
+            active_mobs[i].is_raid_tank = false;
+        }
+    }
+
+    for (auto& rPair : raids)
+    {
+        auto& indices = rPair.second;
+        if (indices.empty()) continue;
+// Находим самого медленного (и самого жирного) моба в группе — он назначается танком авангарда
+size_t tankIdx = indices[0];
+float minSpeed = 1e30f;
+int maxHp = -1;
+bool anyInGathering = false;
+bool anyInAdvance = false;
+float maxGatherTimer = 0.0f;
+for (size_t idx : indices)
+{
+MobInstance& m = active_mobs[idx];
+const MobType* mt = GetMobType(m.type_id);
+float spd = mt ? (mt->run_speed > 0.0f ? mt->run_speed : mt->base_speed) : 10.0f;
+if (spd < minSpeed - 0.1f || (std::fabs(spd - minSpeed) <= 0.1f && m.hp > maxHp))
+{
+minSpeed = spd;
+maxHp = m.hp;
+tankIdx = idx;
+}
+if (m.state == MobAIState::RAID_GATHERING)
+{
+anyInGathering = true;
+m.raid_gather_timer += dt;
+maxGatherTimer = std::max(maxGatherTimer, m.raid_gather_timer);
+}
+if (m.state == MobAIState::RAID_ADVANCE)
+anyInAdvance = true;
+}
+active_mobs[tankIdx].is_raid_tank = true;
+// Если стая собиралась дольше 5.5 секунд — выдвигаемся тем составом, который успел собраться
+if (anyInGathering && maxGatherTimer >= 5.5f)
+{
+for (size_t idx : indices)
+active_mobs[idx].state = MobAIState::RAID_ADVANCE;
+anyInAdvance = true;
+}
+// Проверяем, не пора ли передовому танку подать сигнал к общему штурму (подошёл близко к цели)
+if (anyInAdvance)
+{
+MobInstance& tank = active_mobs[tankIdx];
+float distToTarget = Vector3Distance(tank.pos, tank.last_known_target_pos);
+if (distToTarget <= 45.0f)
+{
+TriggerRaidAssault(rPair.first, tank.last_known_target_pos);
+}
+}
+}
+}
 void MobManager::UpdateMobAI(MobInstance& mob, const MobType& type, const MobUpdateContext& ctx, MobUpdateResult& outResult)
 {
 float dt = ctx.dt;
@@ -1283,39 +1598,90 @@ bestTargetDist = d;
 }
 }
 }
-if (foundEnemy)
-{
-mob.has_target = true;
-mob.target_is_player = enemyIsPlayer;
-mob.target_mob_uid = enemyMobUid;
-mob.last_known_target_pos = enemyPos;
-mob.memory_timer = type.chase_memory_time;
-}
-else if (mob.has_target)
-{
-if (mob.target_is_player)
-mob.last_known_target_pos = ctx.player_pos;
-else
-{
-bool stillAlive = false;
-for (const auto& other : active_mobs)
-{
-if (other.uid == mob.target_mob_uid)
-{
-mob.last_known_target_pos = other.pos;
-stillAlive = true;
-break;
-}
-}
-if (!stillAlive)
-mob.memory_timer = 0.0f;
-}
-mob.memory_timer -= dt;
-if (mob.memory_timer <= 0.0f)
-{
-mob.has_target = false;
-}
-}
+    if (foundEnemy)
+    {
+        mob.has_target = true;
+        mob.target_is_player = enemyIsPlayer;
+        mob.target_kind = enemyIsPlayer ? MobTargetKind::PLAYER : MobTargetKind::MOB;
+        mob.target_mob_uid = enemyMobUid;
+        mob.last_known_target_pos = enemyPos;
+        mob.memory_timer = type.chase_memory_time;
+    }
+    else
+    {
+        // Если живых врагов рядом нет — проверяем турели и стены базы в радиусе агра
+        float reqPower = 0.0f;
+        if (EvaluateBestBaseTarget(mob, type, reqPower))
+        {
+            float myPower = (float)std::max(1, mob.hp) * std::max(1.0f, EstimateMobDPS(type));
+            // Если в соло сил не хватает и моб подвижный — организуем рейд с сородичами
+            if (myPower < reqPower && (type.run_speed > 0.0f || type.base_speed > 0.0f) && mob.state != MobAIState::RAID_ASSAULT)
+            {
+                FormOrJoinRaid(mob, type, reqPower);
+            }
+            else if (mob.raid_id == 0)
+            {
+                mob.state = MobAIState::CHASE;
+            }
+        }
+        else if (mob.has_target)
+        {
+            if (mob.target_kind == MobTargetKind::PLAYER)
+                mob.last_known_target_pos = ctx.player_pos;
+            else if (mob.target_kind == MobTargetKind::MOB)
+            {
+                bool stillAlive = false;
+                for (const auto& other : active_mobs)
+                {
+                    if (other.uid == mob.target_mob_uid)
+                    {
+                        mob.last_known_target_pos = other.pos;
+                        stillAlive = true;
+                        break;
+                    }
+                }
+                if (!stillAlive)
+                    mob.memory_timer = 0.0f;
+            }
+            else if (mob.target_kind == MobTargetKind::TURRET)
+            {
+                bool turretAlive = false;
+                for (const auto& t : turret_manager.GetAllTurrets())
+                {
+                    if (t.uid == mob.target_turret_uid && t.hp > 0)
+                    {
+                        turretAlive = true;
+                        break;
+                    }
+                }
+                if (!turretAlive)
+                    mob.memory_timer = 0.0f;
+            }
+            else if (mob.target_kind == MobTargetKind::WALL_OR_BLOCK)
+            {
+                auto gIt = world_grids.find(mob.target_grid_id);
+                if (gIt == world_grids.end() ||
+                    (!gIt->second.foundations.count(mob.target_grid_pos) &&
+                     !gIt->second.blocks.count(mob.target_grid_pos) &&
+                     !gIt->second.drills.count(mob.target_grid_pos) &&
+                     !gIt->second.science_labs.count(mob.target_grid_pos)))
+                {
+                    mob.memory_timer = 0.0f;
+                }
+            }
+
+            mob.memory_timer -= dt;
+            if (mob.memory_timer <= 0.0f)
+            {
+                mob.has_target = false;
+                mob.target_kind = MobTargetKind::NONE;
+                mob.raid_id = 0;
+                mob.is_raid_leader = false;
+                mob.is_raid_tank = false;
+            }
+        }
+    }
+
 // В бою (CHASE / RETREAT_HIT_AND_RUN) и при побеге (FLEE) радиус max_wander_radius не ограничивает движение.
 // Ограничение зоны действует только в мирном состоянии (патруль / АФК).
 if (mob.state == MobAIState::RETREAT_HIT_AND_RUN && mob.has_target)
@@ -1338,11 +1704,84 @@ if (mob.state == MobAIState::RETREAT_HIT_AND_RUN && mob.has_target)
         return;
     }
 }
-if (mob.has_target)
-{
-    Vector3 toTarget = Vector3Subtract(mob.last_known_target_pos, mob.pos);
-    float distToTarget = Vector3Length(toTarget);
-    Vector3 dirToTarget = (distToTarget > 0.001f) ? Vector3Scale(toTarget, 1.0f / distToTarget) : mob.forward;
+    // Специальная логика движения для фаз сбора и тактического сближения рейда
+    if (mob.has_target && mob.raid_id > 0 && (mob.state == MobAIState::RAID_GATHERING || mob.state == MobAIState::RAID_ADVANCE))
+    {
+        if (mob.state == MobAIState::RAID_GATHERING)
+        {
+            // Летим/идём в точку сбора стаи и ждём сородичей
+            Vector3 toRally = Vector3Subtract(mob.raid_rally_pos, mob.pos);
+            float distRally = Vector3Length(toRally);
+            if (distRally > 12.0f && type.run_speed > 0.0f)
+            {
+                Vector3 dir = Vector3Scale(toRally, 1.0f / distRally);
+                Vector3 smartDir = ComputeSmartSteering(mob, type, dir, distRally, false, dt);
+                mob.vel = Vector3Scale(smartDir, type.run_speed);
+                mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+                SnapMobToSurfaceOrSpace(mob, type);
+                ResolveWorldObstaclesCollision(mob, type);
+                UpdateOrientation(mob, smartDir, mob.up, dt);
+            }
+            else
+            {
+                // На точке сбора смотрим в сторону цели и ждём остальных
+                Vector3 lookDir = Vector3Normalize(Vector3Subtract(mob.last_known_target_pos, mob.pos));
+                UpdateOrientation(mob, lookDir, mob.up, dt);
+                mob.vel = { 0.0f, 0.0f, 0.0f };
+            }
+            return;
+        }
+        else if (mob.state == MobAIState::RAID_ADVANCE)
+        {
+            // Находим танка (самого медленного в группе) и его скорость
+            float slowestSpeed = type.run_speed > 0.0f ? type.run_speed : type.base_speed;
+            Vector3 tankPos = mob.pos;
+            for (const auto& member : active_mobs)
+            {
+                if (member.raid_id != mob.raid_id) continue;
+                const MobType* mType = GetMobType(member.type_id);
+                if (mType)
+                {
+                    float s = mType->run_speed > 0.0f ? mType->run_speed : mType->base_speed;
+                    if (s > 0.0f && s < slowestSpeed) slowestSpeed = s;
+                }
+                if (member.is_raid_tank)
+                    tankPos = member.pos;
+            }
+
+            Vector3 toTarget = Vector3Subtract(mob.last_known_target_pos, mob.pos);
+            float distToTarget = Vector3Length(toTarget);
+            Vector3 dirToTarget = (distToTarget > 0.001f) ? Vector3Scale(toTarget, 1.0f / distToTarget) : mob.forward;
+
+            // Если моб НЕ танк — он держится в эшелоне позади танка на 14 метров, чтобы танк принял первый удар
+            Vector3 formationGoal = mob.last_known_target_pos;
+            if (!mob.is_raid_tank)
+            {
+                Vector3 backFromTank = Vector3Subtract(tankPos, Vector3Scale(dirToTarget, 14.0f));
+                formationGoal = backFromTank;
+            }
+
+            Vector3 toGoal = Vector3Subtract(formationGoal, mob.pos);
+            float distGoal = Vector3Length(toGoal);
+            if (distGoal > 2.5f && slowestSpeed > 0.0f)
+            {
+                Vector3 moveDir = Vector3Scale(toGoal, 1.0f / distGoal);
+                Vector3 smartDir = ComputeSmartSteering(mob, type, moveDir, distGoal, false, dt);
+                mob.vel = Vector3Scale(smartDir, slowestSpeed);
+                mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+                SnapMobToSurfaceOrSpace(mob, type);
+                ResolveWorldObstaclesCollision(mob, type);
+                UpdateOrientation(mob, smartDir, mob.up, dt);
+            }
+            return;
+        }
+    }
+
+    if (mob.has_target)
+    {
+        Vector3 toTarget = Vector3Subtract(mob.last_known_target_pos, mob.pos);
+        float distToTarget = Vector3Length(toTarget);
+        Vector3 dirToTarget = (distToTarget > 0.001f) ? Vector3Scale(toTarget, 1.0f / distToTarget) : mob.forward;
     UpdateOrientation(mob, dirToTarget, mob.up, dt);
     bool inAnyAttackRange = false;
     for (int s = 0; s < 3; ++s)
@@ -1489,9 +1928,42 @@ float stepDist = proj.speed * dt;
 Vector3 prevPos = proj.pos;
 proj.pos = Vector3Add(proj.pos, Vector3Scale(proj.dir, stepDist));
 proj.traveled_distance += stepDist;
-bool destroyProj = (proj.traveled_distance >= proj.max_distance);
-if (!destroyProj && IsPointInsideAnyPlanet(proj.pos, -0.5f))
-destroyProj = true;
+        bool destroyProj = (proj.traveled_distance >= proj.max_distance);
+        if (!destroyProj && IsPointInsideAnyPlanet(proj.pos, -0.5f))
+            destroyProj = true;
+
+        // Проверка попадания вражеских снарядов по турелям и постройкам/стенам базы
+        if (!destroyProj && proj.damage > 0)
+        {
+            if (turret_manager.DamageTurretAtWorldPos(proj.pos, proj.radius, proj.damage))
+            {
+                destroyProj = true;
+            }
+            else
+            {
+                for (const auto& gPair : world_grids)
+                {
+                    const BuildGrid& g = gPair.second;
+                    if (g.is_empty() || Vector3DistanceSqr(proj.pos, g.origin) > 300.0f * 300.0f)
+                        continue;
+
+                    GridPos gp = g.worldToGrid(proj.pos);
+                    if (g.foundations.count(gp) || g.blocks.count(gp) || g.drills.count(gp) || g.science_labs.count(gp) || g.conveyors.count(gp))
+                    {
+                        MobDamageBuildingEvent bEv;
+                        bEv.attacker_uid = proj.owner_mob_uid;
+                        bEv.grid_id = g.id;
+                        bEv.grid_pos = gp;
+                        bEv.damage = proj.damage;
+                        bEv.hit_pos = proj.pos;
+                        outResult.building_damage_events.push_back(bEv);
+                        destroyProj = true;
+                        break;
+                    }
+                }
+            }
+        }
+
 if (!destroyProj)
 {
 float hitR = ctx.player_radius + proj.radius;
@@ -1670,6 +2142,9 @@ return result;
                 ++i;
         }
     }
+
+    // Координация групповых рейдов (определение танка авангарда, скорости группы и сигнала к штурму)
+    UpdateRaidsCoordination(ctx.dt);
 
     // Обновление ИИ только для мобов внутри дистанции симуляции (дальние замораживаются до приближения)
     for (size_t i = 0; i < active_mobs.size(); ++i)

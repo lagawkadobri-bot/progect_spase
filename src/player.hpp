@@ -96,7 +96,23 @@ public:
     void draw(const Model& laser_m, const Model& boom_m) const;
 };
 
+struct ImpactDebrisParticle
+{
+    Vector3 pos = { 0.0f, 0.0f, 0.0f };
+    Vector3 vel = { 0.0f, 0.0f, 0.0f };
+    float rot = 0.0f;
+    float rot_speed = 0.0f;
+    float size = 0.12f;
+    Rectangle uv_rect = { 0.0f, 0.0f, 1.0f, 1.0f }; // Нормализованный вырез 4x4 или 8x8 px из текстуры
+    Texture2D texture = { 0 };
+    Color tint = WHITE;
+    float life = 0.0f;
+    float max_life = 0.8f;
+};
+
 void PlayDropPickupSound();
 void PlayDropThrowSound();
 void SpawnCraftSparks(Vector2 center, int totalIngredientsCount);
 void UpdateAndDrawCraftSparks();
+void SpawnImpactDebris(Vector3 hitPoint, Vector3 hitNormal, Texture2D tex, Color tint, float impactSpeed);
+void UpdateAndDrawImpactDebris(const Camera3D& camera);

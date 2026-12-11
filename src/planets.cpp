@@ -1,4 +1,5 @@
 #include "planets.hpp"
+#include "player.hpp"
 #include <sstream>
 
 std::vector<PlanetData> world_planets;
@@ -1249,6 +1250,8 @@ void DrawPlanetsFarAndMid(const Camera3D& cam)
 }
 }
 
+static const PlanetBlockType* ResolvePlanetCellBlockType(const PlanetData& pd, const PlanetTriFace& cell, int layer, int surfLayer);
+
 void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& playerHp, float playerRadius)
 {
     for (size_t i = 0; i < world_planets.size(); i++)
@@ -1259,10 +1262,43 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
         if (dist > pd.gravity_radius) continue;
 
         BuildPlanetIcosphere(pd);
+        BuildPlanetOres(pd);
         Vector3 radialDir = (dist > 0.001f) ? Vector3Scale(rel, 1.0f / dist) : Vector3{ 0.0f, 1.0f, 0.0f };
 
         bool bounced = false;
-        auto applyImpactAndBounce = [&](const Vector3& normalDir, float impactSpeed) {
+        bool debrisSpawned = false;
+
+        auto getBlockVisuals = [&](const PlanetTriFace* hitCell, int hitLayer, Texture2D& outTex, Color& outTint) {
+            outTex = fallbackGrayTex;
+            outTint = WHITE;
+            if (hitCell != nullptr)
+            {
+                int clampedL = std::max(0, std::min(hitLayer, hitCell->surface_layer));
+                const PlanetBlockType* bt = ResolvePlanetCellBlockType(pd, *hitCell, clampedL, hitCell->surface_layer);
+                if (bt && bt->tex.id != 0)
+                {
+                    outTex = bt->tex;
+                }
+                else
+                {
+                    int slotIdx = ResolvePlanetCellLayerSlot(pd, *hitCell, clampedL, hitCell->surface_layer);
+                    outTint = Color{ (unsigned char)(110 + slotIdx * 15), (unsigned char)(110 + slotIdx * 15), (unsigned char)(115 + slotIdx * 15), 255 };
+                }
+            }
+            else
+            {
+                const PlanetBlockType* deepBt = GetPlanetBlockTypeById(pd.layer_block_ids[3]);
+                if (deepBt && deepBt->tex.id != 0) outTex = deepBt->tex;
+                else outTint = DARKGRAY;
+            }
+        };
+
+        auto applyImpactAndBounce = [&](const Vector3& normalDir, float impactSpeed, const Vector3& hitPoint, Texture2D surfaceTex, Color surfaceTint) {
+            if (impactSpeed >= 1.5f && !debrisSpawned)
+            {
+                SpawnImpactDebris(hitPoint, normalDir, surfaceTex, surfaceTint, impactSpeed);
+                debrisSpawned = true;
+            }
             if (impactSpeed > 2.5f)
             {
                 int dmg = (int)((impactSpeed - 2.0f) * 8.0f);
@@ -1286,13 +1322,53 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
             }
         };
 
+        // 0. Коллизия с рудными жилами планеты (и спавн осколков руды при ударе >= 1.5 м/с)
+        for (size_t o = 0; o < pd.spawned_ores.size(); o++)
+        {
+            const PlanetOreNode& ore = pd.spawned_ores[o];
+            if (ore.hp == 0) continue;
+
+            float hitR = ore.radius + playerRadius;
+            float dSq = Vector3DistanceSqr(playerPos, ore.world_pos);
+            if (dSq < hitR * hitR)
+            {
+                float dOre = std::sqrt(dSq);
+                Vector3 oreNormal = (dOre > 0.0001f)
+                    ? Vector3Scale(Vector3Subtract(playerPos, ore.world_pos), 1.0f / dOre)
+                    : radialDir;
+                Vector3 hitPt = Vector3Add(ore.world_pos, Vector3Scale(oreNormal, ore.radius));
+                float impactSpeed = Vector3Length(playerVel);
+
+                Texture2D oreTex = fallbackGrayTex;
+                Color oreTint = GOLD;
+                const PlanetOreType* oreInfo = GetPlanetOreTypeById(ore.ore_type_id);
+                if (oreInfo && oreInfo->tex.id != 0 && oreInfo->tex.id != fallbackGrayTex.id)
+                {
+                    oreTex = oreInfo->tex;
+                    oreTint = WHITE;
+                }
+
+                playerPos = Vector3Add(ore.world_pos, Vector3Scale(oreNormal, hitR + 0.05f));
+                applyImpactAndBounce(oreNormal, impactSpeed, hitPt, oreTex, oreTint);
+
+                rel = Vector3Subtract(playerPos, pd.center);
+                dist = Vector3Length(rel);
+                radialDir = (dist > 0.001f) ? Vector3Scale(rel, 1.0f / dist) : Vector3{ 0.0f, 1.0f, 0.0f };
+            }
+        }
+
         // 1. Жёсткая коллизия с ядром бедрока
         float minBedrockDist = pd.bedrock_radius + playerRadius;
         if (dist < minBedrockDist)
         {
             float impactSpeed = Vector3Length(playerVel);
+            Vector3 hitPt = Vector3Add(pd.center, Vector3Scale(radialDir, pd.bedrock_radius));
+            Texture2D bedTex = fallbackGrayTex;
+            Color bedTint = DARKGRAY;
+            getBlockVisuals(nullptr, 0, bedTex, bedTint);
+
             playerPos = Vector3Add(pd.center, Vector3Scale(radialDir, minBedrockDist + 0.08f));
-            applyImpactAndBounce(radialDir, impactSpeed);
+            applyImpactAndBounce(radialDir, impactSpeed, hitPt, bedTex, bedTint);
 
             rel = Vector3Subtract(playerPos, pd.center);
             dist = Vector3Length(rel);
@@ -1341,17 +1417,24 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
                 // Толкаем вниз (от потолка) ТОЛЬКО если игрок летит вверх и его центр реально ниже середины слоя
                 bool hitCeiling = (dist < midLayerR) && (radVel > 0.15f) && !IsCellSolid(pd, gid, l - 1, surf);
 
+                Texture2D blkTex = fallbackGrayTex;
+                Color blkTint = WHITE;
+                getBlockVisuals(&cell, l, blkTex, blkTint);
+
                 if (!hitCeiling)
                 {
+                    Vector3 hitPt = Vector3Add(pd.center, Vector3Scale(radialDir, topR));
                     float push = (topR - (dist - playerRadius)) + 0.05f;
                     playerPos = Vector3Add(playerPos, Vector3Scale(radialDir, push));
-                    applyImpactAndBounce(radialDir, impactSpeed);
+                    applyImpactAndBounce(radialDir, impactSpeed, hitPt, blkTex, blkTint);
                 }
                 else
                 {
+                    Vector3 downNormal = Vector3Negate(radialDir);
+                    Vector3 hitPt = Vector3Add(pd.center, Vector3Scale(radialDir, botR));
                     float push = ((dist + playerRadius) - botR) + 0.05f;
                     playerPos = Vector3Subtract(playerPos, Vector3Scale(radialDir, push));
-                    applyImpactAndBounce(Vector3Negate(radialDir), impactSpeed);
+                    applyImpactAndBounce(downNormal, impactSpeed, hitPt, blkTex, blkTint);
                 }
 
                 rel = Vector3Subtract(playerPos, pd.center);
@@ -1394,7 +1477,7 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
                 uint32_t nGid = mBase + (uint32_t)cIdx;
                 int nSurf = nCell.surface_layer;
 
-                bool hasWallAtPlayerHeight = false;
+                int hitWallLayer = -1;
                 for (int checkL = curLayer - 1; checkL <= curLayer + 1; checkL++)
                 {
                     if (!IsCellSolid(pd, nGid, checkL, nSurf)) continue;
@@ -1403,11 +1486,11 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
                     float topR = pd.bedrock_radius + (float)(checkL + 1) * pd.layer_height + 0.15f;
                     if (dist - playerRadius < topR - 0.25f && dist + playerRadius > botR + 0.25f)
                     {
-                        hasWallAtPlayerHeight = true;
+                        hitWallLayer = checkL;
                         break;
                     }
                 }
-                if (!hasWallAtPlayerHeight) continue;
+                if (hitWallLayer < 0) continue;
 
                 // Проверяем расстояние от игрока до ближайшей точки на треугольнике nCell на высоте dist
                 std::array<Vector3, 3> tv = {{
@@ -1445,8 +1528,12 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
                     Vector3 pushDir = (wallDist > 0.0001f)
                         ? Vector3Scale(fromWall, 1.0f / wallDist)
                         : Vector3Normalize(Vector3Subtract(cell.normal, nCell.normal));
+                    Texture2D wallTex = fallbackGrayTex;
+                    Color wallTint = WHITE;
+                    getBlockVisuals(&nCell, hitWallLayer, wallTex, wallTint);
+
                     playerPos = Vector3Add(playerPos, Vector3Scale(pushDir, (wallPad - wallDist) + 0.05f));
-                    applyImpactAndBounce(pushDir, impactSpeed);
+                    applyImpactAndBounce(pushDir, impactSpeed, bestClosest, wallTex, wallTint);
 
                     rel = Vector3Subtract(playerPos, pd.center);
                     dist = Vector3Length(rel);

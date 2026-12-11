@@ -1,4 +1,5 @@
 #include "structurs.hpp"
+#include "turrets.hpp"
 #include "rlgl.h"
 #include <sstream>
 
@@ -298,14 +299,27 @@ return true;
 break;
 }
 }
-// 3. В научную станцию спереди
-if (insert_item_to_lab(g, frontPos, (unsigned)ins.item_id, (unsigned)ins.count))
-{
-ins.count = 0;
-if (ins.filter_on == 0) ins.item_id = 0;
-return true;
-}
-return false;
+    // 3. В научную станцию спереди
+    if (insert_item_to_lab(g, frontPos, (unsigned)ins.item_id, (unsigned)ins.count))
+    {
+        ins.count = 0;
+        if (ins.filter_on == 0) ins.item_id = 0;
+        return true;
+    }
+
+    // 4. В турель спереди
+    if (turret_manager.CanInsertAmmoAt(g.id, frontPos, (unsigned)ins.item_id))
+    {
+        if (turret_manager.InsertAmmoAt(g.id, frontPos, (unsigned)ins.item_id, (unsigned)ins.count))
+        {
+            ins.count = 0;
+            if (ins.filter_on == 0) ins.item_id = 0;
+            return true;
+        }
+    }
+
+    return false;
+
 }
 void tick_all_inserters()
 {

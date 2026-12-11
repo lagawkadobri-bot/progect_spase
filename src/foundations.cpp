@@ -1,5 +1,6 @@
 #include "structurs.hpp"
 #include "planets.hpp"
+#include "turrets.hpp"
 #include <sstream>
 
 std::unordered_map<uint32_t, BuildGrid> world_grids;
@@ -159,6 +160,9 @@ static bool is_local_cell_solid(const BuildGrid& g, GridPos cell)
             cell.y >= pair.first.y - r && cell.y <= pair.first.y + r &&
             cell.z >= pair.first.z - r && cell.z <= pair.first.z + r) return true;
     }
+    // 7. Турели
+    if (turret_manager.IsCellOccupiedByTurret(g.id, cell)) return true;
+
     return false;
 }
 
@@ -193,6 +197,8 @@ bool BuildGrid::has_box_support(GridPos anchor, BlockSize sz) const
 
 bool BuildGrid::is_box_free(GridPos anchor, BlockSize sz) const
 {
+    if (!turret_manager.IsBoxFreeOfTurrets(id, anchor, sz)) return false;
+
     int minX = anchor.x, maxX = anchor.x + sz.x - 1;
     int minY = anchor.y, maxY = anchor.y + sz.y - 1;
     int minZ = anchor.z, maxZ = anchor.z + sz.z - 1;
@@ -486,6 +492,8 @@ void dismantle_foundation(GridTarget target, inventori& inv, Vector3 dropPos)
 
     if (g.foundations.empty() && !hasOtherBuildings)
     {
+        uint32_t deadGridId = g.id;
+        turret_manager.RemoveTurretsOnGrid(deadGridId);
         world_grids.erase(gIt);
     }
 }

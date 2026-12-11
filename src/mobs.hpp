@@ -33,7 +33,19 @@ enum class MobAIState : uint8_t
     ATTACK = 3,
     FLEE = 4,
     RETREAT_HIT_AND_RUN = 5,
-    RETURN_TO_SPAWN = 6
+    RETURN_TO_SPAWN = 6,
+    RAID_GATHERING = 7, // Сбор стаи перед атакой на укреплённую базу/турель
+    RAID_ADVANCE = 8,   // Тактическое сближение строем (танки впереди, скорость по самому медленному)
+    RAID_ASSAULT = 9    // Общий штурм по сигналу танка
+};
+
+enum class MobTargetKind : uint8_t
+{
+    NONE = 0,
+    PLAYER = 1,
+    MOB = 2,
+    TURRET = 3,
+    WALL_OR_BLOCK = 4
 };
 
 struct MobIntRange
@@ -200,10 +212,22 @@ struct MobInstance
     // Память и цели ИИ
     bool has_target = false;
     bool target_is_player = false;
+    MobTargetKind target_kind = MobTargetKind::NONE;
     uint64_t target_mob_uid = 0;
+    uint64_t target_turret_uid = 0;
+    uint32_t target_grid_id = 0;
+    GridPos target_grid_pos = { 0, 0, 0 };
+    bool bypass_walls = false; // true = моб решил оббежать стены, false = проламывает стены напрямую
     Vector3 last_known_target_pos = { 0.0f, 0.0f, 0.0f };
     float memory_timer = 0.0f;
     float sense_timer = 0.0f;
+
+    // Параметры группового рейда (стаи)
+    uint64_t raid_id = 0;        // 0 = не в рейде, > 0 = UID лидера/группы рейда
+    bool is_raid_leader = false;
+    bool is_raid_tank = false;   // Самый медленный моб в группе (идёт в авангарде)
+    Vector3 raid_rally_pos = { 0.0f, 0.0f, 0.0f };
+    float raid_gather_timer = 0.0f;
 
     // Отступление после попадания (on_hit_action == 4)
     float hit_and_run_target_dist = 0.0f;
@@ -226,6 +250,15 @@ struct MobDamagePlayerEvent
     Vector3 hit_pos = { 0.0f, 0.0f, 0.0f };
 };
 
+struct MobDamageBuildingEvent
+{
+    uint64_t attacker_uid = 0;
+    uint32_t grid_id = 0;
+    GridPos grid_pos = { 0, 0, 0 };
+    int damage = 0;
+    Vector3 hit_pos = { 0.0f, 0.0f, 0.0f };
+};
+
 struct MobDeathEvent
 {
     uint64_t mob_uid = 0;
@@ -237,6 +270,7 @@ struct MobDeathEvent
 struct MobUpdateResult
 {
     std::vector<MobDamagePlayerEvent> player_damage_events;
+    std::vector<MobDamageBuildingEvent> building_damage_events;
     std::vector<MobDeathEvent> death_events;
 };
 
@@ -300,6 +334,13 @@ private:
     // Вспомогательный спавн призванного миньона с проверкой лимитов
     int CountActiveMinionsOf(uint64_t summonerUid) const;
     void TrySummonFromAttack(int summonMobId, Vector3 spawnPos, uint64_t summonerUid, int maxActiveMobs, int maxPerSummoner);
+
+    // Оценка боевой мощи, выбор целей базы (турели/стены) и управление стайными рейдами
+    float EstimateMobDPS(const MobType& type) const;
+    bool EvaluateBestBaseTarget(MobInstance& mob, const MobType& type, float& outRequiredPower);
+    void FormOrJoinRaid(MobInstance& leader, const MobType& leaderType, float requiredPower);
+    void TriggerRaidAssault(uint64_t raidId, Vector3 alertPos);
+    void UpdateRaidsCoordination(float dt);
 
     // ИИ, сенсоры и стрельба
     void UpdateMobAI(MobInstance& mob, const MobType& type, const MobUpdateContext& ctx, MobUpdateResult& outResult);

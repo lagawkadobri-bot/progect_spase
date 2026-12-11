@@ -1,4 +1,5 @@
 #include "structurs.hpp"
+#include "turrets.hpp"
 #include "rlgl.h"
 #include <unordered_set>
 #include <sstream>
@@ -239,7 +240,7 @@ void ping_unconnected_conveyors(BuildGrid& g)
             for (int d = 0; d < 6; d++)
             {
                 GridPos np = { pair.first.x + dirs[d].x, pair.first.y + dirs[d].y, pair.first.z + dirs[d].z };
-                if (!can_place_conveyor_at(g, np))
+                if (!can_place_conveyor_at(g, np) || turret_manager.IsCellOccupiedByTurret(g.id, np))
                 {
                     h.connected = 1;
                     break;
@@ -250,7 +251,7 @@ void ping_unconnected_conveyors(BuildGrid& g)
         {
             GridPos off = h.get_next_offset();
             GridPos np = { pair.first.x + off.x, pair.first.y + off.y, pair.first.z + off.z };
-            if (!can_place_conveyor_at(g, np))
+            if (!can_place_conveyor_at(g, np) || turret_manager.IsCellOccupiedByTurret(g.id, np))
             {
                 h.connected = 1;
             }
@@ -327,6 +328,14 @@ static bool try_send_to_target(BuildGrid& g, GridPos senderPos, GridPos targetPo
                     return true;
                 }
                 break;
+            }
+        }
+
+        if (turret_manager.CanInsertAmmoAt(g.id, targetPos, itemId))
+        {
+            if (turret_manager.InsertAmmoAt(g.id, targetPos, itemId, count))
+            {
+                return true;
             }
         }
     }

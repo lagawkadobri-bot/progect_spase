@@ -588,6 +588,25 @@ void gg::move()
                     data.xyz = Vector3Add(mPos, Vector3Scale(pushNormal, hitRadius + 0.05f));
 
                     float impactSpeed = Vector3Length(data.speed_enertion);
+                    if (impactSpeed >= 1.5f)
+                    {
+                        float meteorWorldRad = (float)met.radius * radius_m;
+                        Vector3 hitPoint = Vector3Add(mPos, Vector3Scale(pushNormal, meteorWorldRad));
+
+                        Texture2D meteorTex = { 0 };
+                        const OreType& oreInfo = met.get_ore_info();
+                        if (oreInfo.tex3d.id != 0)
+                        {
+                            meteorTex = oreInfo.tex3d;
+                        }
+                        else if (met.ore_idx < meteor_textures.size() && meteor_textures[met.ore_idx].id != 0)
+                        {
+                            meteorTex = meteor_textures[met.ore_idx];
+                        }
+
+                        SpawnImpactDebris(hitPoint, pushNormal, meteorTex, WHITE, impactSpeed);
+                    }
+
                     if (impactSpeed > 8.5f)
                     {
                         int damage = (int)((impactSpeed - 8.5f) * 5.0f);
@@ -1312,9 +1331,184 @@ void gg::DrawSpaceDust() const
     }
 }
 
+static std::vector<ImpactDebrisParticle> impact_debris_pool;
+
+void SpawnImpactDebris(Vector3 hitPoint, Vector3 hitNormal, Texture2D tex, Color tint, float impactSpeed)
+{
+    if (impactSpeed < 1.5f) return;
+
+    int count = std::clamp((int)(impactSpeed * 6.0f), 12, 95);
+    float launchScale = std::clamp(impactSpeed * 1.15f, 4.0f, 38.0f);
+
+    Vector3 nrm = (Vector3LengthSqr(hitNormal) > 0.0001f)
+        ? Vector3Normalize(hitNormal)
+        : Vector3{ 0.0f, 1.0f, 0.0f };
+
+    // Базис вокруг нормали для формирования конуса разлёта
+    Vector3 refUp = (std::fabs(nrm.y) < 0.95f) ? Vector3{ 0.0f, 1.0f, 0.0f } : Vector3{ 1.0f, 0.0f, 0.0f };
+    Vector3 tangent = Vector3Normalize(Vector3CrossProduct(refUp, nrm));
+    Vector3 bitangent = Vector3CrossProduct(nrm, tangent);
+
+    // Вырезаем случайный квадратик 4x4 или 8x8 пикселей из текстуры
+    int patchPx = (GetRandomValue(0, 1) == 0) ? 4 : 8;
+    Rectangle uvRect = { 0.0f, 0.0f, 1.0f, 1.0f };
+    if (tex.id != 0 && tex.width > 0 && tex.height > 0)
+    {
+        int wPx = std::min(patchPx, tex.width);
+        int hPx = std::min(patchPx, tex.height);
+        int maxStartX = std::max(0, tex.width - wPx);
+        int maxStartY = std::max(0, tex.height - hPx);
+        int sx = (maxStartX > 0) ? GetRandomValue(0, maxStartX) : 0;
+        int sy = (maxStartY > 0) ? GetRandomValue(0, maxStartY) : 0;
+
+        uvRect.x = (float)sx / (float)tex.width;
+        uvRect.y = (float)sy / (float)tex.height;
+        uvRect.width = (float)wPx / (float)tex.width;
+        uvRect.height = (float)hPx / (float)tex.height;
+    }
+
+    if (impact_debris_pool.size() > 1200)
+    {
+        impact_debris_pool.erase(impact_debris_pool.begin(), impact_debris_pool.begin() + count);
+    }
+
+    for (int i = 0; i < count; i++)
+    {
+        // Направление в широком конусе вокруг hitNormal + случайный разброс во все стороны
+        float phi = ((float)GetRandomValue(0, 3599) / 10.0f) * DEG2RAD;
+        float coneSpread = (float)GetRandomValue(25, 130) / 100.0f;
+        Vector3 coneDir = Vector3Add(
+            nrm,
+            Vector3Add(
+                Vector3Scale(tangent, std::cos(phi) * coneSpread),
+                Vector3Scale(bitangent, std::sin(phi) * coneSpread)
+            )
+        );
+
+        Vector3 omniRand = {
+            (float)GetRandomValue(-100, 100) / 100.0f,
+            (float)GetRandomValue(-100, 100) / 100.0f,
+            (float)GetRandomValue(-100, 100) / 100.0f
+        };
+        Vector3 dir = Vector3Add(coneDir, Vector3Scale(omniRand, 0.65f));
+        if (Vector3LengthSqr(dir) > 0.0001f) dir = Vector3Normalize(dir);
+        else dir = nrm;
+
+        float speedJitter = (float)GetRandomValue(60, 155) / 100.0f;
+        float maxL = (float)GetRandomValue(140, 240) / 100.0f;
+
+        ImpactDebrisParticle p;
+        p.pos = Vector3Add(hitPoint, Vector3Scale(nrm, 0.12f));
+        p.vel = Vector3Scale(dir, launchScale * speedJitter);
+        p.rot = (float)GetRandomValue(0, 359);
+        p.rot_speed = (float)GetRandomValue(-620, 620);
+        p.size = (float)GetRandomValue(10, 22) / 100.0f;
+        p.uv_rect = uvRect;
+        p.texture = tex;
+        p.tint = tint;
+        p.life = maxL;
+        p.max_life = maxL;
+
+        // Небольшой индивидуальный сдвиг UV внутри текстуры для разнообразия осколков
+        if (tex.id != 0 && tex.width > patchPx && tex.height > patchPx)
+        {
+            int sx = GetRandomValue(0, tex.width - patchPx);
+            int sy = GetRandomValue(0, tex.height - patchPx);
+            p.uv_rect.x = (float)sx / (float)tex.width;
+            p.uv_rect.y = (float)sy / (float)tex.height;
+        }
+
+        impact_debris_pool.push_back(p);
+    }
+}
+
+void UpdateAndDrawImpactDebris(const Camera3D& camera)
+{
+    if (impact_debris_pool.empty()) return;
+
+    float dt = GetFrameTime();
+    if (dt > 0.05f) dt = 0.05f;
+    if (dt < 0.0f) dt = 0.0f;
+
+    Vector3 camDir = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    Vector3 camRight = Vector3Normalize(Vector3CrossProduct(camDir, camera.up));
+    Vector3 camUp = Vector3CrossProduct(camRight, camDir);
+
+    // 1. Отрисовка текстурных осколков (3D-квады с вырезом uv_rect)
+    rlDisableBackfaceCulling();
+    for (size_t i = 0; i < impact_debris_pool.size(); i++)
+    {
+        const ImpactDebrisParticle& p = impact_debris_pool[i];
+        if (p.texture.id == 0) continue;
+
+        float lifeRatio = std::clamp(p.life / p.max_life, 0.0f, 1.0f);
+        float alpha = (lifeRatio > 0.35f) ? 1.0f : (lifeRatio / 0.35f);
+        Color col = Fade(p.tint, alpha);
+
+
+        float rad = p.rot * DEG2RAD;
+        float c = std::cos(rad);
+        float s = std::sin(rad);
+        float half = p.size * 0.5f;
+
+        Vector3 rightRot = Vector3Add(Vector3Scale(camRight, c * half), Vector3Scale(camUp, s * half));
+        Vector3 upRot    = Vector3Add(Vector3Scale(camRight, -s * half), Vector3Scale(camUp, c * half));
+
+        Vector3 v0 = Vector3Subtract(Vector3Subtract(p.pos, rightRot), upRot);
+        Vector3 v1 = Vector3Subtract(Vector3Add(p.pos, rightRot), upRot);
+        Vector3 v2 = Vector3Add(Vector3Add(p.pos, rightRot), upRot);
+        Vector3 v3 = Vector3Add(Vector3Subtract(p.pos, rightRot), upRot);
+
+        float u0 = p.uv_rect.x;
+        float vTex0 = p.uv_rect.y;
+        float u1 = p.uv_rect.x + p.uv_rect.width;
+        float vTex1 = p.uv_rect.y + p.uv_rect.height;
+
+        rlSetTexture(p.texture.id);
+        rlBegin(RL_QUADS);
+            rlColor4ub(col.r, col.g, col.b, col.a);
+            rlNormal3f(-camDir.x, -camDir.y, -camDir.z);
+
+            rlTexCoord2f(u0, vTex1); rlVertex3f(v0.x, v0.y, v0.z);
+            rlTexCoord2f(u1, vTex1); rlVertex3f(v1.x, v1.y, v1.z);
+            rlTexCoord2f(u1, vTex0); rlVertex3f(v2.x, v2.y, v2.z);
+            rlTexCoord2f(u0, vTex0); rlVertex3f(v3.x, v3.y, v3.z);
+        rlEnd();
+        rlSetTexture(0);
+    }
+    rlEnableBackfaceCulling();
+
+    // 2. Отрисовка осколков без текстуры (цветные кубики) и обновление физики
+    for (int i = (int)impact_debris_pool.size() - 1; i >= 0; i--)
+    {
+        ImpactDebrisParticle& p = impact_debris_pool[i];
+
+        if (p.texture.id == 0)
+        {
+            float lifeRatio = std::clamp(p.life / p.max_life, 0.0f, 1.0f);
+            float alpha = (lifeRatio > 0.35f) ? 1.0f : (lifeRatio / 0.35f);
+            DrawCube(p.pos, p.size, p.size, p.size, Fade(p.tint, alpha));
+        }
+
+        p.life -= dt;
+        if (p.life <= 0.0f)
+        {
+            impact_debris_pool[i] = impact_debris_pool.back();
+            impact_debris_pool.pop_back();
+            continue;
+        }
+
+        p.pos = Vector3Add(p.pos, Vector3Scale(p.vel, dt));
+        p.vel = Vector3Scale(p.vel, std::max(0.0f, 1.0f - 0.75f * dt));
+        p.rot += p.rot_speed * dt;
+
+    }
+}
+
 void gg::draw(const Model& laser_m, const Model& boom_m) const
 {
     DrawSpaceDust();
+    UpdateAndDrawImpactDebris(data.camera);
 
     Vector3 forward = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
     Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, data.camera.up));
