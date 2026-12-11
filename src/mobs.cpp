@@ -191,6 +191,83 @@ namespace
     {
         return std::find(list.begin(), list.end(), id) != list.end();
     }
+
+    // Проверка пересечения сферы (center, radius) с метеоритами в чанке и постройками базы.
+    // Возвращает true при наличии препятствия и заполняет вектор выталкивания pushOut.
+    bool CheckWorldObstacleSphere(Vector3 center, float radius, Vector3& outPushDir, float& outPenetration)
+    {
+        bool hit = false;
+        Vector3 totalPush = { 0.0f, 0.0f, 0.0f };
+        float maxPen = 0.0f;
+
+        // 1. Проверка метеоритов в текущем чанке
+        GridPos ch = WorldToChunkCoord(center);
+        int sIdx = GetShardIndexForChunk(ch);
+        if (sIdx >= 0 && sIdx < NUM_SHARDS)
+        {
+            auto cIt = shards[sIdx].chunks.find(ch);
+            if (cIt != shards[sIdx].chunks.end())
+            {
+                for (const auto& m : cIt->second.meteors)
+                {
+                    if (m.hp == 0 || m.radius == 0) continue;
+                    Vector3 mPos = m.spawn_grid.toWorld();
+                    float mRad = (float)m.radius;
+                    float sumR = radius + mRad;
+                    float distSq = Vector3DistanceSqr(center, mPos);
+                    if (distSq < sumR * sumR)
+                    {
+                        float dist = std::sqrt(distSq);
+                        Vector3 n = (dist > 0.001f) ? Vector3Scale(Vector3Subtract(center, mPos), 1.0f / dist) : Vector3{ 0.0f, 1.0f, 0.0f };
+                        float pen = sumR - dist;
+                        totalPush = Vector3Add(totalPush, Vector3Scale(n, pen));
+                        maxPen = std::max(maxPen, pen);
+                        hit = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Проверка построек и фундаментов базы (world_grids)
+        for (const auto& gPair : world_grids)
+        {
+            const BuildGrid& g = gPair.second;
+            if (g.is_empty()) continue;
+
+            // Быстрый отсев дальних баз (радиус базы с запасом 300 м)
+            if (Vector3DistanceSqr(center, g.origin) > 300.0f * 300.0f)
+                continue;
+
+            auto checkCellSphere = [&](GridPos gp, float cellHalfSize)
+            {
+                Vector3 wp = g.gridToWorld(gp);
+                float sumR = radius + cellHalfSize;
+                float distSq = Vector3DistanceSqr(center, wp);
+                if (distSq < sumR * sumR)
+                {
+                    float dist = std::sqrt(distSq);
+                    Vector3 n = (dist > 0.001f) ? Vector3Scale(Vector3Subtract(center, wp), 1.0f / dist) : Vector3{ 0.0f, 1.0f, 0.0f };
+                    float pen = sumR - dist;
+                    totalPush = Vector3Add(totalPush, Vector3Scale(n, pen));
+                    maxPen = std::max(maxPen, pen);
+                    hit = true;
+                }
+            };
+
+            for (const auto& bPair : g.blocks)      checkCellSphere(bPair.first, 5.5f);
+            for (const auto& fPair : g.foundations) checkCellSphere(fPair.first, 5.5f);
+            for (const auto& dPair : g.drills)      checkCellSphere(dPair.first, 5.5f);
+            for (const auto& lPair : g.science_labs)checkCellSphere(lPair.first, 5.5f);
+            for (const auto& cPair : g.conveyors)   checkCellSphere(cPair.first, 4.5f);
+        }
+
+        if (hit)
+        {
+            outPushDir = (Vector3LengthSqr(totalPush) > 0.0001f) ? Vector3Normalize(totalPush) : Vector3{ 0.0f, 1.0f, 0.0f };
+            outPenetration = maxPen;
+        }
+        return hit;
+    }
 }
 
 int MobIntRange::Roll() const
@@ -694,14 +771,36 @@ return count;
 }
 void MobManager::TrySummonFromAttack(int summonMobId, Vector3 spawnPos, uint64_t summonerUid, int maxActiveMobs, int maxPerSummoner)
 {
-if (summonMobId <= 0)
-return;
-if ((int)active_mobs.size() >= maxActiveMobs)
-return;
-if (summonerUid > 0 && maxPerSummoner > 0 && CountActiveMinionsOf(summonerUid) >= maxPerSummoner)
-return;
-Vector3 jitter = { RandFloat(-3.0f, 3.0f), RandFloat(-1.5f, 1.5f), RandFloat(-3.0f, 3.0f) };
-SpawnMob(summonMobId, Vector3Add(spawnPos, jitter), summonerUid);
+    (void)maxActiveMobs;
+    if (summonMobId <= 0)
+        return;
+    if (summonerUid > 0 && maxPerSummoner > 0 && CountActiveMinionsOf(summonerUid) >= maxPerSummoner)
+        return;
+
+    // Вычисляем радиус оболочки призывателя (с учётом временного визуального масштаба 5x),
+    // чтобы миньоны появлялись снаружи улья, а не внутри его сферы
+    float offsetDist = 8.0f;
+    for (const auto& m : active_mobs)
+    {
+        if (m.uid == summonerUid)
+        {
+            const MobType* sumType = GetMobType(m.type_id);
+            if (sumType)
+            {
+                float r = (sumType->hitbox_type == MobHitboxType::SPHERE)
+                    ? sumType->hitbox_radius
+                    : std::max({ sumType->hitbox_size.x, sumType->hitbox_size.y, sumType->hitbox_size.z }) * 0.5f;
+                offsetDist = r * 5.0f + 10.0f;
+            }
+            break;
+        }
+    }
+
+    Vector3 dir = { RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
+    if (Vector3LengthSqr(dir) < 0.001f) dir = { 1.0f, 0.0f, 0.0f };
+    dir = Vector3Normalize(dir);
+
+    SpawnMob(summonMobId, Vector3Add(spawnPos, Vector3Scale(dir, offsetDist)), summonerUid);
 }
 bool MobManager::CheckSphereHitbox(const MobInstance& mob, const MobType& type, Vector3 point, float sphereRadius) const
 {
@@ -787,6 +886,15 @@ floating_texts.push_back(ft);
             mob.target_mob_uid = 0;
             mob.last_known_target_pos = hitPos;
             mob.memory_timer = std::max(type->chase_memory_time, 5.0f);
+
+            // Если у моба задан on_hit_action = 1..3 (например, призыв миньонов у улья при атаке по нему)
+            int act = type->on_hit_action.action_id;
+            if (act >= 1 && act <= 3 && mob.attack_cooldowns[act - 1] <= 0.5f)
+            {
+                MobUpdateContext tmpCtx;
+                tmpCtx.player_pos = hitPos;
+                ExecuteAttack(mob, *type, act - 1, hitPos, tmpCtx);
+            }
         }
 
 if (mob.hp <= 0)
@@ -873,9 +981,145 @@ mob.pos = Vector3Add(pl.center, Vector3Scale(n, minR));
 }
 }
 }
-mob.home_chunk = WorldToChunkCoord(mob.pos);
+    mob.home_chunk = WorldToChunkCoord(mob.pos);
 }
+
+float MobManager::GetMobBoundingRadius(const MobType& type) const
+{
+    if (type.hitbox_type == MobHitboxType::SPHERE)
+        return std::max(0.5f, type.hitbox_radius);
+    return std::max({ type.hitbox_size.x, type.hitbox_size.y, type.hitbox_size.z }) * 0.5f;
+}
+
+Vector3 MobManager::ComputeSmartSteering(MobInstance& mob, const MobType& type, Vector3 desiredDir, float distToGoal, bool applyFlankJitter, float dt)
+{
+    Vector3 baseDir = Vector3Normalize(desiredDir);
+    if (Vector3LengthSqr(baseDir) < 0.0001f)
+        baseDir = mob.forward;
+
+    Vector3 steerDir = baseDir;
+    float myRadius = GetMobBoundingRadius(type);
+
+    // 1. Случайный фланговый заход (конус +-45 градусов вокруг цели, чтобы не лететь по одной прямой)
+    if (applyFlankJitter && distToGoal > 12.0f)
+    {
+        mob.flank_recalc_timer -= dt;
+        if (mob.flank_recalc_timer <= 0.0f)
+        {
+            mob.flank_recalc_timer = RandFloat(1.8f, 3.6f);
+            mob.flank_yaw_deg = RandFloat(-45.0f, 45.0f);
+            mob.flank_pitch_deg = (type.env == MobEnvironment::SPACE) ? RandFloat(-35.0f, 35.0f) : 0.0f;
+        }
+
+        // Чем ближе к цели, тем сильнее сужается конус (чтобы гарантированно дойти до точки удара)
+        float coneScale = std::clamp((distToGoal - 10.0f) / 60.0f, 0.0f, 1.0f);
+        float yawRad = (mob.flank_yaw_deg * coneScale) * DEG2RAD;
+        float pitchRad = (mob.flank_pitch_deg * coneScale) * DEG2RAD;
+
+        Vector3 right = Vector3CrossProduct(baseDir, mob.up);
+        if (Vector3LengthSqr(right) < 0.001f)
+            right = Vector3CrossProduct(baseDir, Vector3{ 0.0f, 0.0f, 1.0f });
+        right = Vector3Normalize(right);
+
+        steerDir = Vector3RotateByAxisAngle(baseDir, mob.up, yawRad);
+        if (type.env == MobEnvironment::SPACE)
+            steerDir = Vector3RotateByAxisAngle(steerDir, right, pitchRad);
+        steerDir = Vector3Normalize(steerDir);
+    }
+
+    // 2. Мягкий облёт соседних мобов (Separation — не сталкиваются и не слипаются в 1 точку)
+    Vector3 separation = { 0.0f, 0.0f, 0.0f };
+    for (const auto& other : active_mobs)
+    {
+        if (other.uid == mob.uid) continue;
+        const MobType* otherType = GetMobType(other.type_id);
+        float otherR = otherType ? GetMobBoundingRadius(*otherType) : 1.5f;
+
+        // Комфортная дистанция между мобами (радиусы + 4.5 м)
+        float comfortDist = myRadius + otherR + 4.5f;
+        Vector3 diff = Vector3Subtract(mob.pos, other.pos);
+        float distSq = Vector3DistanceSqr(mob.pos, other.pos);
+
+        if (distSq < comfortDist * comfortDist)
+        {
+            float dist = std::sqrt(distSq);
+            Vector3 away = (dist > 0.01f)
+                ? Vector3Scale(diff, 1.0f / dist)
+                : Vector3{ RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
+            away = Vector3Normalize(away);
+
+            float weight = (comfortDist - dist) / comfortDist;
+            separation = Vector3Add(separation, Vector3Scale(away, weight * 1.6f));
+        }
+    }
+
+    if (Vector3LengthSqr(separation) > 0.0001f)
+    {
+        steerDir = Vector3Normalize(Vector3Add(steerDir, separation));
+    }
+
+    // 3. Осмотр пути на 1 шаг вперёд (метеориты и постройки базы) и выбор свободного объезда
+    float lookAhead = myRadius + 8.0f;
+    Vector3 probePos = Vector3Add(mob.pos, Vector3Scale(steerDir, lookAhead));
+    Vector3 dummyPush;
+    float dummyPen = 0.0f;
+
+    if (CheckWorldObstacleSphere(probePos, myRadius + 1.0f, dummyPush, dummyPen))
+    {
+        Vector3 right = Vector3CrossProduct(steerDir, mob.up);
+        if (Vector3LengthSqr(right) < 0.001f)
+            right = Vector3CrossProduct(steerDir, Vector3{ 0.0f, 0.0f, 1.0f });
+        right = Vector3Normalize(right);
+        Vector3 localUp = Vector3Normalize(Vector3CrossProduct(right, steerDir));
+
+        // Проверяем веер кандидатов объезда (влево/вправо, вверх/вниз)
+        const std::array<Vector3, 6> candidates = {
+            Vector3Normalize(Vector3Add(steerDir, Vector3Scale(right, 0.85f))),
+            Vector3Normalize(Vector3Subtract(steerDir, Vector3Scale(right, 0.85f))),
+            Vector3Normalize(Vector3Add(steerDir, Vector3Scale(localUp, 0.85f))),
+            Vector3Normalize(Vector3Subtract(steerDir, Vector3Scale(localUp, 0.85f))),
+            Vector3Normalize(Vector3Add(steerDir, Vector3Scale(right, 1.6f))),
+            Vector3Normalize(Vector3Subtract(steerDir, Vector3Scale(right, 1.6f)))
+        };
+
+        bool foundClear = false;
+        for (const Vector3& cand : candidates)
+        {
+            Vector3 testPt = Vector3Add(mob.pos, Vector3Scale(cand, lookAhead));
+            if (!CheckWorldObstacleSphere(testPt, myRadius + 1.0f, dummyPush, dummyPen))
+            {
+                steerDir = cand;
+                foundClear = true;
+                break;
+            }
+        }
+
+        // Если со всех сторон плотно зажато — уходим вдоль нормали выталкивания препятствия
+        if (!foundClear)
+        {
+            steerDir = Vector3Normalize(Vector3Add(steerDir, Vector3Scale(dummyPush, 1.5f)));
+        }
+    }
+
+    return steerDir;
+}
+
+void MobManager::ResolveWorldObstaclesCollision(MobInstance& mob, const MobType& type)
+{
+    float myRadius = GetMobBoundingRadius(type);
+    Vector3 pushDir = { 0.0f, 1.0f, 0.0f };
+    float penetration = 0.0f;
+
+    // Выталкиваем моба из метеоритов и блоков базы при касании
+    if (CheckWorldObstacleSphere(mob.pos, myRadius, pushDir, penetration))
+    {
+        mob.pos = Vector3Add(mob.pos, Vector3Scale(pushDir, penetration + 0.15f));
+        mob.home_chunk = WorldToChunkCoord(mob.pos);
+    }
+}
+
 void MobManager::ExecuteAttack(MobInstance& mob, const MobType& type, int slotIdx, Vector3 aimTargetPos, const MobUpdateContext& ctx)
+
 {
 if (slotIdx < 0 || slotIdx >= 3)
 return;
@@ -1072,97 +1316,93 @@ if (mob.memory_timer <= 0.0f)
 mob.has_target = false;
 }
 }
-if (mob.has_target && type.max_wander_radius > 0.0f)
-{
-float targetDistFromSpawn = Vector3Distance(mob.last_known_target_pos, mob.spawn_pos);
-float mobDistFromSpawn = Vector3Distance(mob.pos, mob.spawn_pos);
-if (targetDistFromSpawn > type.max_wander_radius * 1.15f && mobDistFromSpawn >= type.max_wander_radius)
-{
-mob.has_target = false;
-mob.state = MobAIState::RETURN_TO_SPAWN;
-}
-}
+// В бою (CHASE / RETREAT_HIT_AND_RUN) и при побеге (FLEE) радиус max_wander_radius не ограничивает движение.
+// Ограничение зоны действует только в мирном состоянии (патруль / АФК).
 if (mob.state == MobAIState::RETREAT_HIT_AND_RUN && mob.has_target)
 {
-float dist = Vector3Distance(mob.pos, mob.last_known_target_pos);
-if (dist >= mob.hit_and_run_target_dist || type.run_speed <= 0.0f)
-{
-mob.state = MobAIState::CHASE;
-}
-else
-{
-Vector3 away = Vector3Subtract(mob.pos, mob.last_known_target_pos);
-if (Vector3LengthSqr(away) < 0.001f) away = Vector3Scale(mob.forward, -1.0f);
-away = Vector3Normalize(away);
-Vector3 nextPos = Vector3Add(mob.pos, Vector3Scale(away, type.run_speed * dt));
-if (type.max_wander_radius <= 0.0f || Vector3Distance(nextPos, mob.spawn_pos) <= type.max_wander_radius)
-{
-mob.pos = nextPos;
-SnapMobToSurfaceOrSpace(mob, type);
-UpdateOrientation(mob, away, mob.up, dt);
-}
-else
-{
-mob.state = MobAIState::CHASE;
-}
-return;
-}
+    float dist = Vector3Distance(mob.pos, mob.last_known_target_pos);
+    if (dist >= mob.hit_and_run_target_dist || type.run_speed <= 0.0f)
+    {
+        mob.state = MobAIState::CHASE;
+    }
+    else
+    {
+        Vector3 away = Vector3Subtract(mob.pos, mob.last_known_target_pos);
+        if (Vector3LengthSqr(away) < 0.001f) away = Vector3Scale(mob.forward, -1.0f);
+        away = Vector3Normalize(away);
+
+        mob.vel = Vector3Scale(away, type.run_speed);
+        mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+        SnapMobToSurfaceOrSpace(mob, type);
+        UpdateOrientation(mob, away, mob.up, dt);
+        return;
+    }
 }
 if (mob.has_target)
 {
-Vector3 toTarget = Vector3Subtract(mob.last_known_target_pos, mob.pos);
-float distToTarget = Vector3Length(toTarget);
-Vector3 dirToTarget = (distToTarget > 0.001f) ? Vector3Scale(toTarget, 1.0f / distToTarget) : mob.forward;
-UpdateOrientation(mob, dirToTarget, mob.up, dt);
-bool inAnyAttackRange = false;
-for (int s = 0; s < 3; ++s)
-{
-const MobAttackConfig& slot = type.attacks[s];
-if (!slot.enabled) continue;
-if (distToTarget >= slot.trigger_min_dist && distToTarget <= slot.trigger_max_dist)
-{
-inAnyAttackRange = true;
-if (mob.attack_cooldowns[s] <= 0.0f)
-{
-ExecuteAttack(mob, type, s, mob.last_known_target_pos, ctx);
-}
-}
-}
-if (inAnyAttackRange)
-{
-mob.state = MobAIState::ATTACK;
-mob.vel = { 0.0f, 0.0f, 0.0f };
-}
-else
-{
-mob.state = MobAIState::CHASE;
-if (type.run_speed > 0.0f)
-{
-Vector3 step = Vector3Scale(dirToTarget, type.run_speed * dt);
-Vector3 candidatePos = Vector3Add(mob.pos, step);
-if (type.max_wander_radius <= 0.0f || Vector3Distance(candidatePos, mob.spawn_pos) <= type.max_wander_radius)
-{
-mob.vel = Vector3Scale(dirToTarget, type.run_speed);
-mob.pos = candidatePos;
-SnapMobToSurfaceOrSpace(mob, type);
-}
-}
-}
-return;
-}
-if (type.max_wander_radius > 0.0f && Vector3Distance(mob.pos, mob.spawn_pos) > type.max_wander_radius)
-{
-mob.state = MobAIState::RETURN_TO_SPAWN;
-if (type.base_speed > 0.0f)
-{
-Vector3 toSpawn = Vector3Normalize(Vector3Subtract(mob.spawn_pos, mob.pos));
-mob.vel = Vector3Scale(toSpawn, type.run_speed > 0.0f ? type.run_speed : type.base_speed);
-mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
-SnapMobToSurfaceOrSpace(mob, type);
-UpdateOrientation(mob, toSpawn, mob.up, dt);
-}
-return;
-}
+    Vector3 toTarget = Vector3Subtract(mob.last_known_target_pos, mob.pos);
+    float distToTarget = Vector3Length(toTarget);
+    Vector3 dirToTarget = (distToTarget > 0.001f) ? Vector3Scale(toTarget, 1.0f / distToTarget) : mob.forward;
+    UpdateOrientation(mob, dirToTarget, mob.up, dt);
+    bool inAnyAttackRange = false;
+    for (int s = 0; s < 3; ++s)
+    {
+        const MobAttackConfig& slot = type.attacks[s];
+        if (!slot.enabled) continue;
+        if (distToTarget >= slot.trigger_min_dist && distToTarget <= slot.trigger_max_dist)
+        {
+            inAnyAttackRange = true;
+            if (mob.attack_cooldowns[s] <= 0.0f)
+            {
+                ExecuteAttack(mob, type, s, mob.last_known_target_pos, ctx);
+            }
+        }
+    }
+        if (inAnyAttackRange)
+        {
+            mob.state = MobAIState::ATTACK;
+            // Даже на дистанции атаки поддерживаем мягкое разделение, чтобы ближники не слипались в 1 точку
+            Vector3 sepDir = ComputeSmartSteering(mob, type, dirToTarget, 0.0f, false, dt);
+            Vector3 lateral = Vector3Subtract(sepDir, Vector3Scale(dirToTarget, Vector3DotProduct(sepDir, dirToTarget)));
+            if (Vector3LengthSqr(lateral) > 0.01f && type.base_speed > 0.0f)
+            {
+                mob.pos = Vector3Add(mob.pos, Vector3Scale(lateral, type.base_speed * 0.45f * dt));
+                SnapMobToSurfaceOrSpace(mob, type);
+                ResolveWorldObstaclesCollision(mob, type);
+            }
+            mob.vel = { 0.0f, 0.0f, 0.0f };
+        }
+        else
+        {
+            mob.state = MobAIState::CHASE;
+            if (type.run_speed > 0.0f)
+            {
+                Vector3 smartDir = ComputeSmartSteering(mob, type, dirToTarget, distToTarget, true, dt);
+                mob.vel = Vector3Scale(smartDir, type.run_speed);
+                mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+                SnapMobToSurfaceOrSpace(mob, type);
+                ResolveWorldObstaclesCollision(mob, type);
+                UpdateOrientation(mob, smartDir, mob.up, dt);
+            }
+        }
+        return;
+    }
+    if (type.max_wander_radius > 0.0f && Vector3Distance(mob.pos, mob.spawn_pos) > type.max_wander_radius)
+    {
+        mob.state = MobAIState::RETURN_TO_SPAWN;
+        if (type.base_speed > 0.0f)
+        {
+            Vector3 toSpawn = Vector3Normalize(Vector3Subtract(mob.spawn_pos, mob.pos));
+            Vector3 smartDir = ComputeSmartSteering(mob, type, toSpawn, Vector3Distance(mob.pos, mob.spawn_pos), false, dt);
+            mob.vel = Vector3Scale(smartDir, type.run_speed > 0.0f ? type.run_speed : type.base_speed);
+            mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+            SnapMobToSurfaceOrSpace(mob, type);
+            ResolveWorldObstaclesCollision(mob, type);
+            UpdateOrientation(mob, smartDir, mob.up, dt);
+        }
+        return;
+    }
+
 if (type.base_speed <= 0.0f)
 {
 mob.state = MobAIState::IDLE;
@@ -1208,31 +1448,36 @@ targetSec.time_since_visited = 0.0f;
 mob.sector_travel_timer = 0.0f;
 mob.current_sector_idx = -1;
 }
-else
-{
-Vector3 moveDir = Vector3Normalize(Vector3Subtract(targetSec.center, mob.pos));
-mob.vel = Vector3Scale(moveDir, type.base_speed);
-mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
-SnapMobToSurfaceOrSpace(mob, type);
-UpdateOrientation(mob, moveDir, mob.up, dt);
-}
-}
-}
-return;
-}
-mob.state = MobAIState::PATROL;
-mob.dwell_timer -= dt;
-if (mob.dwell_timer <= 0.0f)
-{
-mob.dwell_timer = RandFloat(3.0f, 7.0f);
-Vector3 randTurn = { RandFloat(-1.0f, 1.0f), RandFloat(-0.4f, 0.4f), RandFloat(-1.0f, 1.0f) };
-Vector3 newDir = Vector3Normalize(Vector3Add(mob.forward, randTurn));
-UpdateOrientation(mob, newDir, mob.up, 1.0f);
-}
-mob.vel = Vector3Scale(mob.forward, type.base_speed);
-mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
-SnapMobToSurfaceOrSpace(mob, type);
-UpdateOrientation(mob, mob.forward, mob.up, dt);
+                else
+                {
+                    Vector3 moveDir = Vector3Normalize(Vector3Subtract(targetSec.center, mob.pos));
+                    Vector3 smartDir = ComputeSmartSteering(mob, type, moveDir, distToCenter, false, dt);
+                    mob.vel = Vector3Scale(smartDir, type.base_speed);
+                    mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+                    SnapMobToSurfaceOrSpace(mob, type);
+                    ResolveWorldObstaclesCollision(mob, type);
+                    UpdateOrientation(mob, smartDir, mob.up, dt);
+                }
+            }
+        }
+        return;
+    }
+    mob.state = MobAIState::PATROL;
+    mob.dwell_timer -= dt;
+    if (mob.dwell_timer <= 0.0f)
+    {
+        mob.dwell_timer = RandFloat(3.0f, 7.0f);
+        Vector3 randTurn = { RandFloat(-1.0f, 1.0f), RandFloat(-0.4f, 0.4f), RandFloat(-1.0f, 1.0f) };
+        Vector3 newDir = Vector3Normalize(Vector3Add(mob.forward, randTurn));
+        UpdateOrientation(mob, newDir, mob.up, 1.0f);
+    }
+    Vector3 smartFreeDir = ComputeSmartSteering(mob, type, mob.forward, 50.0f, false, dt);
+    mob.vel = Vector3Scale(smartFreeDir, type.base_speed);
+    mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+    SnapMobToSurfaceOrSpace(mob, type);
+    ResolveWorldObstaclesCollision(mob, type);
+    UpdateOrientation(mob, smartFreeDir, mob.up, dt);
+
 }
 void MobManager::UpdateProjectiles(const MobUpdateContext& ctx, MobUpdateResult& outResult)
 {

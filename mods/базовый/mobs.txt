@@ -122,3 +122,34 @@ attack_1 = 1 0.45 65.0 10 0-0 0-0 165.0 assets/sfx/turret_shot.wav 0.0-160.0 5 n
 attack_2 = none
 attack_3 = none
 on_hit_action = 0
+# ==========================================
+# 5. Тестовый портал (Постоянный спавнер)
+# ==========================================
+[MOB]
+id = 5
+name = Тестовый портал
+environment = SPACE
+model_path = none
+hurt_sound_path = none
+biome_ids = none
+spawn_frequency = 5.0
+spawn_group_size = 1
+friendly_ids = none
+aggressive_ids = 0 5 none
+fear_ids = none
+hitbox_type = SPHERE
+hitbox_radius = 4.0
+max_hp = 0
+defense = 0
+max_wander_radius = 0.0
+base_speed = 0.0
+run_speed = 0.0
+sense_friendly = 0.0
+sense_aggro = 1500.0
+sense_fear = 0.0
+chase_memory_time = 10.0
+# Каждые 1.5 сек (КД = 15) спавнит 2 Орбитальные турели (ID 4) по триггеру 1 (в момент выстрела)
+attack_1 = 2 0.5 10.0 0 0-0 0-0 1.0 none 0.0-1500.0 15 4 1
+attack_2 = none
+attack_3 = none
+on_hit_action = 0

@@ -208,6 +208,11 @@ struct MobInstance
     // Отступление после попадания (on_hit_action == 4)
     float hit_and_run_target_dist = 0.0f;
 
+    // Индивидуальный случайный угол захода на цель (в пределах +-45 градусов)
+    float flank_yaw_deg = 0.0f;
+    float flank_pitch_deg = 0.0f;
+    float flank_recalc_timer = 0.0f;
+
     // Кулдауны 3-х слотов атак
     std::array<float, 3> attack_cooldowns = { 0.0f, 0.0f, 0.0f };
 };
@@ -285,9 +290,12 @@ private:
     bool CheckSphereHitbox(const MobInstance& mob, const MobType& type, Vector3 point, float sphereRadius) const;
     bool CheckSegmentHitbox(const MobInstance& mob, const MobType& type, Vector3 segStart, Vector3 segEnd, float segRadius) const;
 
-    // Ориентация и движение
+    // Ориентация, умное руление (облёт мобов, метеоритов и базы) и коллизии
     void UpdateOrientation(MobInstance& mob, Vector3 desiredForward, Vector3 desiredUp, float dt);
     void SnapMobToSurfaceOrSpace(MobInstance& mob, const MobType& type);
+    float GetMobBoundingRadius(const MobType& type) const;
+    Vector3 ComputeSmartSteering(MobInstance& mob, const MobType& type, Vector3 desiredDir, float distToGoal, bool applyFlankJitter, float dt);
+    void ResolveWorldObstaclesCollision(MobInstance& mob, const MobType& type);
 
     // Вспомогательный спавн призванного миньона с проверкой лимитов
     int CountActiveMinionsOf(uint64_t summonerUid) const;
