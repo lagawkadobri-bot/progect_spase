@@ -306,6 +306,12 @@ bool DamageOrDestroyMeteor(GridPos meteorGridPos, unsigned dmg, out_3slot* outLo
                 if (outLoot) *outLoot = loot;
             }
 
+            auto prevModIt = modified_meteors.find(meteorGridPos);
+            if (prevModIt != modified_meteors.end() && prevModIt->second.scanned)
+            {
+                list[i].scanned = true;
+            }
+
             unsigned newHp = list[i].hp;
             bool isScanned = list[i].scanned;
             uint32_t rad = list[i].radius;

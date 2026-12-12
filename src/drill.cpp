@@ -1,6 +1,7 @@
 #include "buildings.hpp"
 #include "structurs.hpp"
 #include "planets.hpp"
+#include "player.hpp"
 #include <sstream>
 
 std::vector<drill_const_data> drill_types;
@@ -114,6 +115,11 @@ static void get_drill_grid_boxes(const drill_const_data& info, GridPos anchor, u
                                  int& hMinX, int& hMaxX, int& hMinY, int& hMaxY, int& hMinZ, int& hMaxZ)
 {
     BlockSize sz = info.get_size();
+    // При направлении вдоль оси Z (dir 4 или 5) меняем местами size.x и size.z
+    if ((dir % 6) == 4 || (dir % 6) == 5)
+    {
+        std::swap(sz.x, sz.z);
+    }
     bMinX = anchor.x; bMaxX = anchor.x + sz.x - 1;
     bMinY = anchor.y; bMaxY = anchor.y + sz.y - 1;
     bMinZ = anchor.z; bMaxZ = anchor.z + sz.z - 1;
@@ -148,14 +154,14 @@ static void get_drill_grid_boxes(const drill_const_data& info, GridPos anchor, u
 
 static bool can_place_drill_on_grid(const BuildGrid& g, const drill_const_data& info, GridPos anchor, uint8_t dir)
 {
-    BlockSize bodySz = info.get_size();
-    if (!g.is_box_free(anchor, bodySz) || !g.has_box_support(anchor, bodySz)) return false;
-
     int bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ;
     int hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ;
     get_drill_grid_boxes(info, anchor, dir, info.reach_blocks,
                          bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
                          hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ);
+
+    BlockSize bodySz = { bMaxX - bMinX + 1, bMaxY - bMinY + 1, bMaxZ - bMinZ + 1 };
+    if (!g.is_box_free(anchor, bodySz) || !g.has_box_support(anchor, bodySz)) return false;
 
     GridPos beamAnchor = { hMinX, hMinY, hMinZ };
     BlockSize beamSz = { hMaxX - hMinX + 1, hMaxY - hMinY + 1, hMaxZ - hMinZ + 1 };
@@ -198,7 +204,9 @@ bool summon_drill(slot& hand, Vector3 aimWorldPos, uint8_t dir)
     node.timer = 0.0f;
     node.current_reach = drill_types[foundType].pierce_all ? (float)drill_types[foundType].reach_blocks : 0.0f;
     node.is_mining = false;
-    attach_building_to_power(g, anchor, drill_types[foundType].get_size(), drill_types[foundType].power_usage, true, node.net_id, node.has_power);
+    BlockSize placedSz = drill_types[foundType].get_size();
+    if (node.dir == 4 || node.dir == 5) std::swap(placedSz.x, placedSz.z);
+    attach_building_to_power(g, anchor, placedSz, drill_types[foundType].power_usage, true, node.net_id, node.has_power);
 
     g.drills.emplace(anchor, node);
     ping_unconnected_conveyors(g);
@@ -539,6 +547,7 @@ for (const auto& pair : g.drills)
 const drill_node& d = pair.second;
 if (d.type_id >= drill_types.size()) continue;
 BlockSize sz = drill_types[d.type_id].get_size();
+if ((d.dir % 6) == 4 || (d.dir % 6) == 5) std::swap(sz.x, sz.z);
 Vector3 anchorLocal = pair.first.toWorld();
 BoundingBox box = {
 { anchorLocal.x - 5.0f, anchorLocal.y - 5.0f, anchorLocal.z - 5.0f },
@@ -579,7 +588,10 @@ if (d.net_id != 0 && info.power_usage != 0)
 {
 update_network_power_delta(g, d.net_id, -info.power_usage);
 }
-returnItem(slot(info.target_id, 1));
+if (info.target_id != 0 && !AddItemPreferHotbar(info.target_id, 1))
+{
+    droped.push_back(drop(dropPos, slot(info.target_id, 1)));
+}
 for (int s = 0; s < info.slot_count; s++)
 {
 unsigned rem = d.storage[s].count;
@@ -646,6 +658,7 @@ const drill_node& d = it->second;
 if (d.type_id >= drill_types.size()) return;
 const drill_const_data& info = drill_types[d.type_id];
 BlockSize sz = info.get_size();
+if ((d.dir % 6) == 4 || (d.dir % 6) == 5) std::swap(sz.x, sz.z);
 Vector3 localCenter = {
 (target.pos.x + (sz.x - 1) * 0.5f) * 10.0f,
 (target.pos.y + (sz.y - 1) * 0.5f) * 10.0f,
@@ -754,9 +767,17 @@ hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ);
 Vector3 bLocalCenter = { (bMinX + bMaxX) * 5.0f, (bMinY + bMaxY) * 5.0f, (bMinZ + bMaxZ) * 5.0f };
 Vector3 bWorldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(bLocalCenter, g.rotation));
 Vector3 bSize = { (bMaxX - bMinX + 1) * 10.0f, (bMaxY - bMinY + 1) * 10.0f, (bMaxZ - bMinZ + 1) * 10.0f };
-GridPos off = d.get_dir_offset();
-Vector3 localDir = { (float)off.x, (float)off.y, (float)off.z };
-Quaternion qLocalRot = QuaternionFromVector3ToVector3({ 1.0f, 0.0f, 0.0f }, localDir);
+// Синхронизируем поворот 3D-модели бура вокруг локальной оси Up платформы с направлением луча dir
+Quaternion qLocalRot = QuaternionIdentity();
+switch (d.dir % 6)
+{
+    case 0: qLocalRot = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, 0.0f); break;             // +X
+    case 1: qLocalRot = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, 180.0f * DEG2RAD); break; // -X
+    case 2: qLocalRot = QuaternionFromAxisAngle({ 0.0f, 0.0f, 1.0f }, 90.0f * DEG2RAD); break;  // +Y
+    case 3: qLocalRot = QuaternionFromAxisAngle({ 0.0f, 0.0f, 1.0f }, -90.0f * DEG2RAD); break; // -Y
+    case 4: qLocalRot = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, -90.0f * DEG2RAD); break; // +Z
+    case 5: qLocalRot = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, 90.0f * DEG2RAD); break;  // -Z
+}
 Quaternion qFinalRot = QuaternionMultiply(g.rotation, qLocalRot);
 Vector3 rotAxis = { 0.0f, 1.0f, 0.0f };
 float rotAng = 0.0f;

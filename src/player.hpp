@@ -19,6 +19,8 @@ private:
     int craft_scroll_row = 0;
     float drag_angle = 0.0f;
     float drag_angular_vel = 0.0f;
+    unsigned hotbar_banner_item_id = 0;
+    float hotbar_banner_timer = 0.0f;
 
 public:
     uint8_t hot_id = 1;
@@ -31,6 +33,7 @@ public:
     inventori();
 
     slot add(slot item);
+    slot add_prefer_hotbar(slot item);
     int update_drag_and_drop(Vector3 dropPos);
     bool can_min_amount(unsigned item_id, unsigned amount);
     void do_min_amount(unsigned item_id, unsigned amount);
@@ -69,6 +72,7 @@ private:
     bool is_mining_sound_active = false;
     bool overheat_damage_triggered = false;
     float soft_hit_sound_cooldown = 0.0f;
+    mutable float mine_debris_cooldown = 0.0f;
 
     void UpdateDamageAndCracks(int prevHp);
 
@@ -116,3 +120,4 @@ void SpawnCraftSparks(Vector2 center, int totalIngredientsCount);
 void UpdateAndDrawCraftSparks();
 void SpawnImpactDebris(Vector3 hitPoint, Vector3 hitNormal, Texture2D tex, Color tint, float impactSpeed);
 void UpdateAndDrawImpactDebris(const Camera3D& camera);
+bool AddItemPreferHotbar(unsigned itemId, unsigned count);

@@ -1,5 +1,6 @@
 #include "structurs.hpp"
 #include "turrets.hpp"
+#include "player.hpp"
 #include "rlgl.h"
 #include <sstream>
 
@@ -42,6 +43,11 @@ void LoadInsertersData()
             info.model = LoadModel(model_path.c_str());
             info.anims = LoadModelAnimations(model_path.c_str(), &info.anim_count);
         }
+
+        int mHp = 60;
+        int arm = 0;
+        if (iss >> mHp && mHp > 0) info.max_hp = mHp;
+        if (iss >> arm && arm >= 0) info.armor = arm;
 
         inserter_types.push_back(info);
     }
@@ -110,6 +116,8 @@ bool summon_inserter(slot& hand, Vector3 aimWorldPos, uint8_t dir, uint8_t roll)
     node.dir = dir & 0x07;
     node.roll = roll & 0x03;
     node.timer = 0.0f;
+    node.hp = inserter_types[foundType].max_hp;
+
     attach_building_to_power(g, xyz, { 1, 1, 1 }, inserter_types[foundType].power_usage, true, node.net_id, node.has_power);
 
     g.inserters.emplace(xyz, node);
@@ -178,8 +186,7 @@ static bool try_grab_from_behind(BuildGrid& g, GridPos backPos, inserter_node& i
     for (auto& bPair : g.blocks)
     {
         const bloks_const_data* bInfo = bPair.second.get_info();
-        BlockSize sz = bInfo ? bInfo->get_size() : BlockSize{ 1, 1, 1 };
-
+        BlockSize sz = bInfo ? bInfo->get_rotated_size(bPair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
         if (backPos.x >= bPair.first.x && backPos.x < bPair.first.x + sz.x &&
             backPos.y >= bPair.first.y && backPos.y < bPair.first.y + sz.y &&
             backPos.z >= bPair.first.z && backPos.z < bPair.first.z + sz.z)
@@ -283,7 +290,7 @@ static bool try_drop_in_front(BuildGrid& g, GridPos insPos, GridPos frontPos, in
     for (auto& bPair : g.blocks)
     {
         const bloks_const_data* bInfo = bPair.second.get_info();
-        BlockSize sz = bInfo ? bInfo->get_size() : BlockSize{ 1, 1, 1 };
+        BlockSize sz = bInfo ? bInfo->get_rotated_size(bPair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
 
         if (frontPos.x >= bPair.first.x && frontPos.x < bPair.first.x + sz.x &&
             frontPos.y >= bPair.first.y && frontPos.y < bPair.first.y + sz.y &&
@@ -409,8 +416,14 @@ if (ins.net_id != 0 && inserter_types[ins.type_id].power_usage != 0)
 {
 update_network_power_delta(g, ins.net_id, -inserter_types[ins.type_id].power_usage);
 }
-returnItem(slot(inserter_types[ins.type_id].target_id, 1));
+unsigned returnedItemId = inserter_types[ins.type_id].target_id;
+unsigned returnedCount = 1;
+if (!AddItemPreferHotbar(returnedItemId, returnedCount))
+{
+SpawnItemDrop(dropPos, slot(returnedItemId, (uint8_t)returnedCount));
 }
+}
+
 if (ins.item_id != 0 && ins.count > 0)
 {
 returnItem(slot((uint32_t)ins.item_id, (uint8_t)ins.count));
@@ -454,13 +467,22 @@ Vector3 lFwd, lRight, lUp;
 temp.get_basis(lFwd, lRight, lUp);
 Vector3 fwd = Vector3RotateByQuaternion(lFwd, g.rotation);
 Vector3 up  = Vector3RotateByQuaternion(lUp, g.rotation);
-Vector3 pBack  = Vector3Subtract(center, Vector3Scale(fwd, 5.0f));
-Vector3 pTop   = Vector3Add(center, Vector3Scale(up, 3.5f));
-Vector3 pFront = Vector3Add(center, Vector3Scale(fwd, 5.0f));
-DrawLine3D(pBack, pTop, SKYBLUE);
-DrawLine3D(pTop, pFront, GOLD);
-DrawSphere(pBack, 0.5f, BLUE);
-DrawSphere(pFront, 0.5f, ORANGE);
+Vector3 pTop     = Vector3Add(center, Vector3Scale(up, 3.2f));
+Vector3 inStart  = Vector3Subtract(center, Vector3Scale(fwd, 6.2f));
+Vector3 inEnd    = Vector3Subtract(center, Vector3Scale(fwd, 1.5f));
+Vector3 inBase   = Vector3Subtract(inEnd, Vector3Scale(fwd, 1.2f));
+Vector3 outStart = Vector3Add(center, Vector3Scale(fwd, 1.5f));
+Vector3 outEnd   = Vector3Add(center, Vector3Scale(fwd, 6.2f));
+Vector3 outBase  = Vector3Subtract(outEnd, Vector3Scale(fwd, 1.2f));
+
+DrawLine3D(inEnd, pTop, SKYBLUE);
+DrawLine3D(pTop, outStart, GOLD);
+
+DrawCylinderEx(inStart, inBase, 0.22f, 0.22f, 6, SKYBLUE);
+DrawCylinderEx(inBase, inEnd, 0.65f, 0.0f, 8, SKYBLUE);
+
+DrawCylinderEx(outStart, outBase, 0.22f, 0.22f, 6, ORANGE);
+DrawCylinderEx(outBase, outEnd, 0.65f, 0.0f, 8, ORANGE);
 }
 void draw_inserter_hud_tooltip(const Camera3D& cam)
 {

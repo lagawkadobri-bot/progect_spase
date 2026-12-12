@@ -70,6 +70,7 @@ struct TurretType
 
     bool uses_power = true;
     int power_consumption = 10; // Потребление в PowerGrid (если uses_power == true)
+    bool requires_foundation = true; // true = требуется фундамент под турелью; false = можно ставить в пределах сетки BuildGrid
 
     int ammo_item_id = 0;       // 0 или none = без патронов (только энергия)
     int max_ammo_buffer = 0;
@@ -102,9 +103,8 @@ struct TurretInstance
     // Внутренний буфер патронов
     int ammo_count = 0;
 
-    // Режим стрельбы и анимация 3D-рубильника (0.0f = HOSTILE_ONLY, 1.0f = ALL_EXCEPT_PLAYER)
+    // Режим стрельбы (переключается через GUI по [E])
     TurretTargetMode target_mode = TurretTargetMode::HOSTILE_ONLY;
-    float switch_anim_t = 0.0f;
 
     // Текущие углы поворота башни/ствола в локальной системе основания (радианы)
     float yaw_rad = 0.0f;

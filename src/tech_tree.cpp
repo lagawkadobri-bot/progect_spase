@@ -369,6 +369,98 @@ void add_science_to_active_tech(unsigned sci_id, unsigned amount)
     }
 }
 
+static const char* GetTechBindKeyName(int key)
+{
+    if (key >= KEY_A && key <= KEY_Z)
+    {
+        return TextFormat("%c", 'A' + (key - KEY_A));
+    }
+    if (key >= KEY_ZERO && key <= KEY_NINE)
+    {
+        return TextFormat("%c", '0' + (key - KEY_ZERO));
+    }
+    switch (key)
+    {
+        case KEY_TAB:   return "TAB";
+        case KEY_SPACE: return "SPACE";
+        case KEY_ENTER: return "ENTER";
+        case KEY_F1:    return "F1";
+        case KEY_F2:    return "F2";
+        case KEY_F3:    return "F3";
+        case KEY_F4:    return "F4";
+        default:        return "K";
+    }
+}
+
+void draw_tech_hud_widget(int openTechKey)
+{
+    if (has_opened_tech_tree) return;
+
+    int screenW = GetScreenWidth();
+    int boxW = 280;
+    int boxX = screenW - boxW - 16;
+    int boxY = 56;
+
+    const char* keyLabel = GetTechBindKeyName(openTechKey);
+
+    if (research_queue.empty())
+    {
+        float pulse = 0.5f + 0.5f * sinf((float)GetTime() * 3.0f);
+        float alpha = 0.45f + 0.55f * pulse;
+
+        int boxH = 66;
+        Rectangle panelRect = { (float)boxX, (float)boxY, (float)boxW, (float)boxH };
+        DrawRectangleRec(panelRect, Fade(Color{ 14, 18, 28, 255 }, 0.78f));
+        DrawRectangleLinesEx(panelRect, 1.5f, Fade(SKYBLUE, alpha));
+
+        DrawTextRu(TextFormat("ИССЛЕДОВАНИЯ [%s]", keyLabel), boxX + 10, boxY + 8, 13, Fade(GOLD, alpha));
+        DrawTextRu(TextFormat("Нажмите [%s] для выбора исследования", keyLabel), boxX + 10, boxY + 32, 12, Fade(WHITE, alpha));
+        return;
+    }
+
+    unsigned activeId = research_queue.front();
+    const TechNode* activeNode = nullptr;
+    for (size_t t = 0; t < tech_tree.size(); t++)
+    {
+        if (tech_tree[t].id == activeId)
+        {
+            activeNode = &tech_tree[t];
+            break;
+        }
+    }
+
+    if (!activeNode) return;
+
+    int reqCount = (int)activeNode->req_lines.size();
+    int boxH = 44 + std::max(1, reqCount) * 20;
+    Rectangle panelRect = { (float)boxX, (float)boxY, (float)boxW, (float)boxH };
+
+    DrawRectangleRec(panelRect, Fade(Color{ 14, 18, 28, 255 }, 0.82f));
+    DrawRectangleLinesEx(panelRect, 1.5f, GOLD);
+
+    DrawTextRu(TextFormat("ИССЛЕДОВАНИЕ (%d/3) [%s]", (int)research_queue.size(), keyLabel), boxX + 10, boxY + 6, 12, GOLD);
+    DrawTextRu(activeNode->title_desc.c_str(), boxX + 10, boxY + 22, 13, WHITE);
+
+    for (int r = 0; r < reqCount; r++)
+    {
+        const TechRequirementLine& req = activeNode->req_lines[r];
+        int ry = boxY + 42 + r * 20;
+        int barX = boxX + 10;
+        int barW = boxW - 20;
+        int barH = 15;
+
+        float ratio = (req.required > 0) ? ((float)req.current / (float)req.required) : 1.0f;
+        if (ratio > 1.0f) ratio = 1.0f;
+
+        DrawRectangle(barX, ry, barW, barH, Fade(BLACK, 0.65f));
+        DrawRectangle(barX, ry, (int)(barW * ratio), barH, (req.current >= req.required) ? DARKGREEN : (req.kind == 0 ? PURPLE : BLUE));
+        DrawRectangleLines(barX, ry, barW, barH, GRAY);
+
+        const char* prefix = (req.kind == 0) ? "Наука" : ((req.kind == 1) ? "Предмет" : "Скан");
+        DrawTextRu(TextFormat("%s #%u: %u/%u", prefix, req.id, req.current, req.required), barX + 6, ry + 2, 11, WHITE);
+    }
+}
+
 void draw_tech_tree_gui(inventori& inv)
 {
     if (!has_opened_tech_tree) return;

@@ -227,7 +227,8 @@ bool SaveGameToFile(const gg& player, const std::string& customName)
                 << b.get_type() << " " << (int)b.in1 << " " << (int)b.in2 << " " << (int)b.in3 << " "
                 << (unsigned)b.out1_slot.id << " " << (unsigned)b.out1_slot.predmet << " "
                 << (unsigned)b.out2_slot.id << " " << (unsigned)b.out2_slot.predmet << " "
-                << b.get_time_left() << " " << (b.is_active() ? 1 : 0) << "\n";
+                << b.get_time_left() << " " << (b.is_active() ? 1 : 0) << " "
+                << (int)(b.dir & 0x03) << "\n";
         }
 
         out << "# CONVEYORS " << g.conveyors.size() << "\n";
@@ -604,14 +605,16 @@ else if (section == "BLOCKS" && inGridBlock)
 {
 GridPos gp;
 unsigned tid = 0, o1id = 0, o1c = 0, o2id = 0, o2c = 0;
-int i1 = 0, i2 = 0, i3 = 0, act = 0;
+int i1 = 0, i2 = 0, i3 = 0, act = 0, bDir = 0;
 float tLeft = 0.0f;
 if (iss >> gp.x >> gp.y >> gp.z >> tid >> i1 >> i2 >> i3 >> o1id >> o1c >> o2id >> o2c >> tLeft >> act)
 {
+if (!(iss >> bDir)) bDir = 0;
 if (tid < blocks_id.size())
 {
 bloks b(tid);
 b.set_grid_id(curGrid.id);
+b.dir = (uint8_t)(bDir & 0x03);
 b.in1 = (uint8_t)i1;
 b.in2 = (uint8_t)i2;
 b.in3 = (uint8_t)i3;

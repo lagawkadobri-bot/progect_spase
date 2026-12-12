@@ -7,7 +7,7 @@ git config user.name $GIT_NAME
 git config user.email $GIT_EMAIL
 
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-$commitMessage = "turel fix spawn + fix fundament: $timestamp"
+$commitMessage = "turel fix Wid + fix fundament + effect mining + ...: $timestamp"
 
 Write-Host "Adding files..." -ForegroundColor Cyan
 git add -A

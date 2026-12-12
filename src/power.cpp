@@ -1,5 +1,6 @@
 #include "structurs.hpp"
 #include "turrets.hpp"
+#include "player.hpp"
 #include <sstream>
 #include <queue>
 
@@ -44,6 +45,9 @@ void LoadPowerData()
         {
             continue;
         }
+
+        int req_found = 0;
+        iss >> req_found; // Опционально в конце строки power.txt (по умолчанию 0 = без фундамента)
 
         power_const_data info;
         info.target_id = item_id;
@@ -341,7 +345,9 @@ for (auto& pair : g.science_labs)
 lab_node& lab = pair.second;
 const lab_const_data* info = lab.get_info();
 if (!info) continue;
-uint32_t nid = findNetForBox(pair.first, info->get_size());
+BlockSize lSz = info->get_size();
+if ((lab.rotation & 0x03) % 2 == 1) std::swap(lSz.x, lSz.z);
+uint32_t nid = findNetForBox(pair.first, lSz);
 lab.net_id = nid;
 if (nid > 0 && nid < g.power_grids.size())
 {
@@ -420,7 +426,7 @@ if (power_types[i].target_id == (unsigned)hand.id)
 int r = power_types[i].radius;
 GridPos boxMin = { anchor.x - r, anchor.y - r, anchor.z - r };
 BlockSize sz = { r * 2 + 1, r * 2 + 1, r * 2 + 1 };
-if (!g.is_box_free(boxMin, sz) || !g.has_box_support(boxMin, sz)) return false;
+if (!g.is_box_free(boxMin, sz)) return false;
 hand.predmet -= 1;
 if (hand.predmet == 0) hand.id = 0;
 power_node node;
@@ -436,6 +442,7 @@ return false;
 }
 void dismantle_power(GridTarget target, inventori& inv, Vector3 dropPos)
 {
+(void)inv;
 auto gIt = world_grids.find(target.grid_id);
 if (gIt == world_grids.end()) return;
 BuildGrid& g = gIt->second;
@@ -444,8 +451,10 @@ if (it == g.power_poles.end()) return;
 const power_const_data* info = it->second.get_info();
 if (info && info->target_id != 0)
 {
-slot rem = inv.add(slot(info->target_id, 1));
-if (rem.id != 0 && rem.predmet > 0) droped.push_back(drop(dropPos, rem));
+if (!AddItemPreferHotbar(info->target_id, 1))
+{
+    droped.push_back(drop(dropPos, slot(info->target_id, 1)));
+}
 }
 if (has_inspected_power && inspected_power_target == target) has_inspected_power = false;
 g.power_poles.erase(it);
@@ -498,7 +507,7 @@ const BuildGrid& g = world_grids[snapGridId];
 int r = info.radius;
 GridPos boxMin = { anchor.x - r, anchor.y - r, anchor.z - r };
 BlockSize sz = { r * 2 + 1, r * 2 + 1, r * 2 + 1 };
-bool canPlace = g.is_box_free(boxMin, sz) && g.has_box_support(boxMin, sz);
+bool canPlace = g.is_box_free(boxMin, sz);
 Vector3 centerWorld = g.gridToWorld(anchor);
 Vector3 axis; float angle;
 QuaternionToAxisAngle(g.rotation, &axis, &angle);

@@ -68,9 +68,11 @@ static float GetInvUiScale()
     return (sc < 0.45f) ? 0.45f : sc;
 }
 
-    inventori::inventori()
+static inventori* active_player_inventory = nullptr;
 
+    inventori::inventori()
     {
+        active_player_inventory = this;
         for (size_t i = 0; i < bacpac.size(); i++)
         {
             bacpac[i].id = 0;
@@ -135,6 +137,53 @@ slot inventori::add(slot item)
         return { item };
     }
     return { 0, 0 };
+}
+
+slot inventori::add_prefer_hotbar(slot item)
+{
+    if (item.id == 0 || item.predmet == 0) return { 0, 0 };
+    if (is_fluid_item((unsigned)item.id)) return { 0, 0 };
+
+    slot& activeSlot = get_active_slot();
+    if (activeSlot.predmet == 0)
+    {
+        activeSlot.id = item.id;
+        unsigned moveCnt = std::min((unsigned)item.predmet, 100u);
+        activeSlot.predmet = (uint8_t)moveCnt;
+        item.predmet -= (uint8_t)moveCnt;
+        hotbar_banner_item_id = (unsigned)activeSlot.id;
+        hotbar_banner_timer = 2.5f;
+    }
+    else if (activeSlot.id == item.id && activeSlot.predmet < 100)
+    {
+        unsigned space = 100u - (unsigned)activeSlot.predmet;
+        unsigned moveCnt = std::min((unsigned)item.predmet, space);
+        activeSlot.predmet += (uint8_t)moveCnt;
+        item.predmet -= (uint8_t)moveCnt;
+    }
+
+    if (item.predmet > 0)
+    {
+        return add(item);
+    }
+    return { 0, 0 };
+}
+
+bool AddItemPreferHotbar(unsigned itemId, unsigned count)
+{
+    if (itemId == 0 || count == 0 || active_player_inventory == nullptr) return false;
+    if (is_fluid_item(itemId)) return true;
+
+    unsigned remaining = count;
+    while (remaining > 0)
+    {
+        uint8_t chunk = (remaining > 100u) ? 100 : (uint8_t)remaining;
+        slot rem = active_player_inventory->add_prefer_hotbar(slot(itemId, chunk));
+        uint8_t added = chunk - (uint8_t)rem.predmet;
+        if (added == 0) return false;
+        remaining -= added;
+    }
+    return true;
 }
 
     //
@@ -846,12 +895,14 @@ const slot& inventori::get_active_slot() const
 // Обновление выбранного слота (вызывать только при закрытом рюкзаке)
 void inventori::update_hot_bar()
 {
+    uint8_t prevHotId = hot_id;
+
     // 1. Выбор по цифрам от 1 до 8
     for (int key = 0; key < 8; key++)
     {
         if (IsKeyPressed(KEY_ONE + key))
         {
-            hot_id = key + 1;
+            hot_id = (uint8_t)(key + 1);
         }
     }
 
@@ -867,6 +918,32 @@ void inventori::update_hot_bar()
         if (hot_id > 8) hot_id = 1;
     }
 
+    const slot& curSlot = get_active_slot();
+    unsigned curItemId = (curSlot.predmet > 0) ? (unsigned)curSlot.id : 0u;
+
+    if (hot_id != prevHotId)
+    {
+        if (curItemId != 0)
+        {
+            hotbar_banner_item_id = curItemId;
+            hotbar_banner_timer = 2.5f;
+        }
+        else
+        {
+            hotbar_banner_item_id = 0;
+            hotbar_banner_timer = 0.0f;
+        }
+    }
+    else if (curItemId != 0 && curItemId != hotbar_banner_item_id)
+    {
+        hotbar_banner_item_id = curItemId;
+        hotbar_banner_timer = 2.5f;
+    }
+    else if (curItemId == 0)
+    {
+        hotbar_banner_item_id = 0;
+        hotbar_banner_timer = 0.0f;
+    }
 }
 
 // Отрисовка хотбара в нижней части экрана
@@ -949,6 +1026,35 @@ void inventori::draw_hot_bar()
         {
             float borderOff = 2.0f * uiScale;
             DrawRectangleLinesEx({ (float)x - borderOff, (float)y - borderOff, (float)slotSize + borderOff * 2.0f, (float)slotSize + borderOff * 2.0f }, std::max(1.5f, 3.0f * uiScale), GOLD);
+        }
+    }
+
+    // 3. Название выбранного предмета над хотбаром в стиле Minecraft
+    if (hotbar_banner_timer > 0.0f && hotbar_banner_item_id != 0)
+    {
+        float dt = GetFrameTime();
+        if (dt > 0.05f) dt = 0.05f;
+        if (dt < 0.0f) dt = 0.0f;
+        hotbar_banner_timer = std::max(0.0f, hotbar_banner_timer - dt);
+
+        if (hotbar_banner_timer > 0.0f)
+        {
+            float alpha = (hotbar_banner_timer < 0.5f) ? (hotbar_banner_timer / 0.5f) : 1.0f;
+            const std::string& itemName = GetItemDisplayName(hotbar_banner_item_id);
+            const char* titleTxt = itemName.c_str();
+            int titleFontSize = std::max(14, (int)std::round(20.0f * uiScale));
+
+            Vector2 txtSize = (gameFont.texture.id != 0)
+                ? MeasureTextEx(gameFont, titleTxt, (float)titleFontSize, 1.0f)
+                : Vector2{ (float)MeasureText(titleTxt, titleFontSize), (float)titleFontSize };
+
+            int textX = (int)((GetScreenWidth() - txtSize.x) * 0.5f);
+            int textY = startY - barPad - (int)txtSize.y - std::max(8, (int)std::round(14.0f * uiScale));
+
+            int bgPadX = std::max(6, (int)std::round(10.0f * uiScale));
+            int bgPadY = std::max(3, (int)std::round(4.0f * uiScale));
+            DrawRectangle(textX - bgPadX, textY - bgPadY, (int)txtSize.x + bgPadX * 2, (int)txtSize.y + bgPadY * 2, Fade(BLACK, 0.45f * alpha));
+            DrawTextRu(titleTxt, textX, textY, titleFontSize, Fade(WHITE, alpha));
         }
     }
 }

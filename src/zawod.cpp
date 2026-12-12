@@ -1,10 +1,13 @@
 #include "structurs.hpp"
 #include <sstream>
 #include "planets.hpp"
+#include "turrets.hpp"
+#include "player.hpp"
 
 std::vector<bloks_const_data> blocks_id;
 GridTarget opened_block_target = { 0, { 0, 0, 0 } };
 bool has_opened_block = false;
+uint8_t build_block_rot = 0;
 
 namespace
 {
@@ -216,6 +219,13 @@ void LoadBlocksData()
             info.work_sound_path = sound_path;
         }
 
+        int mHp = 100;
+        int arm = 0;
+        int reqFound = 1;
+        if (iss >> mHp && mHp > 0) info.max_hp = mHp;
+        if (iss >> arm && arm >= 0) info.armor = arm;
+        if (iss >> reqFound) info.requires_foundation = (reqFound != 0);
+
         blocks_id.push_back(info);
     }
 
@@ -279,6 +289,63 @@ void bloks::set_type(unsigned new_type_id)
         active_recipe_idx = 0;
         flag_aktiw = false;
         time = 0.0f;
+        hp = blocks_id[new_type_id].max_hp;
+    }
+}
+
+void RotateBuildPlacementCW()
+{
+    build_conv_dir = (build_conv_dir + 1) % 6;
+    build_block_rot = (build_block_rot + 1) & 0x03;
+    new_platform_yaw += 15.0f * DEG2RAD;
+}
+
+void RotateBuildPlacementCCW()
+{
+    build_conv_roll = (build_conv_roll + 1) % 4;
+    build_block_rot = (build_block_rot + 3) & 0x03;
+    new_platform_pitch += 15.0f * DEG2RAD;
+}
+
+void UpdateBuildRotationHold(float dt)
+{
+    static float rotate_hold_timer_dir = 0.1f;
+    static float rotate_hold_timer_roll = 0.1f;
+
+    if (IsActionPressed(ACT_ROTATE_DIR))
+    {
+        rotate_hold_timer_dir = 0.1f;
+    }
+    else if (IsActionDown(ACT_ROTATE_DIR))
+    {
+        rotate_hold_timer_dir -= dt;
+        if (rotate_hold_timer_dir <= 0.0f)
+        {
+            RotateBuildPlacementCW();
+            rotate_hold_timer_dir = 0.1f;
+        }
+    }
+    else
+    {
+        rotate_hold_timer_dir = 0.1f;
+    }
+
+    if (IsActionPressed(ACT_ROTATE_ROLL))
+    {
+        rotate_hold_timer_roll = 0.1f;
+    }
+    else if (IsActionDown(ACT_ROTATE_ROLL))
+    {
+        rotate_hold_timer_roll -= dt;
+        if (rotate_hold_timer_roll <= 0.0f)
+        {
+            RotateBuildPlacementCCW();
+            rotate_hold_timer_roll = 0.1f;
+        }
+    }
+    else
+    {
+        rotate_hold_timer_roll = 0.1f;
     }
 }
 
@@ -306,14 +373,20 @@ bool summon_block(slot& bloc, Vector3 aimWorldPos)
     {
         if (bloc.id == blocks_id[i].id_predmet)
         {
-            BlockSize sz = blocks_id[i].get_size();
-            if (!g.is_box_free(xyz, sz) || !g.has_box_support(xyz, sz)) return false;
+            uint8_t rot = build_block_rot & 0x03;
+            BlockSize sz = blocks_id[i].get_rotated_size(rot);
+            if (!g.is_box_free(xyz, sz)) return false;
+            if (blocks_id[i].requires_foundation && !g.has_box_support(xyz, sz)) return false;
 
             bloc.predmet -= 1;
             if (bloc.predmet == 0) bloc.id = 0;
 
             bloks b(i);
+            b.dir = rot;
+            b.roll = rot;
             b.set_grid_id(snapGridId);
+
+
             uint32_t nid = 0;
             bool pwr = false;
             attach_building_to_power(g, xyz, sz, blocks_id[i].power_usage, false, nid, pwr);
@@ -331,6 +404,7 @@ bloks::bloks(unsigned block_type_id)
 {
     type_id = block_type_id;
     active_recipe_idx = 0;
+    hp = (block_type_id < blocks_id.size()) ? blocks_id[block_type_id].max_hp : 100;
 }
 
 const bloks_const_data* bloks::get_info() const
@@ -363,34 +437,39 @@ void bloks::set_recipe(unsigned list_idx)
 
 void bloks::draw(const BuildGrid& g, GridPos anchor) const
 {
+    uint8_t rot = dir & 0x03;
     const bloks_const_data* info = get_info();
-    BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+    BlockSize baseSz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+    BlockSize rotSz = info ? info->get_rotated_size(rot) : baseSz;
 
     Vector3 localCenter = {
-        (anchor.x + (sz.x - 1) * 0.5f) * 10.0f,
-        (anchor.y + (sz.y - 1) * 0.5f) * 10.0f,
-        (anchor.z + (sz.z - 1) * 0.5f) * 10.0f
+        (anchor.x + (rotSz.x - 1) * 0.5f) * 10.0f,
+        (anchor.y + (rotSz.y - 1) * 0.5f) * 10.0f,
+        (anchor.z + (rotSz.z - 1) * 0.5f) * 10.0f
     };
     Vector3 worldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
 
-    float worldW = sz.x * 10.0f;
-    float worldH = sz.y * 10.0f;
-    float worldD = sz.z * 10.0f;
+    Quaternion localRotY = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, (float)rot * 90.0f * DEG2RAD);
+    Quaternion fullRot = QuaternionMultiply(g.rotation, localRotY);
 
     if (info && info->model != nullptr && info->model->meshCount > 0)
     {
+        float baseW = baseSz.x * 10.0f;
+        float baseH = baseSz.y * 10.0f;
+        float baseD = baseSz.z * 10.0f;
+
         BoundingBox box = GetModelBoundingBox(*info->model);
         Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
         Vector3 meshSize = Vector3Subtract(box.max, box.min);
 
-        float scaleX = (meshSize.x > 0.001f) ? (worldW / meshSize.x) : 1.0f;
-        float scaleY = (meshSize.y > 0.001f) ? (worldH / meshSize.y) : 1.0f;
-        float scaleZ = (meshSize.z > 0.001f) ? (worldD / meshSize.z) : 1.0f;
+        float scaleX = (meshSize.x > 0.001f) ? (baseW / meshSize.x) : 1.0f;
+        float scaleY = (meshSize.y > 0.001f) ? (baseH / meshSize.y) : 1.0f;
+        float scaleZ = (meshSize.z > 0.001f) ? (baseD / meshSize.z) : 1.0f;
 
         Model m = *info->model;
         Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
         Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
-        Matrix matRot = QuaternionToMatrix(g.rotation);
+        Matrix matRot = QuaternionToMatrix(fullRot);
         Matrix matPos = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
 
         m.transform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matOffset, matScale), matRot), matPos);
@@ -398,8 +477,12 @@ void bloks::draw(const BuildGrid& g, GridPos anchor) const
     }
     else
     {
+        float worldW = rotSz.x * 10.0f;
+        float worldH = rotSz.y * 10.0f;
+        float worldD = rotSz.z * 10.0f;
+
         Vector3 axis; float angle;
-        QuaternionToAxisAngle(g.rotation, &axis, &angle);
+        QuaternionToAxisAngle(fullRot, &axis, &angle);
         rlPushMatrix();
             rlTranslatef(worldCenter.x, worldCenter.y, worldCenter.z);
             rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
@@ -411,7 +494,8 @@ void bloks::draw(const BuildGrid& g, GridPos anchor) const
 
 void draw_block_preview(const bloks_const_data& info, Vector3 aimWorldPos)
 {
-    BlockSize sz = info.get_size();
+    uint8_t rot = build_block_rot & 0x03;
+    BlockSize sz = info.get_rotated_size(rot);
     uint32_t snapGridId = 0;
     GridPos previewGrid;
 
@@ -422,7 +506,7 @@ void draw_block_preview(const bloks_const_data& info, Vector3 aimWorldPos)
     }
 
     const BuildGrid& g = world_grids[snapGridId];
-    bool ok = g.is_box_free(previewGrid, sz) && g.has_box_support(previewGrid, sz);
+    bool ok = g.is_box_free(previewGrid, sz) && (!info.requires_foundation || g.has_box_support(previewGrid, sz));
 
     Vector3 localCenter = {
         (previewGrid.x + (sz.x - 1) * 0.5f) * 10.0f,
@@ -433,11 +517,21 @@ void draw_block_preview(const bloks_const_data& info, Vector3 aimWorldPos)
     Vector3 axis; float angle;
     QuaternionToAxisAngle(g.rotation, &axis, &angle);
 
+    Vector3 lFwd = Vector3RotateByQuaternion({ 1.0f, 0.0f, 0.0f }, QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, (float)rot * 90.0f * DEG2RAD));
+    Vector3 wFwd = Vector3RotateByQuaternion(lFwd, g.rotation);
+    float halfExtent = (std::fabs(lFwd.x) * sz.x + std::fabs(lFwd.z) * sz.z) * 5.0f;
+    Vector3 arrowStart = Vector3Add(worldCenter, Vector3Scale(wFwd, halfExtent * 0.25f));
+    Vector3 arrowEnd   = Vector3Add(worldCenter, Vector3Scale(wFwd, halfExtent + 2.5f));
+    Vector3 coneBase   = Vector3Subtract(arrowEnd, Vector3Scale(wFwd, 1.4f));
+
     rlPushMatrix();
         rlTranslatef(worldCenter.x, worldCenter.y, worldCenter.z);
         rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
         DrawCubeWires({ 0, 0, 0 }, sz.x * 10.0f, sz.y * 10.0f, sz.z * 10.0f, ok ? GREEN : RED);
     rlPopMatrix();
+
+    DrawCylinderEx(arrowStart, coneBase, 0.22f, 0.22f, 6, GOLD);
+    DrawCylinderEx(coneBase, arrowEnd, 0.65f, 0.0f, 8, GOLD);
 }
 
 bool bloks::in(slot& why)
@@ -533,7 +627,7 @@ return;
             {
                 if (&pair.second == this)
                 {
-                    BlockSize sz = info->get_size();
+                    BlockSize sz = info->get_rotated_size(dir & 0x03);
                     Vector3 localCenter = {
                         (pair.first.x + (sz.x - 1) * 0.5f) * 10.0f,
                         (pair.first.y + (sz.y - 1) * 0.5f) * 10.0f,
@@ -588,8 +682,9 @@ Ray localRay = MakeLocalRay(cam, g);
 for (const auto& pair : g.blocks)
 {
 const bloks_const_data* info = pair.second.get_info();
-BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+BlockSize sz = info ? info->get_rotated_size(pair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
 Vector3 anchorLocal = pair.first.toWorld();
+
 BoundingBox box;
 box.min = { anchorLocal.x - 5.0f, anchorLocal.y - 5.0f, anchorLocal.z - 5.0f };
 box.max = {
@@ -622,13 +717,23 @@ if (it == g.blocks.end()) return;
 bloks& b = it->second;
 const bloks_const_data* info = b.get_info();
 const crawt* rec = b.get_recipe();
-BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+BlockSize sz = info ? info->get_rotated_size(b.dir & 0x03) : BlockSize{ 1, 1, 1 };
 auto returnItem = [&](slot s) {
 if (s.id == 0 || s.predmet == 0) return;
 slot rem = inv.add(s);
-if (rem.id != 0 && rem.predmet > 0) droped.push_back(drop(dropPos, rem));
+if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
 };
-if (info && info->id_predmet != 0) returnItem(slot(info->id_predmet, 1));
+if (info && info->id_predmet != 0)
+{
+unsigned returnedItemId = info->id_predmet;
+unsigned returnedCount = 1;
+if (!AddItemPreferHotbar(returnedItemId, returnedCount))
+{
+SpawnItemDrop(dropPos, slot(returnedItemId, (uint8_t)returnedCount));
+}
+}
+
+
 if (rec)
 {
 if (rec->in1.id != 0 && b.in1 > 0) returnItem(slot((unsigned)rec->in1.id, b.in1));
@@ -668,7 +773,7 @@ if (it == g.blocks.end()) return;
 const bloks& b = it->second;
 const bloks_const_data* info = b.get_info();
 const crawt* rec = b.get_recipe();
-BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+BlockSize sz = info ? info->get_rotated_size(b.dir & 0x03) : BlockSize{ 1, 1, 1 };
 Vector3 localCenter = {
 (target.pos.x + (sz.x - 1) * 0.5f) * 10.0f,
 (target.pos.y + (sz.y - 1) * 0.5f) * 10.0f,
@@ -1090,8 +1195,9 @@ void resolve_blocks_collision(Vector3& playerPos, Vector3& playerVel, int& playe
         {
             if (pair.second.sleeping()) continue;
             const bloks_const_data* info = pair.second.get_info();
-            testLocalAABB(pair.first, info ? info->get_size() : BlockSize{ 1, 1, 1 });
+            testLocalAABB(pair.first, info ? info->get_rotated_size(pair.second.dir & 0x03) : BlockSize{ 1, 1, 1 });
         }
+
                 for (const auto& pair : g.foundations)
         {
             const foundation_const_data* info = pair.second.get_info();
@@ -1169,7 +1275,8 @@ void bloks::push_outputs_to_neighbors(BuildGrid& g, GridPos anchor)
 const bloks_const_data* info = get_info();
 if (!info || !info->auto_output) return;
 if (out1_slot.predmet == 0 && out2_slot.predmet == 0) return;
-BlockSize sz = info->get_size();
+BlockSize sz = info->get_rotated_size(dir & 0x03);
+
 for (int x = anchor.x - 1; x <= anchor.x + sz.x; x++)
 {
 for (int y = anchor.y - 1; y <= anchor.y + sz.y; y++)
@@ -1268,4 +1375,155 @@ else
 flag_aktiw = false;
 time = 0.0f;
 }
+}
+
+void ApplyDamageToBuilding(uint32_t gridId, GridPos cell, int damage)
+{
+    if (damage <= 0) return;
+
+    auto gIt = world_grids.find(gridId);
+    if (gIt == world_grids.end()) return;
+    BuildGrid& g = gIt->second;
+
+    auto calcDamage = [](int rawDamage, int armor) -> int {
+        int net = rawDamage - armor;
+        return (net > 1) ? net : 1;
+    };
+
+    auto disconnectConveyorsPointingToBox = [&](GridPos boxAnchor, BlockSize boxSz) {
+        for (auto& cPair : g.conveyors)
+        {
+            GridPos off = cPair.second.get_next_offset();
+            GridPos nextPos = { cPair.first.x + off.x, cPair.first.y + off.y, cPair.first.z + off.z };
+            if (nextPos.x >= boxAnchor.x && nextPos.x < boxAnchor.x + boxSz.x &&
+                nextPos.y >= boxAnchor.y && nextPos.y < boxAnchor.y + boxSz.y &&
+                nextPos.z >= boxAnchor.z && nextPos.z < boxAnchor.z + boxSz.z)
+            {
+                cPair.second.connected = 0;
+            }
+        }
+    };
+
+    // 1. Заводы и генераторы (g.blocks)
+    for (auto bIt = g.blocks.begin(); bIt != g.blocks.end(); ++bIt)
+    {
+        const bloks_const_data* info = bIt->second.get_info();
+        BlockSize sz = info ? info->get_rotated_size(bIt->second.dir & 0x03) : BlockSize{ 1, 1, 1 };
+
+        if (cell.x >= bIt->first.x && cell.x < bIt->first.x + sz.x &&
+            cell.y >= bIt->first.y && cell.y < bIt->first.y + sz.y &&
+            cell.z >= bIt->first.z && cell.z < bIt->first.z + sz.z)
+        {
+            int armor = info ? info->armor : 0;
+            bIt->second.hp -= calcDamage(damage, armor);
+            if (bIt->second.hp <= 0)
+            {
+                GridPos anchor = bIt->first;
+                bIt->second.set_power_state(0, false);
+                if (has_opened_block && opened_block_target.grid_id == gridId && opened_block_target.pos == anchor)
+                {
+                    has_opened_block = false;
+                }
+                g.blocks.erase(bIt);
+                disconnectConveyorsPointingToBox(anchor, sz);
+            }
+            return;
+        }
+    }
+
+    // 2. Конвейеры и трубы (g.conveyors)
+    auto cIt = g.conveyors.find(cell);
+    if (cIt != g.conveyors.end())
+    {
+        conv_handle h = cIt->second;
+        if (h.pool_idx < g.conv_pool.size())
+        {
+            int armor = (h.type_id < conv_types.size()) ? conv_types[h.type_id].armor : 0;
+            int powerUsage = (h.type_id < conv_types.size()) ? conv_types[h.type_id].power_usage : 0;
+            conv_payload& p = g.conv_pool[h.pool_idx];
+
+            p.hp -= calcDamage(damage, armor);
+            if (p.hp <= 0)
+            {
+                if (p.net_id != 0 && powerUsage != 0)
+                {
+                    update_network_power_delta(g, p.net_id, -powerUsage);
+                }
+
+                uint32_t deadIdx = h.pool_idx;
+                uint32_t lastIdx = (uint32_t)g.conv_pool.size() - 1;
+                if (deadIdx < lastIdx)
+                {
+                    g.conv_pool[deadIdx] = g.conv_pool[lastIdx];
+                    for (auto& pair : g.conveyors)
+                    {
+                        if (pair.second.pool_idx == lastIdx)
+                        {
+                            pair.second.pool_idx = deadIdx;
+                            break;
+                        }
+                    }
+                }
+                g.conv_pool.pop_back();
+                g.conveyors.erase(cIt);
+                disconnectConveyorsPointingToBox(cell, { 1, 1, 1 });
+            }
+        }
+        return;
+    }
+
+    // 3. Манипуляторы (g.inserters)
+    auto iIt = g.inserters.find(cell);
+    if (iIt != g.inserters.end())
+    {
+        inserter_node& ins = iIt->second;
+        int armor = (ins.type_id < inserter_types.size()) ? inserter_types[ins.type_id].armor : 0;
+        int powerUsage = (ins.type_id < inserter_types.size()) ? inserter_types[ins.type_id].power_usage : 0;
+
+        ins.hp -= calcDamage(damage, armor);
+        if (ins.hp <= 0)
+        {
+            if (ins.net_id != 0 && powerUsage != 0)
+            {
+                update_network_power_delta(g, ins.net_id, -powerUsage);
+            }
+            if (has_opened_inserter && opened_inserter_target.grid_id == gridId && opened_inserter_target.pos == cell)
+            {
+                has_opened_inserter = false;
+            }
+            g.inserters.erase(iIt);
+            disconnectConveyorsPointingToBox(cell, { 1, 1, 1 });
+        }
+        return;
+    }
+
+    // 4. Фундаменты (g.foundations)
+    for (auto fIt = g.foundations.begin(); fIt != g.foundations.end(); ++fIt)
+    {
+        const foundation_const_data* info = fIt->second.get_info();
+        BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+        if (cell.x >= fIt->first.x && cell.x < fIt->first.x + sz.x &&
+            cell.y >= fIt->first.y && cell.y < fIt->first.y + sz.y &&
+            cell.z >= fIt->first.z && cell.z < fIt->first.z + sz.z)
+        {
+            int armor = info ? info->armor : 0;
+            fIt->second.hp -= calcDamage(damage, armor);
+            if (fIt->second.hp <= 0)
+            {
+                GridPos anchor = fIt->first;
+                g.foundations.erase(fIt);
+                disconnectConveyorsPointingToBox(anchor, sz);
+
+                bool hasOtherBuildings = !g.blocks.empty() || !g.conveyors.empty() || !g.inserters.empty() ||
+                                         !g.drills.empty() || !g.science_labs.empty() || !g.power_poles.empty();
+
+                if (g.foundations.empty() && !hasOtherBuildings)
+                {
+                    turret_manager.RemoveTurretsOnGrid(gridId);
+                    world_grids.erase(gIt);
+                }
+            }
+            return;
+        }
+    }
 }

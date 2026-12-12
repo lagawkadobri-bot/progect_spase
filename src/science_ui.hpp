@@ -75,13 +75,13 @@ void UnloadLabsModels();
 void LoadLabTextures();
 
 bool can_place_lab(unsigned item_id);
-bool summon_lab(slot& hand, Vector3 aimWorldPos);
+bool summon_lab(slot& hand, Vector3 aimWorldPos, uint8_t rotation = 0);
 bool raycast_lab(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist);
 void dismantle_lab(GridTarget target, class inventori& inv, Vector3 dropPos);
 bool insert_item_to_lab(BuildGrid& g, GridPos pos, unsigned item_id, unsigned count = 1);
 void tick_all_labs();
 void draw_all_labs();
-void draw_lab_preview(const lab_const_data& info, Vector3 aimWorldPos);
+void draw_lab_preview(const lab_const_data& info, Vector3 aimWorldPos, uint8_t rotation = 0);
 void draw_lab_gui(class inventori& inv, Vector3 dropPos);
 void draw_lab_hud_tooltip(const Camera3D& cam);
 
@@ -92,6 +92,7 @@ bool active_tech_needs_science(unsigned sci_id);
 void add_science_to_active_tech(unsigned sci_id, unsigned amount);
 void add_scan_to_active_tech(unsigned scan_kind_id, unsigned amount);
 void draw_tech_tree_gui(class inventori& inv);
+void draw_tech_hud_widget(int openTechKey = KEY_K);
 void TriggerTechCompletedPopup(const std::string& techName);
 
 void ResetWorldForNewGame(class gg& player);

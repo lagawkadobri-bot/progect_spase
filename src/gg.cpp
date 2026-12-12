@@ -776,8 +776,18 @@ void gg::mine()
                 auto& chunkMeteors = chunkIt->second.meteors;
                 meteor& m = chunkMeteors[bestMeteorIdx];
 
-                SpawnMeteorSparks(bestHit.point, bestHit.normal, ORANGE, 14);
+                Texture2D meteorTex = { 0 };
+                const OreType& oreInfo = m.get_ore_info();
+                if (oreInfo.tex3d.id != 0) meteorTex = oreInfo.tex3d;
+                else if (m.ore_idx < meteor_textures.size() && meteor_textures[m.ore_idx].id != 0) meteorTex = meteor_textures[m.ore_idx];
+
+                auto modIt = modified_meteors.find(m.spawn_grid);
+                bool wasScanned = m.scanned || (modIt != modified_meteors.end() && modIt->second.scanned);
+
+                SpawnImpactDebris(bestHit.point, bestHit.normal, meteorTex, WHITE, 6.0f);
                 out_3slot loot = m.mine(data.dmg);
+                if (wasScanned) m.scanned = true;
+
                 std::array<slot, 3> drops = { loot.i1, loot.i2, loot.i3 };
                 for (int d = 0; d < 3; d++)
                 {
@@ -839,7 +849,7 @@ bool gg::up_lut()
     if (bestIdx == -1) return false;
 
     slot picked = droped[bestIdx].up();
-    slot rem = inv.add(picked);
+    slot rem = inv.add_prefer_hotbar(picked);
 
     if (rem.predmet < picked.predmet)
     {
@@ -916,8 +926,12 @@ void gg::scan()
 
     meteor& target = shards[hitShard].meteors[hitIdx];
 
-    if (target.scanned)
+    auto modIt = modified_meteors.find(target.spawn_grid);
+    bool alreadyScanned = target.scanned || (modIt != modified_meteors.end() && modIt->second.scanned);
+    if (alreadyScanned)
     {
+        target.scanned = true;
+        data.is_scanning = false;
         data.scan_timer = 1.0f;
         data.scan_target_grid = target.spawn_grid;
         return;
@@ -1528,12 +1542,22 @@ void gg::draw(const Model& laser_m, const Model& boom_m) const
     // Не рисуем луч добычи и сканер, если открыто любое меню
     if (data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map) return;
 
+    float drawDt = GetFrameTime();
+    if (drawDt > 0.05f) drawDt = 0.05f;
+    if (drawDt < 0.0f) drawDt = 0.0f;
+    if (mine_debris_cooldown > 0.0f)
+    {
+        mine_debris_cooldown = std::max(0.0f, mine_debris_cooldown - drawDt);
+    }
+
     // Отрисовка луча ручного бура (добычи) при зажатии ACT_MINE
     if (IsActionDown(ACT_MINE) && !data.energy_locked && data.energy > 0)
     {
         Ray mineRay = { data.camera.position, forward };
         float hitDist = 100.0f;
         bool hitAny = false;
+        RayCollision bestCol = { 0 };
+        Texture2D hitMeteorTex = { 0 };
 
         GridPos baseChunk = WorldToChunkCoord(data.xyz);
         for (int dx = -1; dx <= 1; dx++)
@@ -1561,6 +1585,12 @@ void gg::draw(const Model& laser_m, const Model& boom_m) const
                             {
                                 hitDist = col.distance;
                                 hitAny = true;
+                                bestCol = col;
+
+                                const OreType& oreInfo = m.get_ore_info();
+                                if (oreInfo.tex3d.id != 0) hitMeteorTex = oreInfo.tex3d;
+                                else if (m.ore_idx < meteor_textures.size() && meteor_textures[m.ore_idx].id != 0) hitMeteorTex = meteor_textures[m.ore_idx];
+                                else hitMeteorTex = { 0 };
                             }
                         }
                     }
@@ -1573,9 +1603,11 @@ void gg::draw(const Model& laser_m, const Model& boom_m) const
         Color beamColor = hitAny ? ORANGE : SKYBLUE;
 
         DrawLaserModelBeam(laser_m, gunPos, beamEnd, pulse, beamColor);
-        if (hitAny && boom_m.meshCount > 0)
+
+        if (hitAny && mine_debris_cooldown <= 0.0f)
         {
-            DrawModel(boom_m, beamEnd, 0.35f + pulse, YELLOW);
+            SpawnImpactDebris(bestCol.point, bestCol.normal, hitMeteorTex, WHITE, 6.0f);
+            mine_debris_cooldown = 0.06f;
         }
     }
 

@@ -1,5 +1,6 @@
 #include "structurs.hpp"
 #include "turrets.hpp"
+#include "player.hpp"
 #include "rlgl.h"
 #include <unordered_set>
 #include <sstream>
@@ -109,6 +110,11 @@ void LoadConveyorsData()
                 info.models[m] = (m > 0) ? info.models.front() : nullptr;
             }
         }
+
+        int mHp = 60;
+        int arm = 0;
+        if (iss >> mHp && mHp > 0) info.max_hp = mHp;
+        if (iss >> arm && arm >= 0) info.armor = arm;
 
         conv_types.push_back(info);
     }
@@ -292,6 +298,7 @@ bool summon_conveyor(slot& hand, Vector3 aimWorldPos, uint8_t dir, uint8_t roll)
     h.connected = 0;
 
     conv_payload payload{};
+    payload.hp = conv_types[foundType].max_hp;
     attach_building_to_power(g, xyz, { 1, 1, 1 }, conv_types[foundType].power_usage, true, payload.net_id, payload.has_power);
 
     g.conv_pool.push_back(payload);
@@ -316,8 +323,7 @@ static bool try_send_to_target(BuildGrid& g, GridPos senderPos, GridPos targetPo
         for (auto& bPair : g.blocks)
         {
             const bloks_const_data* bInfo = bPair.second.get_info();
-            BlockSize sz = bInfo ? bInfo->get_size() : BlockSize{ 1, 1, 1 };
-
+            BlockSize sz = bInfo ? bInfo->get_rotated_size(bPair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
             if (targetPos.x >= bPair.first.x && targetPos.x < bPair.first.x + sz.x &&
                 targetPos.y >= bPair.first.y && targetPos.y < bPair.first.y + sz.y &&
                 targetPos.z >= bPair.first.z && targetPos.z < bPair.first.z + sz.z)
@@ -494,7 +500,13 @@ if (rem.id != 0 && rem.predmet > 0) droped.push_back(drop(dropPos, rem));
 if (h.type_id < conv_types.size())
 {
 const conv_const_data& info = conv_types[h.type_id];
-returnItem(slot(info.target_id, 1));
+unsigned returnedItemId = info.target_id;
+unsigned returnedCount = 1;
+if (!AddItemPreferHotbar(returnedItemId, returnedCount))
+{
+SpawnItemDrop(dropPos, slot(returnedItemId, (uint8_t)returnedCount));
+}
+
 if (h.pool_idx < g.conv_pool.size())
 {
 const conv_payload& p = g.conv_pool[h.pool_idx];
@@ -608,10 +620,17 @@ DrawLine3D(p1, p2, SKYBLUE);
 DrawLine3D(p2, p3, SKYBLUE);
 DrawLine3D(p3, p4, SKYBLUE);
 DrawLine3D(p4, p1, SKYBLUE);
-Vector3 arrowStart = Vector3Subtract(beltCenter, Vector3Scale(dirVec, 3.2f));
-Vector3 arrowEnd   = Vector3Add(beltCenter, Vector3Scale(dirVec, 4.0f));
-DrawLine3D(arrowStart, arrowEnd, GOLD);
-DrawSphere(arrowStart, 0.35f, frameCol);
+Vector3 inArrowStart = Vector3Subtract(beltCenter, Vector3Scale(dirVec, 5.8f));
+Vector3 inArrowEnd   = Vector3Subtract(beltCenter, Vector3Scale(dirVec, 2.2f));
+Vector3 inConeBase   = Vector3Subtract(inArrowEnd, Vector3Scale(dirVec, 1.1f));
+DrawCylinderEx(inArrowStart, inConeBase, 0.18f, 0.18f, 6, SKYBLUE);
+DrawCylinderEx(inConeBase, inArrowEnd, 0.55f, 0.0f, 8, SKYBLUE);
+
+Vector3 outArrowStart = Vector3Add(beltCenter, Vector3Scale(dirVec, 0.5f));
+Vector3 outArrowEnd   = Vector3Add(beltCenter, Vector3Scale(dirVec, 5.8f));
+Vector3 outConeBase   = Vector3Subtract(outArrowEnd, Vector3Scale(dirVec, 1.3f));
+DrawCylinderEx(outArrowStart, outConeBase, 0.22f, 0.22f, 6, GOLD);
+DrawCylinderEx(outConeBase, outArrowEnd, 0.65f, 0.0f, 8, GOLD);
 }
 static ConvShapeModel get_conveyor_shape_model(const BuildGrid& g, GridPos pos, const conv_handle& h)
 {

@@ -1,4 +1,5 @@
 #include "structurs.hpp"
+#include "player.hpp"
 #include <sstream>
 
 std::vector<ScienceRule> science_rules;
@@ -175,8 +176,11 @@ bool can_place_lab(unsigned item_id)
     return false;
 }
 
-bool summon_lab(slot& hand, Vector3 aimWorldPos)
+bool summon_lab(slot& hand, Vector3 aimWorldPos, uint8_t rotation)
 {
+    (void)rotation;
+    uint8_t rot = build_block_rot & 0x03;
+
     if (hand.id == 0 || hand.predmet == 0) return false;
 
     uint32_t snapGridId = 0;
@@ -190,6 +194,7 @@ bool summon_lab(slot& hand, Vector3 aimWorldPos)
         if (lab_types[i].id_predmet == (unsigned)hand.id)
         {
             BlockSize sz = lab_types[i].get_size();
+            if ((rot % 2) == 1) std::swap(sz.x, sz.z);
             if (!g.is_box_free(anchor, sz) || !g.has_box_support(anchor, sz)) return false;
 
             hand.predmet -= 1;
@@ -197,6 +202,7 @@ bool summon_lab(slot& hand, Vector3 aimWorldPos)
 
             lab_node node;
             node.type_id = i;
+            node.rotation = rot;
             attach_building_to_power(g, anchor, sz, lab_types[i].power_usage, true, node.net_id, node.has_power);
             g.science_labs.emplace(anchor, node);
             ping_unconnected_conveyors(g);
@@ -215,6 +221,7 @@ bool insert_item_to_lab(BuildGrid& g, GridPos targetPos, unsigned itemId, unsign
     {
         const lab_const_data* info = pair.second.get_info();
         BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+        if ((pair.second.rotation & 0x03) % 2 == 1) std::swap(sz.x, sz.z);
 
         if (targetPos.x >= pair.first.x && targetPos.x < pair.first.x + sz.x &&
             targetPos.y >= pair.first.y && targetPos.y < pair.first.y + sz.y &&
@@ -326,6 +333,7 @@ bool raycast_lab(const Camera3D& cam, float maxDist, GridTarget& outTarget, floa
         {
             const lab_const_data* info = pair.second.get_info();
             BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+            if ((pair.second.rotation & 0x03) % 2 == 1) std::swap(sz.x, sz.z);
 
             Vector3 anchorLocal = pair.first.toWorld();
             BoundingBox box = {
@@ -358,6 +366,7 @@ if (it == g.science_labs.end()) return;
 lab_node& lab = it->second;
 const lab_const_data* info = lab.get_info();
 BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+if ((lab.rotation & 0x03) % 2 == 1) std::swap(sz.x, sz.z);
 auto returnItem = [&](slot s) {
 if (s.id == 0 || s.predmet == 0) return;
 slot rem = inv.add(s);
@@ -367,7 +376,10 @@ if (info && lab.net_id != 0 && info->power_usage != 0)
 {
 update_network_power_delta(g, lab.net_id, -info->power_usage);
 }
-if (info && info->id_predmet != 0) returnItem(slot(info->id_predmet, 1));
+if (info && info->id_predmet != 0 && !AddItemPreferHotbar(info->id_predmet, 1))
+{
+    droped.push_back(drop(dropPos, slot(info->id_predmet, 1)));
+}
 returnItem(lab.in_slot);
 if (has_opened_lab && opened_lab_target == target) has_opened_lab = false;
 g.science_labs.erase(it);
@@ -383,10 +395,14 @@ cPair.second.connected = 0;
 }
 }
 }
-void draw_lab_preview(const lab_const_data& info, Vector3 aimWorldPos)
+void draw_lab_preview(const lab_const_data& info, Vector3 aimWorldPos, uint8_t rotation)
 {
+(void)rotation;
+uint8_t rot = build_block_rot & 0x03;
 BlockSize sz = info.get_size();
+if ((rot % 2) == 1) std::swap(sz.x, sz.z);
 uint32_t snapGridId = 0;
+
 GridPos previewGrid;
 if (!find_snap_grid(aimWorldPos, 100.0f, snapGridId, previewGrid))
 {
@@ -422,6 +438,7 @@ if (it == g.science_labs.end()) return;
 const lab_node& lab = it->second;
 const lab_const_data* info = lab.get_info();
 BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+if ((lab.rotation & 0x03) % 2 == 1) std::swap(sz.x, sz.z);
 Vector3 localCenter = {
 (target.pos.x + (sz.x - 1) * 0.5f) * 10.0f,
 (target.pos.y + (sz.y - 1) * 0.5f) * 10.0f,
@@ -559,7 +576,9 @@ for (const auto& pair : g.science_labs)
 {
 const lab_node& lab = pair.second;
 const lab_const_data* info = lab.get_info();
-BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+uint8_t rot = lab.rotation & 0x03;
+BlockSize baseSz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+BlockSize sz = ((rot % 2) == 1) ? BlockSize{ baseSz.z, baseSz.y, baseSz.x } : baseSz;
 Vector3 localCenter = {
 (pair.first.x + (sz.x - 1) * 0.5f) * 10.0f,
 (pair.first.y + (sz.y - 1) * 0.5f) * 10.0f,
@@ -574,13 +593,15 @@ if (info && info->model != nullptr && info->model->meshCount > 0)
 BoundingBox box = GetModelBoundingBox(*info->model);
 Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
 Vector3 meshSize = Vector3Subtract(box.max, box.min);
-float scaleX = (meshSize.x > 0.001f) ? (worldW / meshSize.x) : 1.0f;
-float scaleY = (meshSize.y > 0.001f) ? (worldH / meshSize.y) : 1.0f;
-float scaleZ = (meshSize.z > 0.001f) ? (worldD / meshSize.z) : 1.0f;
+float scaleX = (meshSize.x > 0.001f) ? ((baseSz.x * 10.0f) / meshSize.x) : 1.0f;
+float scaleY = (meshSize.y > 0.001f) ? ((baseSz.y * 10.0f) / meshSize.y) : 1.0f;
+float scaleZ = (meshSize.z > 0.001f) ? ((baseSz.z * 10.0f) / meshSize.z) : 1.0f;
+Quaternion qLocalRot = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, -(float)rot * 90.0f * DEG2RAD);
+Quaternion qFinalRot = QuaternionMultiply(g.rotation, qLocalRot);
 Model m = *info->model;
 Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
 Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
-Matrix matRot = QuaternionToMatrix(g.rotation);
+Matrix matRot = QuaternionToMatrix(qFinalRot);
 Matrix matPos = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
 m.transform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matOffset, matScale), matRot), matPos);
 DrawModel(m, { 0.0f, 0.0f, 0.0f }, 1.0f, WHITE);

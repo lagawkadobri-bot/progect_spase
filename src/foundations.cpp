@@ -1,6 +1,7 @@
 #include "structurs.hpp"
 #include "planets.hpp"
 #include "turrets.hpp"
+#include "player.hpp"
 #include <sstream>
 
 std::unordered_map<uint32_t, BuildGrid> world_grids;
@@ -41,6 +42,11 @@ void LoadFoundationsData()
         foundation_const_data info;
         info.target_id = item_id;
         info.big = bloks_const_data::pack_size(sx, sy, sz);
+
+        int mHp = 150;
+        int arm = 0;
+        if (iss >> mHp && mHp > 0) info.max_hp = mHp;
+        if (iss >> arm && arm >= 0) info.armor = arm;
 
         if (model_path != "none" && std::filesystem::exists(model_path))
         {
@@ -124,7 +130,7 @@ static bool is_local_cell_solid(const BuildGrid& g, GridPos cell)
     for (const auto& pair : g.blocks)
     {
         const bloks_const_data* info = pair.second.get_info();
-        BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+        BlockSize sz = info ? info->get_rotated_size(pair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
         if (cell.x >= pair.first.x && cell.x < pair.first.x + sz.x &&
             cell.y >= pair.first.y && cell.y < pair.first.y + sz.y &&
             cell.z >= pair.first.z && cell.z < pair.first.z + sz.z) return true;
@@ -371,6 +377,7 @@ bool summon_foundation(slot& hand, Vector3 aimWorldPos)
         foundation_node node;
         node.type_id = (uint32_t)foundType;
         node.pillar_height = pillarH;
+        node.hp = info.max_hp;
         g.foundations.emplace(localPos, node);
         ResetPlanetDigTarget();
         PlayRandomBuildSound();
@@ -398,6 +405,7 @@ bool summon_foundation(slot& hand, Vector3 aimWorldPos)
         foundation_node node;
         node.type_id = (uint32_t)foundType;
         node.pillar_height = pillarH;
+        node.hp = info.max_hp;
         newGrid.foundations.emplace(GridPos{ 0, 0, 0 }, node);
         world_grids.emplace(newGrid.id, std::move(newGrid));
         ResetPlanetDigTarget();
@@ -421,6 +429,7 @@ bool summon_foundation(slot& hand, Vector3 aimWorldPos)
 
     foundation_node node;
     node.type_id = (uint32_t)foundType;
+    node.hp = info.max_hp;
     newGrid.foundations.emplace(GridPos{ 0, 0, 0 }, node);
     world_grids.emplace(newGrid.id, std::move(newGrid));
     PlayRandomBuildSound();
@@ -488,8 +497,12 @@ void dismantle_foundation(GridTarget target, inventori& inv, Vector3 dropPos)
     const foundation_const_data* info = fIt->second.get_info();
     if (info && info->target_id != 0)
     {
-        slot rem = inv.add(slot(info->target_id, 1));
-        if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+        unsigned returnedItemId = info->target_id;
+        unsigned returnedCount = 1;
+        if (!AddItemPreferHotbar(returnedItemId, returnedCount))
+        {
+            SpawnItemDrop(dropPos, slot(returnedItemId, (uint8_t)returnedCount));
+        }
     }
     g.foundations.erase(fIt);
 

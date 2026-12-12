@@ -9,6 +9,10 @@ struct bloks_const_data
     bool auto_output = false;
     int power_usage = 0;
 
+    int max_hp = 100;
+    int armor = 0;
+    bool requires_foundation = true;
+
     std::vector<unsigned> allowed_recipes;
     Model* model = nullptr;
     std::string work_sound_path = "none";
@@ -28,12 +32,20 @@ struct bloks_const_data
     }
 
     BlockSize get_size() const { return unpack_size(big); }
+
+    BlockSize get_rotated_size(uint8_t rotation) const
+    {
+        BlockSize sz = get_size();
+        return ((rotation & 0x03) % 2 == 1) ? BlockSize{ sz.z, sz.y, sz.x } : sz;
+    }
 };
 
 struct foundation_const_data
 {
     uint32_t target_id = 0;
     uint16_t big = 0;
+    int max_hp = 150;
+    int armor = 0;
     Model* model = nullptr;
 
     BlockSize get_size() const { return bloks_const_data::unpack_size(big); }
@@ -43,6 +55,7 @@ struct foundation_node
 {
     uint32_t type_id = 0;
     float pillar_height = 0.0f;
+    int hp = 150;
     const foundation_const_data* get_info() const;
 };
 
@@ -53,6 +66,7 @@ struct power_const_data
     int supply_radius = 5;
     int link_radius = 10;
     int power_usage = 0;
+    bool requires_foundation = false;
     Model* model = nullptr;
 };
 
@@ -103,6 +117,8 @@ struct conv_const_data
     bool direct_factory = false;
     float item_y_offset = 1.5f;
     int power_usage = 0;
+    int max_hp = 60;
+    int armor = 0;
     std::array<Model*, CONV_MODEL_COUNT> models = { nullptr };
 };
 
@@ -156,6 +172,7 @@ struct conv_payload
     float timer_lane2 = 0.0f;
     uint32_t net_id = 0;
     bool has_power = false;
+    int hp = 60;
 };
 
 struct inserter_const_data
@@ -165,6 +182,8 @@ struct inserter_const_data
     int8_t max_hand_stack = 1;
     float arc_height = 3.5f;
     int power_usage = 0;
+    int max_hp = 60;
+    int armor = 0;
     Model model = { 0 };
     ModelAnimation* anims = nullptr;
     int anim_count = 0;
@@ -184,6 +203,7 @@ struct inserter_node
     float timer = 0.0f;
     uint32_t net_id = 0;
     bool has_power = false;
+    int hp = 60;
 
     GridPos get_forward_offset() const
     {
@@ -287,6 +307,7 @@ struct lab_const_data
 struct lab_node
 {
     uint32_t type_id = 0;
+    uint8_t rotation = 0;
     slot in_slot = { 0, 0 };
     float timer = 0.0f;
     bool is_researching = false;
@@ -323,6 +344,7 @@ public:
     uint32_t net_id = 0;
     bool has_power = false;
     bool power_applied = false;
+    int hp = 100;
 
     bloks(unsigned block_type_id = 0);
 
@@ -402,6 +424,7 @@ extern std::unordered_map<uint32_t, BuildGrid> world_grids;
 extern uint32_t next_build_grid_id;
 extern float new_platform_yaw;
 extern float new_platform_pitch;
+extern uint8_t build_block_rot;
 extern std::vector<bloks_const_data> blocks_id;
 extern std::vector<foundation_const_data> foundation_types;
 extern GridTarget opened_block_target;
@@ -411,6 +434,10 @@ void UnloadBlocksModels();
 void RegisterActiveSoundEmitter(const std::string& soundPath, Vector3 worldPos);
 void UpdateBuildingLoopSounds(const Vector3& listenerPos, float dt);
 void PlayRandomBuildSound();
+void ApplyDamageToBuilding(uint32_t gridId, GridPos cell, int damage);
+void RotateBuildPlacementCW();
+void RotateBuildPlacementCCW();
+void UpdateBuildRotationHold(float dt);
 bool can_place_block(unsigned item_id);
 bool summon_block(slot& hand, Vector3 aimWorldPos);
 bool raycast_block(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist);

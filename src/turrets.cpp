@@ -311,6 +311,8 @@ bool TurretManager::LoadConfig(const std::string& filepath)
             current.uses_power = (val == "1" || val == "true" || val == "TRUE" || val == "yes");
         else if (key == "power_consumption")
             current.power_consumption = std::max(0, std::atoi(val.c_str()));
+        else if (key == "requires_foundation")
+            current.requires_foundation = (val == "1" || val == "true" || val == "TRUE" || val == "yes");
         else if (key == "ammo_item_id")
             current.ammo_item_id = (val == "none" || val == "NONE") ? 0 : std::max(0, std::atoi(val.c_str()));
         else if (key == "max_ammo_buffer")
@@ -368,13 +370,8 @@ Vector3 TurretManager::GetTurretWorldCenter(const BuildGrid& g, const TurretInst
 
 Vector3 TurretManager::GetTurretPivotWorld(const BuildGrid& g, const TurretInstance& t, const TurretType& type) const
 {
-    BlockSize sz = type.get_rotated_size(t.rotation);
-    Vector3 localPivot = {
-        (t.anchor.x + (sz.x - 1) * 0.5f) * 10.0f,
-        (t.anchor.y + (sz.y - 0.35f)) * 10.0f,
-        (t.anchor.z + (sz.z - 1) * 0.5f) * 10.0f
-    };
-    return Vector3Add(g.origin, Vector3RotateByQuaternion(localPivot, g.rotation));
+    // Центр поворотной пушки совпадает с центром габаритного куба корпуса
+    return GetTurretWorldCenter(g, t, type);
 }
 
 Quaternion TurretManager::GetTurretBaseRotation(const BuildGrid& g, uint8_t rotation) const
@@ -515,7 +512,7 @@ bool TurretManager::PlaceTurret(slot& hand, Vector3 aimWorldPos, uint8_t rotatio
 
     if (!g.is_box_free(localPos, sz) || !IsBoxFreeOfTurrets(gridId, localPos, sz))
         return false;
-    if (!g.has_box_support(localPos, sz))
+    if (type->requires_foundation && !g.has_box_support(localPos, sz))
         return false;
 
     TurretInstance inst;
@@ -706,10 +703,19 @@ bool TurretManager::DamageTurretAtWorldPos(Vector3 hitPos, float hitRadius, int 
         auto gIt = world_grids.find(t.grid_id);
         if (gIt == world_grids.end()) continue;
 
-        Vector3 center = GetTurretWorldCenter(gIt->second, t, *type);
+        const BuildGrid& g = gIt->second;
+        Vector3 center = GetTurretWorldCenter(g, t, *type);
         BlockSize sz = type->get_rotated_size(t.rotation);
-        float approxR = std::max({ sz.x, sz.y, sz.z }) * 5.0f + hitRadius;
-        if (Vector3DistanceSqr(center, hitPos) <= approxR * approxR)
+
+        // Переводим точку удара в ориентированный локальный базис платформы (g.rotation)
+        Vector3 localRel = Vector3RotateByQuaternion(Vector3Subtract(hitPos, center), QuaternionInvert(g.rotation));
+        Vector3 half = { sz.x * 5.0f, sz.y * 5.0f, sz.z * 5.0f };
+
+        float dx = localRel.x - std::clamp(localRel.x, -half.x, half.x);
+        float dy = localRel.y - std::clamp(localRel.y, -half.y, half.y);
+        float dz = localRel.z - std::clamp(localRel.z, -half.z, half.z);
+
+        if (dx * dx + dy * dy + dz * dz <= hitRadius * hitRadius)
             return DamageTurretByUid(t.uid, incomingDamage);
     }
     return false;
@@ -932,18 +938,16 @@ gridShouldScanThisFrame[gid] = false;
 }
 }
 }
-// Обновление каждой турели
-for (auto& t : turrets)
-{
-if (t.hit_flash_timer > 0.0f)
-t.hit_flash_timer = std::max(0.0f, t.hit_flash_timer - dt);
-if (t.cooldown_timer > 0.0f)
-t.cooldown_timer = std::max(0.0f, t.cooldown_timer - dt);
-// Плавная анимация 3D-рубильника режима огня
-float targetSwitch = (t.target_mode == TurretTargetMode::ALL_EXCEPT_PLAYER) ? 1.0f : 0.0f;
-t.switch_anim_t += (targetSwitch - t.switch_anim_t) * std::clamp(dt * 12.0f, 0.0f, 1.0f);
-const TurretType* type = GetTurretType(t.type_id);
-if (!type) continue;
+    // Обновление каждой турели
+    for (auto& t : turrets)
+    {
+        if (t.hit_flash_timer > 0.0f)
+            t.hit_flash_timer = std::max(0.0f, t.hit_flash_timer - dt);
+        if (t.cooldown_timer > 0.0f)
+            t.cooldown_timer = std::max(0.0f, t.cooldown_timer - dt);
+
+        const TurretType* type = GetTurretType(t.type_id);
+
 auto gIt = world_grids.find(t.grid_id);
 if (gIt == world_grids.end()) continue;
 BuildGrid& g = gIt->second;
@@ -1071,6 +1075,7 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
                 baseMdl = const_cast<Model*>(&it->second);
         }
 
+        // 1. Неподвижный корпус/основание в полный габарит куба/ячейки постройки
         if (baseMdl)
         {
             Vector3 axis = { 0.0f, 1.0f, 0.0f };
@@ -1080,24 +1085,18 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
         }
         else
         {
-            Vector3 boxSize = { sz.x * 8.0f, sz.y * 4.5f, sz.z * 8.0f };
-            DrawCubeV(baseCenter, boxSize, DARKGRAY);
-            DrawCubeWiresV(baseCenter, boxSize, BLACK);
+            Vector3 fullBoxSize = { sz.x * 10.0f, sz.y * 10.0f, sz.z * 10.0f };
+            Color bodyFill = (t.hit_flash_timer > 0.0f) ? Color{ 200, 60, 60, 150 } : Color{ 65, 72, 84, 135 };
+            Matrix rotMat = QuaternionToMatrix(g.rotation);
+            Matrix transMat = MatrixTranslate(baseCenter.x, baseCenter.y, baseCenter.z);
+            rlPushMatrix();
+            rlMultMatrixf(MatrixToFloat(MatrixMultiply(rotMat, transMat)));
+            DrawCubeV(Vector3{ 0.0f, 0.0f, 0.0f }, fullBoxSize, bodyFill);
+            DrawCubeWiresV(Vector3{ 0.0f, 0.0f, 0.0f }, fullBoxSize, DARKGRAY);
+            rlPopMatrix();
         }
 
-        // 2. Визуальный 3D-рубильник режима огня на боковой панели основания
-        Vector3 switchAnchorLocal = { 0.0f, 0.8f, sz.z * 4.2f };
-        Vector3 switchWorld = Vector3Add(baseCenter, Vector3RotateByQuaternion(switchAnchorLocal, baseRot));
-        float leverAngle = Lerp(-0.55f, 0.55f, t.switch_anim_t); // Наклон влево/вправо
-        Vector3 leverLocalDir = { std::sin(leverAngle), std::cos(leverAngle), 0.15f };
-        Vector3 leverWorldEnd = Vector3Add(switchWorld, Vector3Scale(Vector3RotateByQuaternion(leverLocalDir, baseRot), 1.4f));
-
-        Color modeColor = (t.target_mode == TurretTargetMode::HOSTILE_ONLY) ? SKYBLUE : ORANGE;
-        DrawSphere(switchWorld, 0.35f, LIGHTGRAY);
-        DrawLine3D(switchWorld, leverWorldEnd, modeColor);
-        DrawSphere(leverWorldEnd, 0.28f, modeColor);
-
-        // 3. Поворотная голова/ствол (азимут + угол места)
+        // 2. Поворотная пушка внутри габаритов куба корпуса (центральный шар + выступающий ствол)
         Vector3 pivotWorld = GetTurretPivotWorld(g, t, *type);
         Quaternion yawQ = QuaternionFromAxisAngle(Vector3{ 0.0f, 1.0f, 0.0f }, t.yaw_rad);
         Quaternion pitchQ = QuaternionFromAxisAngle(Vector3{ 0.0f, 0.0f, 1.0f }, t.pitch_rad);
@@ -1120,11 +1119,19 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
         }
         else
         {
-            DrawSphere(pivotWorld, 2.2f, GRAY);
+            float minDim = (float)std::min({ sz.x, sz.y, sz.z }) * 10.0f;
+            float maxDim = (float)std::max({ sz.x, sz.y, sz.z }) * 10.0f;
+            float sphereRadius = minDim * 0.34f;
+            float barrelLength = maxDim * 0.68f;
+            float barrelRadius = std::max(0.35f, minDim * 0.065f);
+
+            DrawSphere(pivotWorld, sphereRadius, LIGHTGRAY);
+            DrawSphereWires(pivotWorld, sphereRadius, 8, 8, DARKGRAY);
+
             Vector3 fwd = GetTurretBarrelForward(g, t);
-            Vector3 barrelTip = Vector3Add(pivotWorld, Vector3Scale(fwd, 5.5f));
-            DrawLine3D(pivotWorld, barrelTip, YELLOW);
-            DrawSphere(barrelTip, 0.45f, RED);
+            Vector3 barrelTip = Vector3Add(pivotWorld, Vector3Scale(fwd, barrelLength));
+            DrawCylinderEx(pivotWorld, barrelTip, barrelRadius * 1.15f, barrelRadius, 8, GRAY);
+            DrawSphere(barrelTip, barrelRadius * 1.05f, ORANGE);
         }
     }
 
@@ -1151,6 +1158,7 @@ void TurretManager::DrawTurretPreview(unsigned itemId, Vector3 aimWorldPos, uint
 
     bool valid = false;
     Vector3 worldCenter = aimWorldPos;
+    Quaternion previewRot = QuaternionFromAxisAngle(Vector3{ 0.0f, 1.0f, 0.0f }, (float)rot * (PI * 0.5f));
 
     if (hasSnap)
     {
@@ -1158,9 +1166,10 @@ void TurretManager::DrawTurretPreview(unsigned itemId, Vector3 aimWorldPos, uint
         if (gIt != world_grids.end())
         {
             const BuildGrid& g = gIt->second;
+            bool supportOk = !type->requires_foundation || g.has_box_support(localPos, sz);
             valid = g.is_box_free(localPos, sz) &&
                     IsBoxFreeOfTurrets(gridId, localPos, sz) &&
-                    g.has_box_support(localPos, sz);
+                    supportOk;
 
             Vector3 localCenter = {
                 (localPos.x + (sz.x - 1) * 0.5f) * 10.0f,
@@ -1168,14 +1177,20 @@ void TurretManager::DrawTurretPreview(unsigned itemId, Vector3 aimWorldPos, uint
                 (localPos.z + (sz.z - 1) * 0.5f) * 10.0f
             };
             worldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
+            previewRot = g.rotation;
         }
     }
 
     Color fillCol = valid ? Color{ 80, 220, 120, 140 } : Color{ 230, 70, 70, 140 };
     Color wireCol = valid ? GREEN : RED;
 
-    DrawCubeV(worldCenter, Vector3{ sz.x * 9.6f, sz.y * 9.6f, sz.z * 9.6f }, fillCol);
-    DrawCubeWiresV(worldCenter, Vector3{ sz.x * 9.8f, sz.y * 9.8f, sz.z * 9.8f }, wireCol);
+    Matrix rotMat = QuaternionToMatrix(previewRot);
+    Matrix transMat = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
+    rlPushMatrix();
+    rlMultMatrixf(MatrixToFloat(MatrixMultiply(rotMat, transMat)));
+    DrawCubeV(Vector3{ 0.0f, 0.0f, 0.0f }, Vector3{ sz.x * 9.6f, sz.y * 9.6f, sz.z * 9.6f }, fillCol);
+    DrawCubeWiresV(Vector3{ 0.0f, 0.0f, 0.0f }, Vector3{ sz.x * 9.8f, sz.y * 9.8f, sz.z * 9.8f }, wireCol);
+    rlPopMatrix();
 }
 
 void TurretManager::DrawHUDTooltip(const Camera3D& cam) const
@@ -1347,9 +1362,10 @@ if (inst.uid == 0)
 inst.uid = next_turret_uid++;
 else if (inst.uid >= next_turret_uid)
 next_turret_uid = inst.uid + 1;
-inst.has_active_target = false;
-inst.target_mob_uid = 0;
-inst.switch_anim_t = (inst.target_mode == TurretTargetMode::ALL_EXCEPT_PLAYER) ? 1.0f : 0.0f;
-turrets.push_back(inst);
+    inst.has_active_target = false;
+    inst.target_mob_uid = 0;
+
+    turrets.push_back(inst);
+
 MarkGridUmbrellaDirty(inst.grid_id);
 }

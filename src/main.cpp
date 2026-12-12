@@ -1,11 +1,14 @@
 
 #include "structurs.hpp"
+#include "buildings.hpp"
 #include "crawt.hpp"
+#include "science_ui.hpp"
 #include "planets.hpp"
 #include "player.hpp"
 #include "mobs.hpp"
 #include "turrets.hpp"
 #include "rlgl.h"
+
 
 extern MobManager mob_manager;
 extern void UpdateBuildingLoopSounds(const Vector3& listenerPos, float dt);
@@ -59,7 +62,8 @@ void update_known_meteor_hp(GridPos pos, unsigned new_hp, bool is_scanned, uint3
     else
     {
         it->second.hp = new_hp;
-        if (is_scanned) it->second.scanned = true;
+        if (radius > 0) it->second.radius = radius;
+        it->second.scanned = it->second.scanned || is_scanned;
     }
 }
 Texture2D laser_texture;
@@ -1396,15 +1400,14 @@ void UpdateWorld(gg& player)
 
     if (IsActionPressed(ACT_ROTATE_DIR))
     {
-        build_conv_dir = (build_conv_dir + 1) % 6;
-        build_turret_rotation = (build_turret_rotation + 1) & 3;
-        new_platform_yaw += 15.0f * DEG2RAD; // Поворот будущей платформы по рысканью на 15°
+        RotateBuildPlacementCW();
     }
     if (IsActionPressed(ACT_ROTATE_ROLL))
     {
-        build_conv_roll = (build_conv_roll + 1) % 4;
-        new_platform_pitch += 15.0f * DEG2RAD; // Наклон будущей платформы по тангажу на 15°
+        RotateBuildPlacementCCW();
     }
+    UpdateBuildRotationHold(GetFrameTime());
+    build_turret_rotation = build_block_rot & 3;
 
 
     if (!anyMenuOpen && IsActionPressed(ACT_DISMANTLE))
@@ -1901,7 +1904,7 @@ DrawTextRu(TextFormat("FPS: %d", fps), screenW - 95, 12, 18, fpsColor);
 bool anyMenuOpen = player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || turret_manager.IsTurretGUIOpen();
 if (!anyMenuOpen)
 {
-    DrawActiveResearchHud();
+    draw_tech_hud_widget(KEY_K);
     DrawHudMarkers(player);
     player.draw_scanner_hud();
     DrawPlanetMiningHud(player.data.camera, player.data);

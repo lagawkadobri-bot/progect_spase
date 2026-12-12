@@ -53,3 +53,15 @@ slot drop::up()
 {
     return slote;
 }
+
+bool TryPickupDropToHotbar(drop& d)
+{
+    if (d.slote.id == 0 || d.slote.predmet == 0) return true;
+    if (AddItemPreferHotbar((unsigned)d.slote.id, (unsigned)d.slote.predmet))
+    {
+        PlayDropPickupSound();
+        d.slote = { 0, 0 };
+        return true;
+    }
+    return false;
+}
