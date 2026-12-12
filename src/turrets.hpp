@@ -183,6 +183,7 @@ public:
     void Unload();
     bool LoadConfig(const std::string& filepath = "turrets.txt");
 
+    size_t GetLoadedTurretTypesCount() const { return turret_types.size(); }
     const TurretType* GetTurretType(int typeId) const;
     const TurretType* GetTurretTypeByItem(int itemId) const;
     bool CanPlaceTurretItem(unsigned itemId) const;

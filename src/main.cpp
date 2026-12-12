@@ -4,10 +4,12 @@
 #include "planets.hpp"
 #include "player.hpp"
 #include "mobs.hpp"
+#include "turrets.hpp"
 #include "rlgl.h"
 
 extern MobManager mob_manager;
 extern void UpdateBuildingLoopSounds(const Vector3& listenerPos, float dt);
+static uint8_t build_turret_rotation = 0;
 
 
 void DrawWorld3D(const gg& player);
@@ -571,6 +573,7 @@ void ResetWorldForNewGame(gg& player)
     potok_cr.clear();
     ClearMeteorSparks();
     mob_manager.ClearAllMobs();
+    turret_manager.ClearAllTurrets();
 
     world_grids.clear();
     next_build_grid_id = 1;
@@ -783,6 +786,10 @@ void ReloadAllModConfigs()
     mob_manager.Unload();
     mob_manager.Init();
     mob_manager.LoadConfig("mobs.txt");
+
+    turret_manager.Unload();
+    turret_manager.Init();
+    turret_manager.LoadConfig("turrets.txt");
 
 
     meteorMaterials.resize(ore_types.size());
@@ -1277,7 +1284,7 @@ void UpdateWorld(gg& player)
 
     if (IsKeyPressed(KEY_ESCAPE))
     {
-        if (player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map)
+        if (player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map || turret_manager.IsTurretGUIOpen())
         {
             has_opened_block = false;
             has_opened_inserter = false;
@@ -1286,6 +1293,7 @@ void UpdateWorld(gg& player)
             has_opened_tech_tree = false;
             has_opened_map = false;
             player.data.open = false;
+            if (turret_manager.IsTurretGUIOpen()) turret_manager.CloseTurretGUI();
             DisableCursor();
             player.data.mouse_position = GetMousePosition();
             return;
@@ -1322,7 +1330,7 @@ void UpdateWorld(gg& player)
 
     if (IsActionPressed(ACT_INVENTORY))
     {
-        if (has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map)
+        if (has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map || turret_manager.IsTurretGUIOpen())
         {
             has_opened_block = false;
             has_opened_inserter = false;
@@ -1331,6 +1339,7 @@ void UpdateWorld(gg& player)
             has_opened_tech_tree = false;
             has_opened_map = false;
             player.data.open = false;
+            if (turret_manager.IsTurretGUIOpen()) turret_manager.CloseTurretGUI();
             DisableCursor();
             player.data.mouse_position = GetMousePosition();
         }
@@ -1367,26 +1376,28 @@ void UpdateWorld(gg& player)
         }
     }
 
-    // 1. ЗАКРЫТИЕ ОТКРЫТЫХ МЕНЮ СТАНКОВ ПО КЛАВИШЕ ВЗАИМОДЕЙСТВИЯ (E)
+    // 1. ЗАКРЫТИЕ ОТКРЫТЫХ МЕНЮ СТАНКОВ И ТУРЕЛЕЙ ПО КЛАВИШЕ ВЗАИМОДЕЙСТВИЯ (E)
     if (IsActionPressed(ACT_INTERACT))
     {
-        if (has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab)
+        if (has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || turret_manager.IsTurretGUIOpen())
         {
             has_opened_block = false;
             has_opened_inserter = false;
             has_opened_drill = false;
             has_opened_lab = false;
+            if (turret_manager.IsTurretGUIOpen()) turret_manager.CloseTurretGUI();
             DisableCursor();
             player.data.mouse_position = GetMousePosition();
             return;
         }
     }
 
-    bool anyMenuOpen = player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map;
+    bool anyMenuOpen = player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map || turret_manager.IsTurretGUIOpen();
 
     if (IsActionPressed(ACT_ROTATE_DIR))
     {
         build_conv_dir = (build_conv_dir + 1) % 6;
+        build_turret_rotation = (build_turret_rotation + 1) & 3;
         new_platform_yaw += 15.0f * DEG2RAD; // Поворот будущей платформы по рысканью на 15°
     }
     if (IsActionPressed(ACT_ROTATE_ROLL))
@@ -1398,11 +1409,11 @@ void UpdateWorld(gg& player)
 
     if (!anyMenuOpen && IsActionPressed(ACT_DISMANTLE))
     {
-        Vector3 safeDropPos = Vector3Add(player.data.xyz, Vector3Scale(player.data.view_dir, 4.0f));
-        safeDropPos.y -= 0.5f;
+        Vector3 safeDropPos = GetPlayerSafeDropPos(player.data);
         GridTarget hitTarget;
         float hitDist = 0.0f;
-        if (raycast_block(player.data.camera, 60.0f, hitTarget, hitDist)) dismantle_block(hitTarget, player.inv, safeDropPos);
+        if (turret_manager.RaycastTurret(player.data.camera, 60.0f, hitTarget, hitDist)) turret_manager.DismantleTurret(hitTarget, player.inv, safeDropPos);
+        else if (raycast_block(player.data.camera, 60.0f, hitTarget, hitDist)) dismantle_block(hitTarget, player.inv, safeDropPos);
         else if (raycast_conveyor(player.data.camera, 60.0f, hitTarget, hitDist)) dismantle_conveyor(hitTarget, player.inv, safeDropPos);
         else if (raycast_inserter(player.data.camera, 60.0f, hitTarget, hitDist)) dismantle_inserter(hitTarget, player.inv, safeDropPos);
         else if (raycast_drill(player.data.camera, 60.0f, hitTarget, hitDist)) dismantle_drill(hitTarget, player.inv, safeDropPos);
@@ -1582,7 +1593,11 @@ void UpdateWorld(gg& player)
             // --- РЕЖИМ ОБЫЧНОГО НАЖАТИЯ [E]: ОТКРЫТИЕ МЕНЮ, ПОКАЗ РАДИУСА ЛЭП, ВЗЯТИЕ С КОНВЕЙЕРА ---
             else
             {
-                if (raycast_block(player.data.camera, 60.0f, hitTarget, hitDist))
+                if (turret_manager.TryOpenTurretGUI(player.data.camera, 60.0f))
+                {
+                    EnableCursor();
+                }
+                else if (raycast_block(player.data.camera, 60.0f, hitTarget, hitDist))
                 {
                     opened_block_target = hitTarget;
                     has_opened_block = true;
@@ -1641,27 +1656,33 @@ void UpdateWorld(gg& player)
 }
 }
 // =========================================================================
-// 3. СТРОИТЕЛЬСТВО НА [F] (полностью отделено от взаимодействия!)
+// 3. СТРОИТЕЛЬСТВО НА [F] (а для турелей также ЛКМ по запросу модуля обороны)
 // =========================================================================
-if (IsActionPressed(ACT_BUILD))
 {
-slot& hand = player.inv.get_active_slot();
-Vector3 buildPos = Vector3Add(player.data.camera.position, Vector3Scale(player.data.view_dir, 20.0f));
-if (hand.predmet > 0 && can_place_foundation((unsigned)hand.id))
-    summon_foundation(hand, buildPos);
-else if (hand.predmet > 0 && can_place_block((unsigned)hand.id))
-    summon_block(hand, buildPos);
-else if (hand.predmet > 0 && can_place_lab((unsigned)hand.id))
-    summon_lab(hand, buildPos);
-else if (hand.predmet > 0 && can_place_conveyor((unsigned)hand.id))
-    summon_conveyor(hand, buildPos, build_conv_dir, build_conv_roll);
-else if (hand.predmet > 0 && can_place_inserter((unsigned)hand.id))
-    summon_inserter(hand, buildPos, build_conv_dir, build_conv_roll);
-else if (hand.predmet > 0 && can_place_drill((unsigned)hand.id))
-    summon_drill(hand, buildPos, build_conv_dir);
-else if (hand.predmet > 0 && can_place_power((unsigned)hand.id))
-    summon_power(hand, buildPos);
+    slot& hand = player.inv.get_active_slot();
+    Vector3 buildPos = Vector3Add(player.data.camera.position, Vector3Scale(player.data.view_dir, 20.0f));
+    bool triggerBuild = IsActionPressed(ACT_BUILD) ||
+                        (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && hand.predmet > 0 && turret_manager.CanPlaceTurretItem((unsigned)hand.id));
 
+    if (triggerBuild)
+    {
+        if (hand.predmet > 0 && turret_manager.CanPlaceTurretItem((unsigned)hand.id))
+            turret_manager.PlaceTurret(hand, buildPos, build_turret_rotation);
+        else if (hand.predmet > 0 && can_place_foundation((unsigned)hand.id))
+            summon_foundation(hand, buildPos);
+        else if (hand.predmet > 0 && can_place_block((unsigned)hand.id))
+            summon_block(hand, buildPos);
+        else if (hand.predmet > 0 && can_place_lab((unsigned)hand.id))
+            summon_lab(hand, buildPos);
+        else if (hand.predmet > 0 && can_place_conveyor((unsigned)hand.id))
+            summon_conveyor(hand, buildPos, build_conv_dir, build_conv_roll);
+        else if (hand.predmet > 0 && can_place_inserter((unsigned)hand.id))
+            summon_inserter(hand, buildPos, build_conv_dir, build_conv_roll);
+        else if (hand.predmet > 0 && can_place_drill((unsigned)hand.id))
+            summon_drill(hand, buildPos, build_conv_dir);
+        else if (hand.predmet > 0 && can_place_power((unsigned)hand.id))
+            summon_power(hand, buildPos);
+    }
 }
 // =========================================================================
 // 4. КЛАВИША [Q]: ПОЛОЖИТЬ ПРЕДМЕТ В ОБЪЕКТ / ВЫБРОСИТЬ В КОСМОС
@@ -1837,9 +1858,11 @@ mobCtx.max_render_dist = game_settings.max_render_dist;
 mobCtx.use_chunk_streaming = true;
 
 MobUpdateResult mobRes = mob_manager.Update(mobCtx);
+turret_manager.Update(frameDt, mobRes);
 mob_manager.ProcessPlayerLaserShots(shots, player.cannon_damage, mobRes);
 player.apply_mob_events(mobRes);
 }
+
 
 // 6. ОТРИСОВКА 2D-ИНТЕРФЕЙСА (HUD, ХОТБАР, ЗАВОД И ИНВЕНТАРЬ)
 void DrawUI(gg& player)
@@ -1850,16 +1873,32 @@ hovered_tooltip_item_id = 0;
 
 player.draw_damage_hud();
 
-DrawTextRu(TextFormat("Ores: %d | Biomes: %d | Planets: %d | Mobs: %d",
+int loadedItemsCount = 0;
+for (size_t i = 1; i < item_names.size(); i++)
+{
+    if (!item_names[i].empty()) loadedItemsCount++;
+}
+
+DrawTextRu(TextFormat("Ores: %d | Biomes: %d | Planets: %d | Mobs: %d | MobTypes: %d | Turrets: %d | Items: %d | Blocks: %d | Found: %d | Conv: %d | Drills: %d | Labs: %d | Power: %d | Tech: %d",
     (int)ore_types.size(),
     (int)biome_types.size(),
     (int)world_planets.size(),
-    (int)mob_manager.GetActiveMobs().size()), 14, 56, 15, WHITE);
+    (int)mob_manager.GetActiveMobs().size(),
+    (int)mob_manager.GetLoadedMobTypesCount(),
+    (int)turret_manager.GetLoadedTurretTypesCount(),
+    loadedItemsCount,
+    (int)blocks_id.size(),
+    (int)foundation_types.size(),
+    (int)conv_types.size(),
+    (int)drill_types.size(),
+    (int)lab_types.size(),
+    (int)power_types.size(),
+    (int)tech_tree.size()), 14, 56, 14, WHITE);
 DrawTextRu(TextFormat("XYZ: %.0f / %.0f / %.0f", player.data.xyz.x, player.data.xyz.y, player.data.xyz.z), 14, 12, 16, Fade(LIGHTGRAY, 0.85f));
 int fps = GetFPS();
 Color fpsColor = (fps >= 55) ? GREEN : ((fps >= 30) ? ORANGE : RED);
 DrawTextRu(TextFormat("FPS: %d", fps), screenW - 95, 12, 18, fpsColor);
-bool anyMenuOpen = player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree;
+bool anyMenuOpen = player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || turret_manager.IsTurretGUIOpen();
 if (!anyMenuOpen)
 {
     DrawActiveResearchHud();
@@ -1872,12 +1911,17 @@ if (!anyMenuOpen)
     draw_drill_hud_tooltip(player.data.camera);
     draw_lab_hud_tooltip(player.data.camera);
     draw_power_hud_tooltip(player.data.camera);
+    turret_manager.DrawHUDTooltip(player.data.camera);
     mob_manager.DrawHUD(player.data.camera, std::min(250.0f, game_settings.enemy_render_dist));
     player.inv.update_hot_bar();
 
 
     const slot& hand = player.inv.get_active_slot();
-    if (hand.predmet > 0 && (can_place_conveyor((unsigned)hand.id) || can_place_inserter((unsigned)hand.id) || can_place_drill((unsigned)hand.id)))
+    if (hand.predmet > 0 && turret_manager.CanPlaceTurretItem((unsigned)hand.id))
+    {
+        DrawTextRu(TextFormat("Turret Rot: %d° [R]", (int)build_turret_rotation * 90), 14, 34, 16, GOLD);
+    }
+    else if (hand.predmet > 0 && (can_place_conveyor((unsigned)hand.id) || can_place_inserter((unsigned)hand.id) || can_place_drill((unsigned)hand.id)))
     {
         static const std::array<const char*, 6> dirNames = { "+X", "-X", "+Y", "-Y", "+Z", "-Z" };
         const char* dirStr = (build_conv_dir < 6) ? dirNames[build_conv_dir] : "?";
@@ -2014,6 +2058,10 @@ else if (has_opened_tech_tree)
 {
 draw_tech_tree_gui(player.inv);
 }
+else if (turret_manager.IsTurretGUIOpen())
+{
+    turret_manager.DrawTurretGUI(player.inv, safeDropPos);
+}
 
 if (hovered_tooltip_item_id != 0)
 {
@@ -2037,6 +2085,8 @@ void InitGame()
     InitModsSystem();
     mob_manager.Init();
     mob_manager.LoadConfig("mobs.txt");
+    turret_manager.Init();
+    turret_manager.LoadConfig("turrets.txt");
 }
 
 
@@ -2173,15 +2223,20 @@ void DrawWorld3D(const gg& player)
         draw_all_drills();
         draw_all_labs();
         draw_all_power_poles();
+        turret_manager.Draw3D(player.data.camera, game_settings.enemy_render_dist);
 
-        if (!player.data.open && !has_opened_block && !has_opened_inserter && !has_opened_drill && !has_opened_lab && !has_opened_tech_tree)
+        if (!player.data.open && !has_opened_block && !has_opened_inserter && !has_opened_drill && !has_opened_lab && !has_opened_tech_tree && !turret_manager.IsTurretGUIOpen())
         {
             const slot& hand = player.inv.get_active_slot();
             if (hand.predmet > 0 && hand.id != 0)
             {
                 Vector3 buildPos = Vector3Add(player.data.camera.position, Vector3Scale(player.data.view_dir, 20.0f));
 
-                if (can_place_foundation((unsigned)hand.id))
+                if (turret_manager.CanPlaceTurretItem((unsigned)hand.id))
+                {
+                    turret_manager.DrawTurretPreview((unsigned)hand.id, buildPos, build_turret_rotation);
+                }
+                else if (can_place_foundation((unsigned)hand.id))
                 {
                     for (size_t i = 0; i < foundation_types.size(); i++)
                     {
@@ -2656,7 +2711,6 @@ void SpawnMeteors(const Vector3& playerPos, bool forceUpdate)
         if (shards[sIdx].chunks.find(target) == shards[sIdx].chunks.end())
         {
             chunksToGen.push_back(target);
-
             if (vis)
             {
                 auto savedIt = saved_chunk_mobs.find(target);
@@ -2689,6 +2743,8 @@ void SpawnMeteors(const Vector3& playerPos, bool forceUpdate)
         return batch;
     });
 }
+
+
 
 // ГЛАВНАЯ ТОЧКА ВХОДА
 int main()
@@ -2834,6 +2890,7 @@ int main()
     {
         if (meteor_textures[i].id != 0) UnloadTexture(meteor_textures[i]);
     }
+    turret_manager.Unload();
     mob_manager.Unload();
     if (IsAudioDeviceReady()) CloseAudioDevice();
     CloseWindow();

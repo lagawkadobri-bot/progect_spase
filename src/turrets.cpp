@@ -3,6 +3,8 @@
 #include "mining_power.hpp"
 #include "player.hpp"
 
+extern std::ifstream OpenModConfig(const std::string& filename);
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -211,9 +213,7 @@ void TurretManager::PlayCachedSound(const std::string& path)
 
 bool TurretManager::LoadConfig(const std::string& filepath)
 {
-    std::ifstream file("mods/" + filepath);
-    if (!file.is_open())
-        file.open(filepath);
+    std::ifstream file = OpenModConfig(filepath);
     if (!file.is_open())
         return false;
 
@@ -224,6 +224,20 @@ bool TurretManager::LoadConfig(const std::string& filepath)
         file.clear();
         file.seekg(0, std::ios::beg);
     }
+
+    for (auto& kv : model_cache)
+    {
+        if (kv.second.meshCount > 0)
+            UnloadModel(kv.second);
+    }
+    model_cache.clear();
+
+    for (auto& kv : sound_cache)
+    {
+        if (kv.second.frameCount > 0)
+            UnloadSound(kv.second);
+    }
+    sound_cache.clear();
 
     turret_types.clear();
     item_to_type_id.clear();
@@ -1128,29 +1142,40 @@ void TurretManager::DrawTurretPreview(unsigned itemId, Vector3 aimWorldPos, uint
     const TurretType* type = GetTurretTypeByItem((int)itemId);
     if (!type) return;
 
-    uint32_t gridId = 0;
-    GridPos localPos = { 0, 0, 0 };
-    if (!find_snap_grid(aimWorldPos, 18.0f, gridId, localPos))
-        return;
-
-    auto gIt = world_grids.find(gridId);
-    if (gIt == world_grids.end()) return;
-
-    const BuildGrid& g = gIt->second;
     uint8_t rot = rotation & 3;
     BlockSize sz = type->get_rotated_size(rot);
 
-    bool valid = g.is_box_free(localPos, sz) && IsBoxFreeOfTurrets(gridId, localPos, sz) && g.has_box_support(localPos, sz);
-    Color col = valid ? Color{ 80, 220, 120, 140 } : Color{ 230, 70, 70, 140 };
+    uint32_t gridId = 0;
+    GridPos localPos = { 0, 0, 0 };
+    bool hasSnap = find_snap_grid(aimWorldPos, 18.0f, gridId, localPos);
 
-    Vector3 localCenter = {
-        (localPos.x + (sz.x - 1) * 0.5f) * 10.0f,
-        (localPos.y + (sz.y - 1) * 0.5f) * 10.0f,
-        (localPos.z + (sz.z - 1) * 0.5f) * 10.0f
-    };
-    Vector3 worldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
-    DrawCubeV(worldCenter, Vector3{ sz.x * 9.6f, sz.y * 9.6f, sz.z * 9.6f }, col);
-    DrawCubeWiresV(worldCenter, Vector3{ sz.x * 9.8f, sz.y * 9.8f, sz.z * 9.8f }, valid ? GREEN : RED);
+    bool valid = false;
+    Vector3 worldCenter = aimWorldPos;
+
+    if (hasSnap)
+    {
+        auto gIt = world_grids.find(gridId);
+        if (gIt != world_grids.end())
+        {
+            const BuildGrid& g = gIt->second;
+            valid = g.is_box_free(localPos, sz) &&
+                    IsBoxFreeOfTurrets(gridId, localPos, sz) &&
+                    g.has_box_support(localPos, sz);
+
+            Vector3 localCenter = {
+                (localPos.x + (sz.x - 1) * 0.5f) * 10.0f,
+                (localPos.y + (sz.y - 1) * 0.5f) * 10.0f,
+                (localPos.z + (sz.z - 1) * 0.5f) * 10.0f
+            };
+            worldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
+        }
+    }
+
+    Color fillCol = valid ? Color{ 80, 220, 120, 140 } : Color{ 230, 70, 70, 140 };
+    Color wireCol = valid ? GREEN : RED;
+
+    DrawCubeV(worldCenter, Vector3{ sz.x * 9.6f, sz.y * 9.6f, sz.z * 9.6f }, fillCol);
+    DrawCubeWiresV(worldCenter, Vector3{ sz.x * 9.8f, sz.y * 9.8f, sz.z * 9.8f }, wireCol);
 }
 
 void TurretManager::DrawHUDTooltip(const Camera3D& cam) const

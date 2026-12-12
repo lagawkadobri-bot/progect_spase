@@ -411,10 +411,13 @@ bool summon_foundation(slot& hand, Vector3 aimWorldPos)
     hand.predmet -= 1;
     if (hand.predmet == 0) hand.id = 0;
 
+    Quaternion qYaw   = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, new_platform_yaw);
+    Quaternion qPitch = QuaternionFromAxisAngle({ 1.0f, 0.0f, 0.0f }, new_platform_pitch);
+
     BuildGrid newGrid;
     newGrid.id = next_build_grid_id++;
     newGrid.origin = aimWorldPos;
-    newGrid.rotation = QuaternionFromEuler(new_platform_pitch, new_platform_yaw, 0.0f);
+    newGrid.rotation = QuaternionMultiply(qPitch, qYaw);
 
     foundation_node node;
     node.type_id = (uint32_t)foundType;
@@ -561,7 +564,9 @@ rlPopMatrix();
 return;
 }
 bool clearMeteors = is_sphere_clear_of_meteors(aimWorldPos, 40.0f);
-Quaternion q = QuaternionFromEuler(new_platform_pitch, new_platform_yaw, 0.0f);
+Quaternion qYaw   = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, new_platform_yaw);
+Quaternion qPitch = QuaternionFromAxisAngle({ 1.0f, 0.0f, 0.0f }, new_platform_pitch);
+Quaternion q      = QuaternionMultiply(qPitch, qYaw);
 Vector3 axis; float angle;
 QuaternionToAxisAngle(q, &axis, &angle);
 rlPushMatrix();

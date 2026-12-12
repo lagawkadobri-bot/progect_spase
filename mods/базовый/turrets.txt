@@ -1,0 +1,18 @@
+# Тестовая конфигурация турели (item_id = 2)
+# Формат attack:
+# count radius speed damage spread_x spread_y max_range shoot_sound_path cooldown_ticks (1 = 0.1 сек)
+
+[TURRET]
+type_id = 1
+item_id = 2
+name = Тестовая турель
+max_hp = 250
+defense = 5
+size = 1 1 1
+base_model_path = none
+head_model_path = none
+uses_power = true
+power_consumption = 10
+ammo_item_id = none
+max_ammo_buffer = 0
+attack = 1 0.30 140 20 1-1 1-1 160 none 5
