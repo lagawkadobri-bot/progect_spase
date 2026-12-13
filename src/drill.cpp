@@ -10,6 +10,7 @@ bool has_opened_drill = false;
 
 void LoadDrillsData()
 {
+    RegisterMiningPowerBlueprintHooks();
     UnloadDrillsModels();
     drill_types.clear();
 
@@ -588,9 +589,12 @@ if (d.net_id != 0 && info.power_usage != 0)
 {
 update_network_power_delta(g, d.net_id, -info.power_usage);
 }
-if (info.target_id != 0 && !AddItemPreferHotbar(info.target_id, 1))
+if (info.target_id != 0)
 {
-    droped.push_back(drop(dropPos, slot(info.target_id, 1)));
+    if (!AddItemPreferHotbar(info.target_id, 1))
+    {
+        returnItem(slot(info.target_id, 1));
+    }
 }
 for (int s = 0; s < info.slot_count; s++)
 {
@@ -818,4 +822,98 @@ rlPopMatrix();
 }
 }
 }
+}
+
+void collect_drills_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries)
+{
+    for (const auto& pair : g.drills)
+    {
+        const GridPos& anchor = pair.first;
+        const drill_node& d = pair.second;
+        if (d.type_id >= drill_types.size()) continue;
+
+        const drill_const_data& info = drill_types[d.type_id];
+        BlockSize sz = info.get_size();
+        if ((d.dir % 6) == 4 || (d.dir % 6) == 5) std::swap(sz.x, sz.z);
+
+        int maxX = anchor.x + sz.x - 1;
+        int maxY = anchor.y + sz.y - 1;
+        int maxZ = anchor.z + sz.z - 1;
+
+        if (anchor.x >= boxMin.x && maxX <= boxMax.x &&
+            anchor.y >= boxMin.y && maxY <= boxMax.y &&
+            anchor.z >= boxMin.z && maxZ <= boxMax.z)
+        {
+            BlueprintItemEntry entry;
+            entry.kind = BlueprintEntityKind::DRILL;
+            entry.rel_pos = { anchor.x - boxMin.x, anchor.y - boxMin.y, anchor.z - boxMin.z };
+            entry.size = sz;
+            entry.type_id = d.type_id;
+            entry.item_id = info.target_id;
+            entry.dir = d.dir % 6;
+            entry.roll = 0;
+            entry.requires_foundation = true;
+            outEntries.push_back(entry);
+        }
+    }
+}
+
+bool validate_drill_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+{
+    const drill_const_data* infoPtr = nullptr;
+    if (entry.type_id < drill_types.size() && (entry.item_id == 0 || drill_types[entry.type_id].target_id == entry.item_id))
+    {
+        infoPtr = &drill_types[entry.type_id];
+    }
+    else
+    {
+        for (size_t i = 0; i < drill_types.size(); i++)
+        {
+            if (drill_types[i].target_id == entry.item_id)
+            {
+                infoPtr = &drill_types[i];
+                break;
+            }
+        }
+    }
+    if (!infoPtr) return false;
+    return can_place_drill_on_grid(g, *infoPtr, targetPos, entry.dir % 6);
+}
+
+void place_drill_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+{
+    int foundType = -1;
+    if (entry.type_id < drill_types.size() && (entry.item_id == 0 || drill_types[entry.type_id].target_id == entry.item_id))
+    {
+        foundType = (int)entry.type_id;
+    }
+    else
+    {
+        for (int i = 0; i < (int)drill_types.size(); i++)
+        {
+            if (drill_types[i].target_id == entry.item_id)
+            {
+                foundType = i;
+                break;
+            }
+        }
+    }
+    if (foundType < 0) return;
+
+    uint8_t dir = entry.dir % 6;
+    if (!can_place_drill_on_grid(g, drill_types[foundType], targetPos, dir)) return;
+
+    drill_node node;
+    node.type_id = (uint32_t)foundType;
+    node.dir = dir;
+    node.timer = 0.0f;
+    node.current_reach = drill_types[foundType].pierce_all ? (float)drill_types[foundType].reach_blocks : 0.0f;
+    node.is_mining = false;
+
+    BlockSize placedSz = drill_types[foundType].get_size();
+    if (node.dir == 4 || node.dir == 5) std::swap(placedSz.x, placedSz.z);
+    attach_building_to_power(g, targetPos, placedSz, drill_types[foundType].power_usage, true, node.net_id, node.has_power);
+
+    g.drills.emplace(targetPos, node);
+    ping_unconnected_conveyors(g);
 }

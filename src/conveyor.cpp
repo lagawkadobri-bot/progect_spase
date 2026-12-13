@@ -309,22 +309,303 @@ bool summon_conveyor(slot& hand, Vector3 aimWorldPos, uint8_t dir, uint8_t roll)
     return true;
 }
 
-static bool try_send_to_target(BuildGrid& g, GridPos senderPos, GridPos targetPos, unsigned itemId, unsigned count, bool allowDirectFactory)
+namespace
 {
-    if (itemId == 0 || count == 0) return false;
-
-    if (insert_item_to_conveyor(g, targetPos, itemId, count, false, senderPos))
+    struct ConvLineBuildState
     {
-        return true;
+        bool active = false;
+        uint32_t grid_id = 0;
+        unsigned item_id = 0;
+        int conv_type_idx = -1;
+        uint8_t dir = 0;
+        uint8_t roll = 0;
+        GridPos start_cell = { 0, 0, 0 };
+        std::vector<GridPos> ghost_cells;
+    };
+
+    ConvLineBuildState g_convLine;
+
+    unsigned GetTotalItemCountInInv(const inventori& inv, unsigned itemId)
+    {
+        if (itemId == 0) return 0;
+        unsigned total = 0;
+        for (int i = 0; i < 40; i++)
+        {
+            if ((unsigned)inv.bacpac[i].id == itemId) total += (unsigned)inv.bacpac[i].predmet;
+        }
+        return total;
     }
 
-    if (allowDirectFactory)
+    void ConsumeItemCountInInv(inventori& inv, unsigned itemId, unsigned count)
     {
-        for (auto& bPair : g.blocks)
+        if (itemId == 0 || count == 0) return;
+        slot& active = inv.get_active_slot();
+        if ((unsigned)active.id == itemId && active.predmet > 0)
         {
-            const bloks_const_data* bInfo = bPair.second.get_info();
-            BlockSize sz = bInfo ? bInfo->get_rotated_size(bPair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
-            if (targetPos.x >= bPair.first.x && targetPos.x < bPair.first.x + sz.x &&
+            unsigned take = ((unsigned)active.predmet < count) ? (unsigned)active.predmet : count;
+            active.predmet -= (uint8_t)take;
+            if (active.predmet == 0) active.id = 0;
+            count -= take;
+        }
+        for (int i = 0; i < 40 && count > 0; i++)
+        {
+            if ((unsigned)inv.bacpac[i].id == itemId && inv.bacpac[i].predmet > 0)
+            {
+                unsigned take = ((unsigned)inv.bacpac[i].predmet < count) ? (unsigned)inv.bacpac[i].predmet : count;
+                inv.bacpac[i].predmet -= (uint8_t)take;
+                if (inv.bacpac[i].predmet == 0) inv.bacpac[i].id = 0;
+                count -= take;
+            }
+        }
+    }
+}
+
+bool IsConveyorLineBuilding()
+{
+    return g_convLine.active;
+}
+
+void CancelConveyorLineBuild()
+{
+    g_convLine.active = false;
+    g_convLine.ghost_cells.clear();
+}
+
+void UpdateConveyorLineBuild(bool buildDown, bool buildReleased, bool cancelOrMenuOpen, inventori& inv, Vector3 aimWorldPos, uint8_t dir, uint8_t roll)
+{
+    const slot& hand = inv.get_active_slot();
+    if (cancelOrMenuOpen || hand.id == 0 || hand.predmet == 0 || !can_place_conveyor((unsigned)hand.id))
+    {
+        CancelConveyorLineBuild();
+        return;
+    }
+
+    if (g_convLine.active && (unsigned)hand.id != g_convLine.item_id)
+    {
+        CancelConveyorLineBuild();
+        return;
+    }
+
+    if (buildDown && !g_convLine.active)
+    {
+        uint32_t gid = 0;
+        GridPos startCell;
+        if (find_snap_grid(aimWorldPos, 100.0f, gid, startCell))
+        {
+            int foundType = -1;
+            for (int i = 0; i < (int)conv_types.size(); i++)
+            {
+                if (conv_types[i].target_id == (unsigned)hand.id) { foundType = i; break; }
+            }
+            if (foundType != -1)
+            {
+                g_convLine.active = true;
+                g_convLine.grid_id = gid;
+                g_convLine.item_id = (unsigned)hand.id;
+                g_convLine.conv_type_idx = foundType;
+                g_convLine.dir = dir & 0x07;
+                g_convLine.roll = roll & 0x03;
+                g_convLine.start_cell = startCell;
+                g_convLine.ghost_cells.clear();
+            }
+        }
+    }
+
+    if (!g_convLine.active) return;
+
+    auto gIt = world_grids.find(g_convLine.grid_id);
+    if (gIt == world_grids.end())
+    {
+        CancelConveyorLineBuild();
+        return;
+    }
+
+    BuildGrid& g = gIt->second;
+    g_convLine.dir = dir & 0x07;
+    g_convLine.roll = roll & 0x03;
+
+    if (buildDown)
+    {
+        g_convLine.ghost_cells.clear();
+        GridPos curCell = g.worldToGrid(aimWorldPos);
+
+        int dx = curCell.x - g_convLine.start_cell.x;
+        int dy = curCell.y - g_convLine.start_cell.y;
+        int dz = curCell.z - g_convLine.start_cell.z;
+
+        int absX = std::abs(dx);
+        int absY = std::abs(dy);
+        int absZ = std::abs(dz);
+
+        GridPos step = { 0, 0, 0 };
+        int steps = 0;
+        if (absX >= absY && absX >= absZ)
+        {
+            step.x = (dx >= 0) ? 1 : -1;
+            steps = absX;
+        }
+        else if (absY >= absX && absY >= absZ)
+        {
+            step.y = (dy >= 0) ? 1 : -1;
+            steps = absY;
+        }
+        else
+        {
+            step.z = (dz >= 0) ? 1 : -1;
+            steps = absZ;
+        }
+
+        unsigned maxAvailable = GetTotalItemCountInInv(inv, g_convLine.item_id);
+        if (maxAvailable == 0)
+        {
+            CancelConveyorLineBuild();
+            return;
+        }
+
+        int maxSteps = std::min(steps, (int)maxAvailable - 1);
+        for (int i = 0; i <= maxSteps; i++)
+        {
+            GridPos p = {
+                g_convLine.start_cell.x + step.x * i,
+                g_convLine.start_cell.y + step.y * i,
+                g_convLine.start_cell.z + step.z * i
+            };
+            if (!can_place_conveyor_at(g, p) || !g.has_neighbor_support(p))
+            {
+                break;
+            }
+            g_convLine.ghost_cells.push_back(p);
+        }
+    }
+
+    if (buildReleased)
+    {
+        unsigned builtCount = 0;
+        unsigned available = GetTotalItemCountInInv(inv, g_convLine.item_id);
+
+        for (size_t i = 0; i < g_convLine.ghost_cells.size() && builtCount < available; i++)
+        {
+            GridPos p = g_convLine.ghost_cells[i];
+            if (!can_place_conveyor_at(g, p) || !g.has_neighbor_support(p)) break;
+
+            conv_handle h;
+            h.pool_idx = (uint32_t)g.conv_pool.size();
+            h.type_id = (uint32_t)g_convLine.conv_type_idx;
+            h.dir = g_convLine.dir;
+            h.roll = g_convLine.roll;
+            h.connected = 0;
+
+            conv_payload payload{};
+            payload.hp = conv_types[g_convLine.conv_type_idx].max_hp;
+            attach_building_to_power(g, p, { 1, 1, 1 }, conv_types[g_convLine.conv_type_idx].power_usage, true, payload.net_id, payload.has_power);
+
+            g.conv_pool.push_back(payload);
+            g.conveyors.emplace(p, h);
+            builtCount++;
+        }
+
+        if (builtCount > 0)
+        {
+            ConsumeItemCountInInv(inv, g_convLine.item_id, builtCount);
+            ping_unconnected_conveyors(g);
+            PlayRandomBuildSound();
+        }
+
+        CancelConveyorLineBuild();
+    }
+}
+
+void draw_conveyor_line_preview()
+{
+    if (!g_convLine.active || g_convLine.ghost_cells.empty()) return;
+    auto gIt = world_grids.find(g_convLine.grid_id);
+    if (gIt == world_grids.end()) return;
+
+    const BuildGrid& g = gIt->second;
+    Vector3 axis; float angle;
+    QuaternionToAxisAngle(g.rotation, &axis, &angle);
+
+    conv_handle temp;
+    temp.dir = g_convLine.dir;
+    temp.roll = g_convLine.roll;
+    Vector3 lDir, lRight, lUp;
+    temp.get_basis(lDir, lRight, lUp);
+    Vector3 dirVec = Vector3RotateByQuaternion(lDir, g.rotation);
+Vector3 upVec  = Vector3RotateByQuaternion(lUp, g.rotation);
+for (size_t i = 0; i < g_convLine.ghost_cells.size(); i++)
+{
+Vector3 center = g.gridToWorld(g_convLine.ghost_cells[i]);
+rlPushMatrix();
+rlTranslatef(center.x, center.y, center.z);
+rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
+DrawCube({ 0, 0, 0 }, 9.6f, 9.6f, 9.6f, Fade(GREEN, 0.22f));
+DrawCubeWires({ 0, 0, 0 }, 10.0f, 10.0f, 10.0f, GREEN);
+rlPopMatrix();
+Vector3 beltCenter = Vector3Add(center, Vector3Scale(upVec, 1.5f));
+Vector3 outStart = Vector3Subtract(beltCenter, Vector3Scale(dirVec, 2.5f));
+Vector3 outEnd   = Vector3Add(beltCenter, Vector3Scale(dirVec, 4.5f));
+Vector3 outBase  = Vector3Subtract(outEnd, Vector3Scale(dirVec, 1.2f));
+DrawCylinderEx(outStart, outBase, 0.18f, 0.18f, 6, GOLD);
+DrawCylinderEx(outBase, outEnd, 0.55f, 0.0f, 8, GOLD);
+}
+}
+bool TryRotatePlacedLogisticsAtLook(const Camera3D& cam, bool ccw)
+{
+GridTarget convTarget;
+float convDist = 1e9f;
+bool hitConv = raycast_conveyor(cam, 60.0f, convTarget, convDist);
+GridTarget insTarget;
+float insDist = 1e9f;
+bool hitIns = raycast_inserter(cam, 60.0f, insTarget, insDist);
+if (!hitConv && !hitIns) return false;
+if (hitConv && (!hitIns || convDist <= insDist))
+{
+auto gIt = world_grids.find(convTarget.grid_id);
+if (gIt == world_grids.end()) return false;
+BuildGrid& g = gIt->second;
+auto it = g.conveyors.find(convTarget.pos);
+if (it == g.conveyors.end()) return false;
+if (!ccw) it->second.dir = (it->second.dir + 1) % 6;
+else      it->second.roll = (it->second.roll + 1) % 4;
+it->second.connected = 0;
+for (auto& pair : g.conveyors)
+{
+GridPos off = pair.second.get_next_offset();
+GridPos nextPos = { pair.first.x + off.x, pair.first.y + off.y, pair.first.z + off.z };
+if (nextPos == convTarget.pos) pair.second.connected = 0;
+}
+ping_unconnected_conveyors(g);
+return true;
+}
+if (hitIns)
+{
+auto gIt = world_grids.find(insTarget.grid_id);
+if (gIt == world_grids.end()) return false;
+BuildGrid& g = gIt->second;
+auto it = g.inserters.find(insTarget.pos);
+if (it == g.inserters.end()) return false;
+if (!ccw) it->second.dir = (it->second.dir + 1) % 6;
+else      it->second.roll = (it->second.roll + 1) % 4;
+ping_unconnected_conveyors(g);
+return true;
+}
+return false;
+}
+static bool try_send_to_target(BuildGrid& g, GridPos senderPos, GridPos targetPos, unsigned itemId, unsigned count, bool allowDirectFactory)
+{
+if (itemId == 0 || count == 0) return false;
+if (insert_item_to_conveyor(g, targetPos, itemId, count, false, senderPos))
+{
+return true;
+}
+if (allowDirectFactory)
+{
+for (auto& bPair : g.blocks)
+{
+const bloks_const_data* bInfo = bPair.second.get_info();
+BlockSize sz = bInfo ? bInfo->get_oriented_size(bPair.second.dir, bPair.second.roll) : BlockSize{ 1, 1, 1 };
+
+if (targetPos.x >= bPair.first.x && targetPos.x < bPair.first.x + sz.x &&
                 targetPos.y >= bPair.first.y && targetPos.y < bPair.first.y + sz.y &&
                 targetPos.z >= bPair.first.z && targetPos.z < bPair.first.z + sz.z)
             {
@@ -502,9 +783,10 @@ if (h.type_id < conv_types.size())
 const conv_const_data& info = conv_types[h.type_id];
 unsigned returnedItemId = info.target_id;
 unsigned returnedCount = 1;
-if (!AddItemPreferHotbar(returnedItemId, returnedCount))
+if (returnedItemId != 0 && !AddItemPreferHotbar(returnedItemId, returnedCount))
 {
-SpawnItemDrop(dropPos, slot(returnedItemId, (uint8_t)returnedCount));
+slot rem = inv.add(slot(returnedItemId, (uint8_t)returnedCount));
+if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
 }
 
 if (h.pool_idx < g.conv_pool.size())

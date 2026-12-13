@@ -91,8 +91,10 @@ void LoadScienceData()
 
 void LoadLabsData()
 {
+    RegisterMiningPowerBlueprintHooks();
     UnloadLabsModels();
     lab_types.clear();
+
 
     std::ifstream file = OpenModConfig("labs.txt");
     if (!file.is_open()) return;
@@ -376,9 +378,12 @@ if (info && lab.net_id != 0 && info->power_usage != 0)
 {
 update_network_power_delta(g, lab.net_id, -info->power_usage);
 }
-if (info && info->id_predmet != 0 && !AddItemPreferHotbar(info->id_predmet, 1))
+if (info && info->id_predmet != 0)
 {
-    droped.push_back(drop(dropPos, slot(info->id_predmet, 1)));
+    if (!AddItemPreferHotbar(info->id_predmet, 1))
+    {
+        returnItem(slot(info->id_predmet, 1));
+    }
 }
 returnItem(lab.in_slot);
 if (has_opened_lab && opened_lab_target == target) has_opened_lab = false;
@@ -617,4 +622,100 @@ rlPopMatrix();
 }
 }
 }
+}
+
+void collect_labs_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries)
+{
+    for (const auto& pair : g.science_labs)
+    {
+        const GridPos& anchor = pair.first;
+        const lab_node& lab = pair.second;
+        const lab_const_data* info = lab.get_info();
+        if (!info) continue;
+
+        uint8_t rot = lab.rotation & 0x03;
+        BlockSize sz = info->get_size();
+        if ((rot % 2) == 1) std::swap(sz.x, sz.z);
+
+        int maxX = anchor.x + sz.x - 1;
+        int maxY = anchor.y + sz.y - 1;
+        int maxZ = anchor.z + sz.z - 1;
+
+        if (anchor.x >= boxMin.x && maxX <= boxMax.x &&
+            anchor.y >= boxMin.y && maxY <= boxMax.y &&
+            anchor.z >= boxMin.z && maxZ <= boxMax.z)
+        {
+            BlueprintItemEntry entry;
+            entry.kind = BlueprintEntityKind::LAB;
+            entry.rel_pos = { anchor.x - boxMin.x, anchor.y - boxMin.y, anchor.z - boxMin.z };
+            entry.size = sz;
+            entry.type_id = lab.type_id;
+            entry.item_id = info->id_predmet;
+            entry.dir = rot;
+            entry.roll = 0;
+            entry.requires_foundation = true;
+            outEntries.push_back(entry);
+        }
+    }
+}
+
+bool validate_lab_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+{
+    const lab_const_data* infoPtr = nullptr;
+    if (entry.type_id < lab_types.size() && (entry.item_id == 0 || lab_types[entry.type_id].id_predmet == entry.item_id))
+    {
+        infoPtr = &lab_types[entry.type_id];
+    }
+    else
+    {
+        for (size_t i = 0; i < lab_types.size(); i++)
+        {
+            if (lab_types[i].id_predmet == entry.item_id)
+            {
+                infoPtr = &lab_types[i];
+                break;
+            }
+        }
+    }
+    if (!infoPtr) return false;
+
+    uint8_t rot = entry.dir & 0x03;
+    BlockSize sz = infoPtr->get_size();
+    if ((rot % 2) == 1) std::swap(sz.x, sz.z);
+
+    return g.is_box_free(targetPos, sz) && g.has_box_support(targetPos, sz);
+}
+
+void place_lab_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+{
+    int foundType = -1;
+    if (entry.type_id < lab_types.size() && (entry.item_id == 0 || lab_types[entry.type_id].id_predmet == entry.item_id))
+    {
+        foundType = (int)entry.type_id;
+    }
+    else
+    {
+        for (int i = 0; i < (int)lab_types.size(); i++)
+        {
+            if (lab_types[i].id_predmet == entry.item_id)
+            {
+                foundType = i;
+                break;
+            }
+        }
+    }
+    if (foundType < 0) return;
+
+    uint8_t rot = entry.dir & 0x03;
+    BlockSize sz = lab_types[foundType].get_size();
+    if ((rot % 2) == 1) std::swap(sz.x, sz.z);
+    if (!g.is_box_free(targetPos, sz) || !g.has_box_support(targetPos, sz)) return;
+
+    lab_node node;
+    node.type_id = (uint32_t)foundType;
+    node.rotation = rot;
+    attach_building_to_power(g, targetPos, sz, lab_types[foundType].power_usage, true, node.net_id, node.has_power);
+
+    g.science_labs.emplace(targetPos, node);
+    ping_unconnected_conveyors(g);
 }

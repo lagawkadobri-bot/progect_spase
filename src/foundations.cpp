@@ -127,14 +127,16 @@ static bool is_local_cell_solid(const BuildGrid& g, GridPos cell)
             cell.z >= pair.first.z && cell.z < pair.first.z + sz.z) return true;
     }
     // 2. Заводы
+    // 2. Заводы
     for (const auto& pair : g.blocks)
     {
         const bloks_const_data* info = pair.second.get_info();
-        BlockSize sz = info ? info->get_rotated_size(pair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
+        BlockSize sz = info ? info->get_oriented_size(pair.second.dir, pair.second.roll) : BlockSize{ 1, 1, 1 };
         if (cell.x >= pair.first.x && cell.x < pair.first.x + sz.x &&
             cell.y >= pair.first.y && cell.y < pair.first.y + sz.y &&
             cell.z >= pair.first.z && cell.z < pair.first.z + sz.z) return true;
     }
+
     // 3. Конвейеры и манипуляторы
     if (g.conveyors.count(cell)) return true;
     if (g.inserters.count(cell)) return true;
@@ -501,7 +503,8 @@ void dismantle_foundation(GridTarget target, inventori& inv, Vector3 dropPos)
         unsigned returnedCount = 1;
         if (!AddItemPreferHotbar(returnedItemId, returnedCount))
         {
-            SpawnItemDrop(dropPos, slot(returnedItemId, (uint8_t)returnedCount));
+            slot rem = inv.add(slot(returnedItemId, (uint8_t)returnedCount));
+            if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
         }
     }
     g.foundations.erase(fIt);

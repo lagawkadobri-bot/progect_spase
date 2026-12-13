@@ -85,6 +85,10 @@ void draw_lab_preview(const lab_const_data& info, Vector3 aimWorldPos, uint8_t r
 void draw_lab_gui(class inventori& inv, Vector3 dropPos);
 void draw_lab_hud_tooltip(const Camera3D& cam);
 
+void collect_labs_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries);
+bool validate_lab_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos);
+void place_lab_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos);
+
 void LoadTechTreeData();
 void UnloadTechSounds();
 void sync_unlocked_recipes();

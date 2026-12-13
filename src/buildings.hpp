@@ -38,6 +38,22 @@ struct bloks_const_data
         BlockSize sz = get_size();
         return ((rotation & 0x03) % 2 == 1) ? BlockSize{ sz.z, sz.y, sz.x } : sz;
     }
+
+    BlockSize get_oriented_size(uint8_t dirRot, uint8_t tiltRoll) const
+    {
+        BlockSize sz = get_size();
+        int r = dirRot & 0x03;
+        int t = tiltRoll & 0x03;
+        if (t % 2 == 1)
+        {
+            std::swap(sz.y, sz.z);
+        }
+        if (r % 2 == 1)
+        {
+            std::swap(sz.x, sz.z);
+        }
+        return sz;
+    }
 };
 
 struct foundation_const_data
@@ -425,6 +441,53 @@ extern uint32_t next_build_grid_id;
 extern float new_platform_yaw;
 extern float new_platform_pitch;
 extern uint8_t build_block_rot;
+extern uint8_t build_block_tilt;
+
+enum class BlueprintEntityKind : uint8_t
+{
+    FOUNDATION = 0,
+    BLOCK = 1,
+    CONVEYOR = 2,
+    INSERTER = 3,
+    DRILL = 4,
+    LAB = 5,
+    POWER_POLE = 6,
+    TURRET = 7
+};
+
+struct BlueprintItemEntry
+{
+    BlueprintEntityKind kind = BlueprintEntityKind::BLOCK;
+    GridPos rel_pos = { 0, 0, 0 };
+    BlockSize size = { 1, 1, 1 };
+    uint32_t type_id = 0;
+    unsigned item_id = 0;
+    uint8_t dir = 0;
+    uint8_t roll = 0;
+    bool requires_foundation = true;
+
+    // Настройки сущностей
+    unsigned recipe_cr_id = 0;
+    bool has_recipe = false;
+    uint8_t filter_on = 0;
+    uint32_t filter_item_id = 0;
+    uint32_t extra_param1 = 0;
+    uint32_t extra_param2 = 0;
+};
+
+struct BlueprintExternalHooks
+{
+    std::function<void(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries)> collect_fn;
+    std::function<bool(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)> validate_fn;
+    std::function<void(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)> place_fn;
+};
+
+void RegisterBlueprintExternalHooks(const BlueprintExternalHooks& hooks);
+bool IsBlueprintPasteActive();
+void CancelBlueprintMode();
+void UpdateBlueprintSystem(const Camera3D& cam, Vector3 playerPos, float playerRadius, class inventori& inv, bool anyMenuOpen);
+void DrawBlueprint3D(const Camera3D& cam);
+void DrawBlueprintHUD();
 extern std::vector<bloks_const_data> blocks_id;
 extern std::vector<foundation_const_data> foundation_types;
 extern GridTarget opened_block_target;
@@ -438,6 +501,7 @@ void ApplyDamageToBuilding(uint32_t gridId, GridPos cell, int damage);
 void RotateBuildPlacementCW();
 void RotateBuildPlacementCCW();
 void UpdateBuildRotationHold(float dt);
+unsigned ResolveBlockItemId(const bloks& b);
 bool can_place_block(unsigned item_id);
 bool summon_block(slot& hand, Vector3 aimWorldPos);
 bool raycast_block(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist);

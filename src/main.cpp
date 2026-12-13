@@ -1,6 +1,8 @@
 
 #include "structurs.hpp"
 #include "buildings.hpp"
+#include "logistics.hpp"
+#include "mining_power.hpp"
 #include "crawt.hpp"
 #include "science_ui.hpp"
 #include "planets.hpp"
@@ -794,6 +796,7 @@ void ReloadAllModConfigs()
     turret_manager.Unload();
     turret_manager.Init();
     turret_manager.LoadConfig("turrets.txt");
+    RegisterMiningPowerBlueprintHooks();
 
 
     meteorMaterials.resize(ore_types.size());
@@ -1398,16 +1401,41 @@ void UpdateWorld(gg& player)
 
     bool anyMenuOpen = player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map || turret_manager.IsTurretGUIOpen();
 
-    if (IsActionPressed(ACT_ROTATE_DIR))
+    slot& activeHand = player.inv.get_active_slot();
+    static const slot* lastActiveSlotPtr = nullptr;
+    static uint32_t lastActiveItemId = 0;
+    bool slotChanged = (&activeHand != lastActiveSlotPtr) || (activeHand.id != lastActiveItemId);
+    lastActiveSlotPtr = &activeHand;
+    lastActiveItemId = activeHand.id;
+
+    bool holdingBuildable = (activeHand.predmet > 0 && activeHand.id != 0) &&
+        (turret_manager.CanPlaceTurretItem((unsigned)activeHand.id) ||
+         can_place_foundation((unsigned)activeHand.id) ||
+         can_place_block((unsigned)activeHand.id) ||
+         can_place_lab((unsigned)activeHand.id) ||
+         can_place_conveyor((unsigned)activeHand.id) ||
+         can_place_inserter((unsigned)activeHand.id) ||
+         can_place_drill((unsigned)activeHand.id) ||
+         can_place_power((unsigned)activeHand.id));
+
+    if (!anyMenuOpen)
     {
-        RotateBuildPlacementCW();
-    }
-    if (IsActionPressed(ACT_ROTATE_ROLL))
-    {
-        RotateBuildPlacementCCW();
+        if (IsActionPressed(ACT_ROTATE_DIR))
+        {
+            if (holdingBuildable || IsBlueprintPasteActive() || !TryRotatePlacedLogisticsAtLook(player.data.camera, false))
+                RotateBuildPlacementCW();
+        }
+        if (IsActionPressed(ACT_ROTATE_ROLL))
+        {
+            if (holdingBuildable || IsBlueprintPasteActive() || !TryRotatePlacedLogisticsAtLook(player.data.camera, true))
+                RotateBuildPlacementCCW();
+        }
     }
     UpdateBuildRotationHold(GetFrameTime());
     build_turret_rotation = build_block_rot & 3;
+
+    // Система чертежей (Ctrl+C / Ctrl+V, колесо дистанции и вставка)
+    UpdateBlueprintSystem(player.data.camera, player.data.xyz, 1.5f, player.inv, anyMenuOpen);
 
 
     if (!anyMenuOpen && IsActionPressed(ACT_DISMANTLE))
@@ -1659,34 +1687,44 @@ void UpdateWorld(gg& player)
 }
 }
 // =========================================================================
-// 3. СТРОИТЕЛЬСТВО НА [F] (а для турелей также ЛКМ по запросу модуля обороны)
+// 3. СТРОИТЕЛЬСТВО НА [F] (протяжка конвейеров + обычная постройка)
 // =========================================================================
 {
     slot& hand = player.inv.get_active_slot();
     Vector3 buildPos = Vector3Add(player.data.camera.position, Vector3Scale(player.data.view_dir, 20.0f));
-    bool triggerBuild = IsActionPressed(ACT_BUILD) ||
-                        (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && hand.predmet > 0 && turret_manager.CanPlaceTurretItem((unsigned)hand.id));
+    bool holdingConveyor = !IsBlueprintPasteActive() && (hand.predmet > 0 && can_place_conveyor((unsigned)hand.id));
 
-    if (triggerBuild)
+    bool buildDown = holdingConveyor && IsActionDown(ACT_BUILD);
+    bool buildReleased = holdingConveyor && (!IsActionDown(ACT_BUILD) && IsConveyorLineBuilding());
+    bool cancelLine = anyMenuOpen || slotChanged || !holdingConveyor;
+
+    UpdateConveyorLineBuild(buildDown, buildReleased, cancelLine, player.inv, buildPos, build_conv_dir, build_conv_roll);
+
+    if (!IsBlueprintPasteActive() && !holdingConveyor)
     {
-        if (hand.predmet > 0 && turret_manager.CanPlaceTurretItem((unsigned)hand.id))
-            turret_manager.PlaceTurret(hand, buildPos, build_turret_rotation);
-        else if (hand.predmet > 0 && can_place_foundation((unsigned)hand.id))
-            summon_foundation(hand, buildPos);
-        else if (hand.predmet > 0 && can_place_block((unsigned)hand.id))
-            summon_block(hand, buildPos);
-        else if (hand.predmet > 0 && can_place_lab((unsigned)hand.id))
-            summon_lab(hand, buildPos);
-        else if (hand.predmet > 0 && can_place_conveyor((unsigned)hand.id))
-            summon_conveyor(hand, buildPos, build_conv_dir, build_conv_roll);
-        else if (hand.predmet > 0 && can_place_inserter((unsigned)hand.id))
-            summon_inserter(hand, buildPos, build_conv_dir, build_conv_roll);
-        else if (hand.predmet > 0 && can_place_drill((unsigned)hand.id))
-            summon_drill(hand, buildPos, build_conv_dir);
-        else if (hand.predmet > 0 && can_place_power((unsigned)hand.id))
-            summon_power(hand, buildPos);
+        bool triggerBuild = IsActionPressed(ACT_BUILD) ||
+                            (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && hand.predmet > 0 && turret_manager.CanPlaceTurretItem((unsigned)hand.id));
+
+        if (triggerBuild)
+        {
+            if (hand.predmet > 0 && turret_manager.CanPlaceTurretItem((unsigned)hand.id))
+                turret_manager.PlaceTurret(hand, buildPos, build_turret_rotation);
+            else if (hand.predmet > 0 && can_place_foundation((unsigned)hand.id))
+                summon_foundation(hand, buildPos);
+            else if (hand.predmet > 0 && can_place_block((unsigned)hand.id))
+                summon_block(hand, buildPos);
+            else if (hand.predmet > 0 && can_place_lab((unsigned)hand.id))
+                summon_lab(hand, buildPos);
+            else if (hand.predmet > 0 && can_place_inserter((unsigned)hand.id))
+                summon_inserter(hand, buildPos, build_conv_dir, build_conv_roll);
+            else if (hand.predmet > 0 && can_place_drill((unsigned)hand.id))
+                summon_drill(hand, buildPos, build_conv_dir);
+            else if (hand.predmet > 0 && can_place_power((unsigned)hand.id))
+                summon_power(hand, buildPos);
+        }
     }
 }
+
 // =========================================================================
 // 4. КЛАВИША [Q]: ПОЛОЖИТЬ ПРЕДМЕТ В ОБЪЕКТ / ВЫБРОСИТЬ В КОСМОС
 // =========================================================================
@@ -1904,7 +1942,16 @@ DrawTextRu(TextFormat("FPS: %d", fps), screenW - 95, 12, 18, fpsColor);
 bool anyMenuOpen = player.data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || turret_manager.IsTurretGUIOpen();
 if (!anyMenuOpen)
 {
-    draw_tech_hud_widget(KEY_K);
+    int key_open_tech_tree = KEY_K;
+    for (int b = 0; b < 2; b++)
+    {
+        if (game_settings.binds[ACT_TECH_TREE][b].code > 0)
+        {
+            key_open_tech_tree = game_settings.binds[ACT_TECH_TREE][b].code;
+            break;
+        }
+    }
+    draw_tech_hud_widget(key_open_tech_tree);
     DrawHudMarkers(player);
     player.draw_scanner_hud();
     DrawPlanetMiningHud(player.data.camera, player.data);
@@ -1915,8 +1962,12 @@ if (!anyMenuOpen)
     draw_lab_hud_tooltip(player.data.camera);
     draw_power_hud_tooltip(player.data.camera);
     turret_manager.DrawHUDTooltip(player.data.camera);
+    DrawBlueprintHUD();
     mob_manager.DrawHUD(player.data.camera, std::min(250.0f, game_settings.enemy_render_dist));
-    player.inv.update_hot_bar();
+    if (!IsBlueprintPasteActive())
+    {
+        player.inv.update_hot_bar();
+    }
 
 
     const slot& hand = player.inv.get_active_slot();
@@ -2090,6 +2141,7 @@ void InitGame()
     mob_manager.LoadConfig("mobs.txt");
     turret_manager.Init();
     turret_manager.LoadConfig("turrets.txt");
+    RegisterMiningPowerBlueprintHooks();
 }
 
 
@@ -2222,13 +2274,15 @@ void DrawWorld3D(const gg& player)
         }
 
         draw_all_conveyors(player.data.camera);
+        draw_conveyor_line_preview();
         draw_all_inserters();
         draw_all_drills();
         draw_all_labs();
         draw_all_power_poles();
         turret_manager.Draw3D(player.data.camera, game_settings.enemy_render_dist);
+        DrawBlueprint3D(player.data.camera);
 
-        if (!player.data.open && !has_opened_block && !has_opened_inserter && !has_opened_drill && !has_opened_lab && !has_opened_tech_tree && !turret_manager.IsTurretGUIOpen())
+        if (!player.data.open && !has_opened_block && !has_opened_inserter && !has_opened_drill && !has_opened_lab && !has_opened_tech_tree && !turret_manager.IsTurretGUIOpen() && !IsBlueprintPasteActive())
         {
             const slot& hand = player.inv.get_active_slot();
             if (hand.predmet > 0 && hand.id != 0)

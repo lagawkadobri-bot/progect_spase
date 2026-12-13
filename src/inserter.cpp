@@ -186,7 +186,7 @@ static bool try_grab_from_behind(BuildGrid& g, GridPos backPos, inserter_node& i
     for (auto& bPair : g.blocks)
     {
         const bloks_const_data* bInfo = bPair.second.get_info();
-        BlockSize sz = bInfo ? bInfo->get_rotated_size(bPair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
+        BlockSize sz = bInfo ? bInfo->get_oriented_size(bPair.second.dir, bPair.second.roll) : BlockSize{ 1, 1, 1 };
         if (backPos.x >= bPair.first.x && backPos.x < bPair.first.x + sz.x &&
             backPos.y >= bPair.first.y && backPos.y < bPair.first.y + sz.y &&
             backPos.z >= bPair.first.z && backPos.z < bPair.first.z + sz.z)
@@ -290,7 +290,7 @@ static bool try_drop_in_front(BuildGrid& g, GridPos insPos, GridPos frontPos, in
     for (auto& bPair : g.blocks)
     {
         const bloks_const_data* bInfo = bPair.second.get_info();
-        BlockSize sz = bInfo ? bInfo->get_rotated_size(bPair.second.dir & 0x03) : BlockSize{ 1, 1, 1 };
+        BlockSize sz = bInfo ? bInfo->get_oriented_size(bPair.second.dir, bPair.second.roll) : BlockSize{ 1, 1, 1 };
 
         if (frontPos.x >= bPair.first.x && frontPos.x < bPair.first.x + sz.x &&
             frontPos.y >= bPair.first.y && frontPos.y < bPair.first.y + sz.y &&
@@ -418,9 +418,10 @@ update_network_power_delta(g, ins.net_id, -inserter_types[ins.type_id].power_usa
 }
 unsigned returnedItemId = inserter_types[ins.type_id].target_id;
 unsigned returnedCount = 1;
-if (!AddItemPreferHotbar(returnedItemId, returnedCount))
+if (returnedItemId != 0 && !AddItemPreferHotbar(returnedItemId, returnedCount))
 {
-SpawnItemDrop(dropPos, slot(returnedItemId, (uint8_t)returnedCount));
+slot rem = inv.add(slot(returnedItemId, (uint8_t)returnedCount));
+if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
 }
 }
 

@@ -129,6 +129,16 @@ struct TurretProjectile
     float traveled_distance = 0.0f;
 };
 
+// Элемент чертежа турели для Ctrl+C / Ctrl+V
+struct TurretBlueprintItem
+{
+    GridPos rel_pos = { 0, 0, 0 }; // Смещение относительно опорного угла выделения
+    int type_id = 0;
+    uint8_t rotation = 0;
+    TurretTargetMode target_mode = TurretTargetMode::HOSTILE_ONLY;
+    int ammo_item_id = 0;
+};
+
 // Кэшированный охранный шар платформы BuildGrid
 struct GridUmbrellaCache
 {
@@ -217,6 +227,11 @@ public:
     void CloseTurretGUI() { has_opened_turret = false; }
     bool IsTurretGUIOpen() const { return has_opened_turret; }
     void DrawTurretGUI(class inventori& inv, Vector3 dropPos);
+
+    // Копирование и вставка турелей по чертежу (Ctrl+C / Ctrl+V)
+    void CopyTurretsInAABB(uint32_t gridId, GridPos minCell, GridPos maxCell, std::vector<TurretBlueprintItem>& outItems) const;
+    bool CanPasteTurretBlueprint(uint32_t gridId, GridPos baseAnchor, uint8_t rotation, const std::vector<TurretBlueprintItem>& items) const;
+    void PasteTurretBlueprint(uint32_t gridId, GridPos baseAnchor, uint8_t rotation, const std::vector<TurretBlueprintItem>& items, inventori& inv);
 
     // Сериализация для saves.cpp
     const std::vector<TurretInstance>& GetAllTurrets() const { return turrets; }

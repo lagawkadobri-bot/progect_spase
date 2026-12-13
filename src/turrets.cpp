@@ -127,6 +127,29 @@ namespace
             }
         }
     }
+
+    void ReturnItemPreferHotbar(inventori& inv, unsigned itemId, unsigned count, Vector3 dropPos)
+    {
+        if (itemId == 0 || count == 0)
+            return;
+
+        slot rem = inv.add_prefer_hotbar(slot{ itemId, count });
+        if (rem.predmet > 0)
+        {
+            SpawnItemDrop(dropPos, rem);
+        }
+    }
+
+    GridPos RotateRelPosXZ(GridPos rel, uint8_t extraRot)
+    {
+        switch (extraRot & 3)
+        {
+            case 1: return { -rel.z, rel.y,  rel.x };
+            case 2: return { -rel.x, rel.y, -rel.z };
+            case 3: return {  rel.z, rel.y, -rel.x };
+            default: return rel;
+        }
+    }
 }
 
 int TurretIntRange::Roll() const { return RandIntT(min_val, max_val); }
@@ -588,13 +611,14 @@ void TurretManager::DismantleTurret(GridTarget target, inventori& inv, Vector3 d
         const TurretType* type = GetTurretType(turrets[i].type_id);
         if (type)
         {
-            slot rem = inv.add({ (unsigned)type->item_id, 1 });
-            if (rem.predmet > 0)
-                SpawnItemDrop(dropPos, rem);
+            if (type->item_id > 0)
+            {
+                ReturnItemPreferHotbar(inv, (unsigned)type->item_id, 1, dropPos);
+            }
 
             if (type->ammo_item_id > 0 && turrets[i].ammo_count > 0)
             {
-                slot ammoRem = inv.add({ (unsigned)type->ammo_item_id, (unsigned)turrets[i].ammo_count });
+                slot ammoRem = inv.add(slot{ (unsigned)type->ammo_item_id, (unsigned)turrets[i].ammo_count });
                 if (ammoRem.predmet > 0)
                     SpawnItemDrop(dropPos, ammoRem);
             }
@@ -1346,13 +1370,160 @@ targetTurret->target_mode = isHostileOnly
 : TurretTargetMode::HOSTILE_ONLY;
 }
 }
+void TurretManager::CopyTurretsInAABB(uint32_t gridId, GridPos minCell, GridPos maxCell, std::vector<TurretBlueprintItem>& outItems) const
+{
+    outItems.clear();
+    GridPos lo = {
+        std::min(minCell.x, maxCell.x),
+        std::min(minCell.y, maxCell.y),
+        std::min(minCell.z, maxCell.z)
+    };
+    GridPos hi = {
+        std::max(minCell.x, maxCell.x),
+        std::max(minCell.y, maxCell.y),
+        std::max(minCell.z, maxCell.z)
+    };
+
+    for (const auto& t : turrets)
+    {
+        if (t.grid_id != gridId)
+            continue;
+
+        const TurretType* type = GetTurretType(t.type_id);
+        if (!type)
+            continue;
+
+        BlockSize sz = type->get_rotated_size(t.rotation);
+        GridPos tMax = { t.anchor.x + sz.x - 1, t.anchor.y + sz.y - 1, t.anchor.z + sz.z - 1 };
+
+        // Проверяем пересечение габарита турели с выделенным AABB
+        if (tMax.x < lo.x || t.anchor.x > hi.x ||
+            tMax.y < lo.y || t.anchor.y > hi.y ||
+            tMax.z < lo.z || t.anchor.z > hi.z)
+            continue;
+
+        TurretBlueprintItem bp;
+        bp.rel_pos = { t.anchor.x - lo.x, t.anchor.y - lo.y, t.anchor.z - lo.z };
+        bp.type_id = t.type_id;
+        bp.rotation = t.rotation & 3;
+        bp.target_mode = t.target_mode;
+        bp.ammo_item_id = type->ammo_item_id;
+        outItems.push_back(bp);
+    }
+}
+
+bool TurretManager::CanPasteTurretBlueprint(uint32_t gridId, GridPos baseAnchor, uint8_t rotation, const std::vector<TurretBlueprintItem>& items) const
+{
+    if (items.empty())
+        return true;
+
+    auto gIt = world_grids.find(gridId);
+    if (gIt == world_grids.end())
+        return false;
+
+    const BuildGrid& g = gIt->second;
+    std::vector<std::pair<GridPos, BlockSize>> placedBoxes;
+    placedBoxes.reserve(items.size());
+
+    for (const auto& bp : items)
+    {
+        const TurretType* type = GetTurretType(bp.type_id);
+        if (!type)
+            return false;
+
+        uint8_t finalRot = (bp.rotation + rotation) & 3;
+        BlockSize sz = type->get_rotated_size(finalRot);
+        GridPos rotRel = RotateRelPosXZ(bp.rel_pos, rotation);
+        GridPos targetAnchor = {
+            baseAnchor.x + rotRel.x,
+            baseAnchor.y + rotRel.y,
+            baseAnchor.z + rotRel.z
+        };
+
+        if (!g.is_box_free(targetAnchor, sz) || !IsBoxFreeOfTurrets(gridId, targetAnchor, sz))
+            return false;
+        if (type->requires_foundation && !g.has_box_support(targetAnchor, sz))
+            return false;
+
+        for (const auto& prev : placedBoxes)
+        {
+            if (BoxesOverlap(targetAnchor, sz, prev.first, prev.second))
+                return false;
+        }
+        placedBoxes.emplace_back(targetAnchor, sz);
+    }
+
+    return true;
+}
+
+void TurretManager::PasteTurretBlueprint(uint32_t gridId, GridPos baseAnchor, uint8_t rotation, const std::vector<TurretBlueprintItem>& items, inventori& inv)
+{
+    if (items.empty())
+        return;
+
+    auto gIt = world_grids.find(gridId);
+    if (gIt == world_grids.end())
+        return;
+
+    BuildGrid& g = gIt->second;
+    int placedCount = 0;
+
+    for (const auto& bp : items)
+    {
+        const TurretType* type = GetTurretType(bp.type_id);
+        if (!type || type->item_id <= 0)
+            continue;
+
+        if (!inv.can_min_amount((unsigned)type->item_id, 1))
+            continue;
+
+        uint8_t finalRot = (bp.rotation + rotation) & 3;
+        BlockSize sz = type->get_rotated_size(finalRot);
+        GridPos rotRel = RotateRelPosXZ(bp.rel_pos, rotation);
+        GridPos targetAnchor = {
+            baseAnchor.x + rotRel.x,
+            baseAnchor.y + rotRel.y,
+            baseAnchor.z + rotRel.z
+        };
+
+        if (!g.is_box_free(targetAnchor, sz) || !IsBoxFreeOfTurrets(gridId, targetAnchor, sz))
+            continue;
+        if (type->requires_foundation && !g.has_box_support(targetAnchor, sz))
+            continue;
+
+        inv.do_min_amount((unsigned)type->item_id, 1);
+
+        TurretInstance inst;
+        inst.uid = next_turret_uid++;
+        inst.type_id = type->type_id;
+        inst.grid_id = gridId;
+        inst.anchor = targetAnchor;
+        inst.rotation = finalRot;
+        inst.hp = type->max_hp;
+        inst.target_mode = bp.target_mode;
+        inst.has_power = !type->uses_power;
+
+        turrets.push_back(inst);
+        ++placedCount;
+    }
+
+    if (placedCount > 0)
+    {
+        MarkGridUmbrellaDirty(gridId);
+        ping_unconnected_conveyors(g);
+        SyncPowerWithGrid(gridId);
+        PlayRandomBuildSound();
+    }
+}
+
 void TurretManager::ClearAllTurrets()
 {
-turrets.clear();
-projectiles.clear();
-grid_umbrellas.clear();
-has_opened_turret = false;
+    turrets.clear();
+    projectiles.clear();
+    grid_umbrellas.clear();
+    has_opened_turret = false;
 }
+
 void TurretManager::RestoreTurret(const TurretInstance& saved)
 {
 if (!GetTurretType(saved.type_id))

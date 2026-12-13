@@ -371,6 +371,7 @@ void add_science_to_active_tech(unsigned sci_id, unsigned amount)
 
 static const char* GetTechBindKeyName(int key)
 {
+    if (key <= 0) return "NONE";
     if (key >= KEY_A && key <= KEY_Z)
     {
         return TextFormat("%c", 'A' + (key - KEY_A));
@@ -379,16 +380,33 @@ static const char* GetTechBindKeyName(int key)
     {
         return TextFormat("%c", '0' + (key - KEY_ZERO));
     }
+    if (key >= KEY_F1 && key <= KEY_F12)
+    {
+        return TextFormat("F%d", 1 + (key - KEY_F1));
+    }
     switch (key)
     {
-        case KEY_TAB:   return "TAB";
-        case KEY_SPACE: return "SPACE";
-        case KEY_ENTER: return "ENTER";
-        case KEY_F1:    return "F1";
-        case KEY_F2:    return "F2";
-        case KEY_F3:    return "F3";
-        case KEY_F4:    return "F4";
-        default:        return "K";
+        case KEY_TAB:           return "TAB";
+        case KEY_SPACE:         return "SPACE";
+        case KEY_ENTER:         return "ENTER";
+        case KEY_ESCAPE:        return "ESC";
+        case KEY_BACKSPACE:     return "BACKSPACE";
+        case KEY_LEFT_SHIFT:    return "LSHIFT";
+        case KEY_RIGHT_SHIFT:   return "RSHIFT";
+        case KEY_LEFT_CONTROL:  return "LCTRL";
+        case KEY_RIGHT_CONTROL: return "RCTRL";
+        case KEY_LEFT_ALT:      return "LALT";
+        case KEY_RIGHT_ALT:     return "RALT";
+        case KEY_UP:            return "UP";
+        case KEY_DOWN:          return "DOWN";
+        case KEY_LEFT:          return "LEFT";
+        case KEY_RIGHT:         return "RIGHT";
+        default:
+        {
+            const char* keyName = GetKeyName(key);
+            if (keyName && keyName[0] != '\0') return keyName;
+            return TextFormat("KEY_%d", key);
+        }
     }
 }
 
