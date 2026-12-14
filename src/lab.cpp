@@ -360,46 +360,56 @@ return found;
 }
 void dismantle_lab(GridTarget target, inventori& inv, Vector3 dropPos)
 {
-auto gIt = world_grids.find(target.grid_id);
-if (gIt == world_grids.end()) return;
-BuildGrid& g = gIt->second;
-auto it = g.science_labs.find(target.pos);
-if (it == g.science_labs.end()) return;
-lab_node& lab = it->second;
-const lab_const_data* info = lab.get_info();
-BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
-if ((lab.rotation & 0x03) % 2 == 1) std::swap(sz.x, sz.z);
-auto returnItem = [&](slot s) {
-if (s.id == 0 || s.predmet == 0) return;
-slot rem = inv.add(s);
-if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
-};
-if (info && lab.net_id != 0 && info->power_usage != 0)
-{
-update_network_power_delta(g, lab.net_id, -info->power_usage);
-}
-if (info && info->id_predmet != 0)
-{
-    if (!AddItemPreferHotbar(info->id_predmet, 1))
+    auto gIt = world_grids.find(target.grid_id);
+    if (gIt == world_grids.end()) return;
+    BuildGrid& g = gIt->second;
+
+    auto it = g.science_labs.find(target.pos);
+    if (it == g.science_labs.end()) return;
+    lab_node& lab = it->second;
+
+    const lab_const_data* info = lab.get_info();
+    BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+    if ((lab.rotation & 0x03) % 2 == 1) std::swap(sz.x, sz.z);
+
+    if (info)
     {
-        slot rem = inv.add(slot(info->id_predmet, 1));
-        if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+        // 1. Возврат самой лаборатории в хотбар (или рюкзак / дроп)
+        if (info->id_predmet > 0)
+        {
+            slot rem = inv.add_prefer_hotbar(slot(info->id_predmet, 1));
+            if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+        }
+
+        // 2. Возврат колб из входного буфера в общий инвентарь
+        if (lab.in_slot.id != 0 && lab.in_slot.predmet > 0)
+        {
+            slot rem = inv.add(lab.in_slot);
+            if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+        }
+
+        // 3. Отключение от энергосети
+        if (lab.net_id != 0 && info->power_usage != 0)
+        {
+            update_network_power_delta(g, lab.net_id, -info->power_usage);
+        }
     }
-}
-returnItem(lab.in_slot);
-if (has_opened_lab && opened_lab_target == target) has_opened_lab = false;
-g.science_labs.erase(it);
-for (auto& cPair : g.conveyors)
-{
-GridPos off = cPair.second.get_next_offset();
-GridPos nextPos = { cPair.first.x + off.x, cPair.first.y + off.y, cPair.first.z + off.z };
-if (nextPos.x >= target.pos.x && nextPos.x < target.pos.x + sz.x &&
-nextPos.y >= target.pos.y && nextPos.y < target.pos.y + sz.y &&
-nextPos.z >= target.pos.z && nextPos.z < target.pos.z + sz.z)
-{
-cPair.second.connected = 0;
-}
-}
+
+    // 4. Закрытие GUI, удаление и сброс стыковки соседних конвейеров
+    if (has_opened_lab && opened_lab_target == target) has_opened_lab = false;
+    g.science_labs.erase(it);
+
+    for (auto& cPair : g.conveyors)
+    {
+        GridPos off = cPair.second.get_next_offset();
+        GridPos nextPos = { cPair.first.x + off.x, cPair.first.y + off.y, cPair.first.z + off.z };
+        if (nextPos.x >= target.pos.x && nextPos.x < target.pos.x + sz.x &&
+            nextPos.y >= target.pos.y && nextPos.y < target.pos.y + sz.y &&
+            nextPos.z >= target.pos.z && nextPos.z < target.pos.z + sz.z)
+        {
+            cPair.second.connected = 0;
+        }
+    }
 }
 void draw_lab_preview(const lab_const_data& info, Vector3 aimWorldPos, uint8_t rotation)
 {

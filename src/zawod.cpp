@@ -760,12 +760,12 @@ if (s.id == 0 || s.predmet == 0) return;
 slot rem = inv.add(s);
 if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
 };
-if (returnedItemId != 0)
+if (returnedItemId > 0)
 {
-if (!AddItemPreferHotbar(returnedItemId, 1))
+slot rem = inv.add_prefer_hotbar(slot{ returnedItemId, 1 });
+if (rem.predmet > 0)
 {
-slot rem = inv.add(slot(returnedItemId, 1));
-if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+SpawnItemDrop(dropPos, rem);
 }
 }
 if (rec)

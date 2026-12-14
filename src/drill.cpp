@@ -571,45 +571,72 @@ return found;
 }
 void dismantle_drill(GridTarget target, inventori& inv, Vector3 dropPos)
 {
-auto gIt = world_grids.find(target.grid_id);
-if (gIt == world_grids.end()) return;
-BuildGrid& g = gIt->second;
-auto it = g.drills.find(target.pos);
-if (it == g.drills.end()) return;
-const drill_node& d = it->second;
-auto returnItem = [&](slot s) {
-if (s.id == 0 || s.predmet == 0) return;
-slot rem = inv.add(s);
-if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
-};
-if (d.type_id < drill_types.size())
-{
-const drill_const_data& info = drill_types[d.type_id];
-if (d.net_id != 0 && info.power_usage != 0)
-{
-update_network_power_delta(g, d.net_id, -info.power_usage);
-}
-if (info.target_id != 0)
-{
-    if (!AddItemPreferHotbar(info.target_id, 1))
+    auto gIt = world_grids.find(target.grid_id);
+    if (gIt == world_grids.end()) return;
+    BuildGrid& g = gIt->second;
+
+    auto it = g.drills.find(target.pos);
+    if (it == g.drills.end()) return;
+    drill_node& d = it->second;
+
+    BlockSize sz = { 1, 1, 1 };
+    if (d.type_id < drill_types.size())
     {
-        slot rem = inv.add(slot(info.target_id, 1));
-        if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+        const drill_const_data& info = drill_types[d.type_id];
+        sz = info.get_size();
+        if ((d.dir % 6) == 4 || (d.dir % 6) == 5) std::swap(sz.x, sz.z);
+
+        // 1. Возврат самого бура в хотбар (или рюкзак / дроп)
+        if (info.target_id > 0)
+        {
+            slot rem = inv.add_prefer_hotbar(slot(info.target_id, 1));
+            if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+        }
+
+        // 2. Возврат ресурсов из буфера в общий инвентарь
+        for (int s = 0; s < info.slot_count; s++)
+        {
+            while (d.storage[s].id != 0 && d.storage[s].count > 0)
+            {
+                uint8_t chunk = (d.storage[s].count > 100) ? 100 : (uint8_t)d.storage[s].count;
+                slot rem = inv.add(slot(d.storage[s].id, chunk));
+                uint8_t added = chunk - (uint8_t)rem.predmet;
+                if (added > 0) d.storage[s].count -= added;
+                if (rem.predmet > 0)
+                {
+                    while (d.storage[s].count > 0)
+                    {
+                        uint8_t dropChunk = (d.storage[s].count > 255) ? 255 : (uint8_t)d.storage[s].count;
+                        SpawnItemDrop(dropPos, slot(d.storage[s].id, dropChunk));
+                        d.storage[s].count -= dropChunk;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 3. Отключение от энергосети
+        if (d.net_id != 0 && info.power_usage != 0)
+        {
+            update_network_power_delta(g, d.net_id, -info.power_usage);
+        }
     }
-}
-for (int s = 0; s < info.slot_count; s++)
-{
-unsigned rem = d.storage[s].count;
-while (rem > 0)
-{
-uint8_t chunk = (rem > 255) ? 255 : (uint8_t)rem;
-returnItem(slot(d.storage[s].id, chunk));
-rem -= chunk;
-}
-}
-}
-if (has_opened_drill && opened_drill_target == target) has_opened_drill = false;
-g.drills.erase(it);
+
+    // 4. Закрытие GUI, удаление и сброс стыковки соседних конвейеров
+    if (has_opened_drill && opened_drill_target == target) has_opened_drill = false;
+    g.drills.erase(it);
+
+    for (auto& cPair : g.conveyors)
+    {
+        GridPos off = cPair.second.get_next_offset();
+        GridPos nextPos = { cPair.first.x + off.x, cPair.first.y + off.y, cPair.first.z + off.z };
+        if (nextPos.x >= target.pos.x && nextPos.x < target.pos.x + sz.x &&
+            nextPos.y >= target.pos.y && nextPos.y < target.pos.y + sz.y &&
+            nextPos.z >= target.pos.z && nextPos.z < target.pos.z + sz.z)
+        {
+            cPair.second.connected = 0;
+        }
+    }
 }
 void draw_drill_preview(const drill_const_data& info, Vector3 aimWorldPos, uint8_t dir)
 {

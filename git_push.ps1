@@ -7,7 +7,7 @@ git config user.name $GIT_NAME
 git config user.email $GIT_EMAIL
 
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-$commitMessage = "fix teach + con C|con V + conveer shuga: $timestamp"
+$commitMessage = "fix brake block: $timestamp"
 
 Write-Host "Adding files..." -ForegroundColor Cyan
 git add -A

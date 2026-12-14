@@ -804,11 +804,13 @@ if (h.type_id < conv_types.size())
 {
 const conv_const_data& info = conv_types[h.type_id];
 unsigned returnedItemId = info.target_id;
-unsigned returnedCount = 1;
-if (returnedItemId != 0 && !AddItemPreferHotbar(returnedItemId, returnedCount))
+if (returnedItemId > 0)
 {
-slot rem = inv.add(slot(returnedItemId, (uint8_t)returnedCount));
-if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+slot rem = inv.add_prefer_hotbar(slot{ returnedItemId, 1 });
+if (rem.predmet > 0)
+{
+SpawnItemDrop(dropPos, rem);
+}
 }
 
 if (h.pool_idx < g.conv_pool.size())

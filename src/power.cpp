@@ -445,23 +445,23 @@ return false;
 }
 void dismantle_power(GridTarget target, inventori& inv, Vector3 dropPos)
 {
-auto gIt = world_grids.find(target.grid_id);
-if (gIt == world_grids.end()) return;
-BuildGrid& g = gIt->second;
-auto it = g.power_poles.find(target.pos);
-if (it == g.power_poles.end()) return;
-const power_const_data* info = it->second.get_info();
-if (info && info->target_id != 0)
-{
-    if (!AddItemPreferHotbar(info->target_id, 1))
+    auto gIt = world_grids.find(target.grid_id);
+    if (gIt == world_grids.end()) return;
+    BuildGrid& g = gIt->second;
+
+    auto it = g.power_poles.find(target.pos);
+    if (it == g.power_poles.end()) return;
+
+    const power_const_data* info = it->second.get_info();
+    if (info && info->target_id > 0)
     {
-        slot rem = inv.add(slot(info->target_id, 1));
+        slot rem = inv.add_prefer_hotbar(slot(info->target_id, 1));
         if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
     }
-}
-if (has_inspected_power && inspected_power_target == target) has_inspected_power = false;
-g.power_poles.erase(it);
-rebuild_power_networks(g);
+
+    if (has_inspected_power && inspected_power_target == target) has_inspected_power = false;
+    g.power_poles.erase(it);
+    rebuild_power_networks(g);
 }
 bool raycast_power(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist)
 {

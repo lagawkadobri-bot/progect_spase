@@ -417,11 +417,13 @@ if (ins.net_id != 0 && inserter_types[ins.type_id].power_usage != 0)
 update_network_power_delta(g, ins.net_id, -inserter_types[ins.type_id].power_usage);
 }
 unsigned returnedItemId = inserter_types[ins.type_id].target_id;
-unsigned returnedCount = 1;
-if (returnedItemId != 0 && !AddItemPreferHotbar(returnedItemId, returnedCount))
+if (returnedItemId > 0)
 {
-slot rem = inv.add(slot(returnedItemId, (uint8_t)returnedCount));
-if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
+slot rem = inv.add_prefer_hotbar(slot{ returnedItemId, 1 });
+if (rem.predmet > 0)
+{
+SpawnItemDrop(dropPos, rem);
+}
 }
 }
 
