@@ -372,7 +372,7 @@ if ((lab.rotation & 0x03) % 2 == 1) std::swap(sz.x, sz.z);
 auto returnItem = [&](slot s) {
 if (s.id == 0 || s.predmet == 0) return;
 slot rem = inv.add(s);
-if (rem.id != 0 && rem.predmet > 0) droped.push_back(drop(dropPos, rem));
+if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
 };
 if (info && lab.net_id != 0 && info->power_usage != 0)
 {
@@ -382,7 +382,8 @@ if (info && info->id_predmet != 0)
 {
     if (!AddItemPreferHotbar(info->id_predmet, 1))
     {
-        returnItem(slot(info->id_predmet, 1));
+        slot rem = inv.add(slot(info->id_predmet, 1));
+        if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
     }
 }
 returnItem(lab.in_slot);
@@ -637,57 +638,41 @@ void collect_labs_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos boxM
         BlockSize sz = info->get_size();
         if ((rot % 2) == 1) std::swap(sz.x, sz.z);
 
-        int maxX = anchor.x + sz.x - 1;
-        int maxY = anchor.y + sz.y - 1;
-        int maxZ = anchor.z + sz.z - 1;
+        bool overlaps = !(anchor.x + sz.x - 1 < boxMin.x || anchor.x > boxMax.x ||
+                          anchor.y + sz.y - 1 < boxMin.y || anchor.y > boxMax.y ||
+                          anchor.z + sz.z - 1 < boxMin.z || anchor.z > boxMax.z);
+        if (!overlaps) continue;
 
-        if (anchor.x >= boxMin.x && maxX <= boxMax.x &&
-            anchor.y >= boxMin.y && maxY <= boxMax.y &&
-            anchor.z >= boxMin.z && maxZ <= boxMax.z)
-        {
-            BlueprintItemEntry entry;
-            entry.kind = BlueprintEntityKind::LAB;
-            entry.rel_pos = { anchor.x - boxMin.x, anchor.y - boxMin.y, anchor.z - boxMin.z };
-            entry.size = sz;
-            entry.type_id = lab.type_id;
-            entry.item_id = info->id_predmet;
-            entry.dir = rot;
-            entry.roll = 0;
-            entry.requires_foundation = true;
-            outEntries.push_back(entry);
-        }
+        BlueprintItemEntry entry;
+        entry.kind = BlueprintEntityKind::LAB;
+        entry.rel_pos = anchor; // Сырая координата сетки; ядро чертежей само вычтет minCell и повернёт anchor с учётом size
+        entry.size = sz;
+        entry.type_id = lab.type_id;
+        entry.item_id = info->id_predmet;
+        entry.dir = rot;
+        entry.roll = 0;
+        entry.requires_foundation = true;
+        outEntries.push_back(entry);
     }
 }
 
-bool validate_lab_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+bool validate_lab_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos)
 {
-    const lab_const_data* infoPtr = nullptr;
+    (void)g; (void)pasteOrigin; (void)blueprintRotation; (void)targetPos;
     if (entry.type_id < lab_types.size() && (entry.item_id == 0 || lab_types[entry.type_id].id_predmet == entry.item_id))
     {
-        infoPtr = &lab_types[entry.type_id];
+        return true;
     }
-    else
+    for (size_t i = 0; i < lab_types.size(); i++)
     {
-        for (size_t i = 0; i < lab_types.size(); i++)
-        {
-            if (lab_types[i].id_predmet == entry.item_id)
-            {
-                infoPtr = &lab_types[i];
-                break;
-            }
-        }
+        if (lab_types[i].id_predmet == entry.item_id) return true;
     }
-    if (!infoPtr) return false;
-
-    uint8_t rot = entry.dir & 0x03;
-    BlockSize sz = infoPtr->get_size();
-    if ((rot % 2) == 1) std::swap(sz.x, sz.z);
-
-    return g.is_box_free(targetPos, sz) && g.has_box_support(targetPos, sz);
+    return false;
 }
 
-void place_lab_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+void place_lab_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos)
 {
+    (void)pasteOrigin;
     int foundType = -1;
     if (entry.type_id < lab_types.size() && (entry.item_id == 0 || lab_types[entry.type_id].id_predmet == entry.item_id))
     {
@@ -706,10 +691,9 @@ void place_lab_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, Gri
     }
     if (foundType < 0) return;
 
-    uint8_t rot = entry.dir & 0x03;
+    uint8_t rot = (entry.dir + blueprintRotation) & 0x03;
     BlockSize sz = lab_types[foundType].get_size();
     if ((rot % 2) == 1) std::swap(sz.x, sz.z);
-    if (!g.is_box_free(targetPos, sz) || !g.has_box_support(targetPos, sz)) return;
 
     lab_node node;
     node.type_id = (uint32_t)foundType;

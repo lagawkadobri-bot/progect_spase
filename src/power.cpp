@@ -456,7 +456,7 @@ if (info && info->target_id != 0)
     if (!AddItemPreferHotbar(info->target_id, 1))
     {
         slot rem = inv.add(slot(info->target_id, 1));
-        if (rem.id != 0 && rem.predmet > 0) droped.push_back(drop(dropPos, rem));
+        if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
     }
 }
 if (has_inspected_power && inspected_power_target == target) has_inspected_power = false;
@@ -650,65 +650,50 @@ void collect_power_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos box
 {
     for (const auto& pair : g.power_poles)
     {
-        const GridPos& anchor = pair.first;
+        const GridPos& center = pair.first;
         const power_node& pole = pair.second;
         const power_const_data* info = pole.get_info();
         if (!info) continue;
 
         int r = info->radius;
-        int pMinX = anchor.x - r, pMaxX = anchor.x + r;
-        int pMinY = anchor.y - r, pMaxY = anchor.y + r;
-        int pMinZ = anchor.z - r, pMaxZ = anchor.z + r;
+        GridPos pMin = { center.x - r, center.y - r, center.z - r };
+        BlockSize sz = { r * 2 + 1, r * 2 + 1, r * 2 + 1 };
 
-        if (pMinX >= boxMin.x && pMaxX <= boxMax.x &&
-            pMinY >= boxMin.y && pMaxY <= boxMax.y &&
-            pMinZ >= boxMin.z && pMaxZ <= boxMax.z)
-        {
-            BlueprintItemEntry entry;
-            entry.kind = BlueprintEntityKind::POWER_POLE;
-            entry.rel_pos = { anchor.x - boxMin.x, anchor.y - boxMin.y, anchor.z - boxMin.z };
-            entry.size = { r * 2 + 1, r * 2 + 1, r * 2 + 1 };
-            entry.type_id = pole.type_id;
-            entry.item_id = info->target_id;
-            entry.dir = 0;
-            entry.roll = 0;
-            entry.requires_foundation = info->requires_foundation;
-            outEntries.push_back(entry);
-        }
+        bool overlaps = !(pMin.x + sz.x - 1 < boxMin.x || pMin.x > boxMax.x ||
+                          pMin.y + sz.y - 1 < boxMin.y || pMin.y > boxMax.y ||
+                          pMin.z + sz.z - 1 < boxMin.z || pMin.z > boxMax.z);
+        if (!overlaps) continue;
+
+        BlueprintItemEntry entry;
+        entry.kind = BlueprintEntityKind::POWER_POLE;
+        entry.rel_pos = pMin; // Минимальный угол AABB опоры (для r=0 совпадает с center)
+        entry.size = sz;
+        entry.type_id = pole.type_id;
+        entry.item_id = info->target_id;
+        entry.dir = 0;
+        entry.roll = 0;
+        entry.requires_foundation = info->requires_foundation;
+        outEntries.push_back(entry);
     }
 }
 
-bool validate_power_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+bool validate_power_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos)
 {
-    const power_const_data* infoPtr = nullptr;
+    (void)g; (void)pasteOrigin; (void)blueprintRotation; (void)targetPos;
     if (entry.type_id < power_types.size() && (entry.item_id == 0 || power_types[entry.type_id].target_id == entry.item_id))
     {
-        infoPtr = &power_types[entry.type_id];
+        return true;
     }
-    else
+    for (size_t i = 0; i < power_types.size(); i++)
     {
-        for (size_t i = 0; i < power_types.size(); i++)
-        {
-            if (power_types[i].target_id == entry.item_id)
-            {
-                infoPtr = &power_types[i];
-                break;
-            }
-        }
+        if (power_types[i].target_id == entry.item_id) return true;
     }
-    if (!infoPtr) return false;
-
-    int r = infoPtr->radius;
-    GridPos boxMin = { targetPos.x - r, targetPos.y - r, targetPos.z - r };
-    BlockSize sz = { r * 2 + 1, r * 2 + 1, r * 2 + 1 };
-
-    if (!g.is_box_free(boxMin, sz)) return false;
-    if (infoPtr->requires_foundation && !g.has_box_support(boxMin, sz)) return false;
-    return true;
+    return false;
 }
 
-void place_power_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+void place_power_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos)
 {
+    (void)pasteOrigin; (void)blueprintRotation;
     int foundType = -1;
     if (entry.type_id < power_types.size() && (entry.item_id == 0 || power_types[entry.type_id].target_id == entry.item_id))
     {
@@ -728,14 +713,11 @@ void place_power_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, G
     if (foundType < 0) return;
 
     int r = power_types[foundType].radius;
-    GridPos boxMin = { targetPos.x - r, targetPos.y - r, targetPos.z - r };
-    BlockSize sz = { r * 2 + 1, r * 2 + 1, r * 2 + 1 };
-    if (!g.is_box_free(boxMin, sz)) return;
-    if (power_types[foundType].requires_foundation && !g.has_box_support(boxMin, sz)) return;
+    GridPos centerPos = { targetPos.x + r, targetPos.y + r, targetPos.z + r };
 
     power_node node;
     node.type_id = (uint32_t)foundType;
-    g.power_poles.emplace(targetPos, node);
+    g.power_poles.emplace(centerPos, node);
     rebuild_power_networks(g);
     ping_unconnected_conveyors(g);
 }
@@ -752,16 +734,16 @@ void RegisterMiningPowerBlueprintHooks()
         collect_labs_for_blueprint(g, boxMin, boxMax, outEntries);
         collect_power_for_blueprint(g, boxMin, boxMax, outEntries);
     };
-    hooks.validate_fn = [](const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos) -> bool {
-        if (entry.kind == BlueprintEntityKind::DRILL) return validate_drill_blueprint(g, entry, targetPos);
-        if (entry.kind == BlueprintEntityKind::LAB) return validate_lab_blueprint(g, entry, targetPos);
-        if (entry.kind == BlueprintEntityKind::POWER_POLE) return validate_power_blueprint(g, entry, targetPos);
-        return false;
+    hooks.validate_fn = [](const BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos) -> bool {
+        if (entry.kind == BlueprintEntityKind::DRILL) return validate_drill_blueprint(g, entry, pasteOrigin, blueprintRotation, targetPos);
+        if (entry.kind == BlueprintEntityKind::LAB) return validate_lab_blueprint(g, entry, pasteOrigin, blueprintRotation, targetPos);
+        if (entry.kind == BlueprintEntityKind::POWER_POLE) return validate_power_blueprint(g, entry, pasteOrigin, blueprintRotation, targetPos);
+        return true;
     };
-    hooks.place_fn = [](BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos) {
-        if (entry.kind == BlueprintEntityKind::DRILL) place_drill_from_blueprint(g, entry, targetPos);
-        else if (entry.kind == BlueprintEntityKind::LAB) place_lab_from_blueprint(g, entry, targetPos);
-        else if (entry.kind == BlueprintEntityKind::POWER_POLE) place_power_from_blueprint(g, entry, targetPos);
+    hooks.place_fn = [](BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos) {
+        if (entry.kind == BlueprintEntityKind::DRILL) place_drill_from_blueprint(g, entry, pasteOrigin, blueprintRotation, targetPos);
+        else if (entry.kind == BlueprintEntityKind::LAB) place_lab_from_blueprint(g, entry, pasteOrigin, blueprintRotation, targetPos);
+        else if (entry.kind == BlueprintEntityKind::POWER_POLE) place_power_from_blueprint(g, entry, pasteOrigin, blueprintRotation, targetPos);
     };
     RegisterBlueprintExternalHooks(hooks);
 }

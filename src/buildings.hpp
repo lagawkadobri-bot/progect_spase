@@ -475,11 +475,32 @@ struct BlueprintItemEntry
     uint32_t extra_param2 = 0;
 };
 
+inline BlockSize RotateBlueprintSize(BlockSize sz, uint8_t rot)
+{
+    return ((rot & 0x03) % 2 == 1) ? BlockSize{ sz.z, sz.y, sz.x } : sz;
+}
+
+inline GridPos RotateBlueprintRelPos(GridPos relPos, BlockSize objSize, BlockSize boundsSize, uint8_t rot)
+{
+    switch (rot & 0x03)
+    {
+        case 1: // 90 deg CW around +Y: (x, z) -> (bounds.z - z - obj.z, x)
+            return { boundsSize.z - relPos.z - objSize.z, relPos.y, relPos.x };
+        case 2: // 180 deg around +Y: (x, z) -> (bounds.x - x - obj.x, bounds.z - z - obj.z)
+            return { boundsSize.x - relPos.x - objSize.x, relPos.y, boundsSize.z - relPos.z - objSize.z };
+        case 3: // 270 deg CW around +Y: (x, z) -> (z, bounds.x - x - obj.x)
+            return { relPos.z, relPos.y, boundsSize.x - relPos.x - objSize.x };
+        default:
+            return relPos;
+    }
+}
+
 struct BlueprintExternalHooks
 {
     std::function<void(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries)> collect_fn;
-    std::function<bool(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)> validate_fn;
-    std::function<void(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)> place_fn;
+    std::function<void(GridPos minCell, std::vector<BlueprintItemEntry>& entries)> normalize_fn;
+    std::function<bool(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos)> validate_fn;
+    std::function<void(BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos)> place_fn;
 };
 
 void RegisterBlueprintExternalHooks(const BlueprintExternalHooks& hooks);
@@ -487,7 +508,7 @@ bool IsBlueprintPasteActive();
 void CancelBlueprintMode();
 void UpdateBlueprintSystem(const Camera3D& cam, Vector3 playerPos, float playerRadius, class inventori& inv, bool anyMenuOpen);
 void DrawBlueprint3D(const Camera3D& cam);
-void DrawBlueprintHUD();
+void DrawBlueprintHUD(const class inventori* invPtr = nullptr);
 extern std::vector<bloks_const_data> blocks_id;
 extern std::vector<foundation_const_data> foundation_types;
 extern GridTarget opened_block_target;

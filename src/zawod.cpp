@@ -366,6 +366,14 @@ unsigned ResolveBlockItemId(const bloks& b)
             return blocks_id[i].id_predmet;
         }
     }
+
+    for (size_t i = 0; i < blocks_id.size(); i++)
+    {
+        if (blocks_id[i].id_predmet != 0 && blocks_id[i].big == info->big)
+        {
+            return blocks_id[i].id_predmet;
+        }
+    }
     return 0;
 }
 
@@ -734,6 +742,7 @@ found = true;
 }
 return found;
 }
+
 void dismantle_block(GridTarget target, inventori& inv, Vector3 dropPos)
 {
 auto gIt = world_grids.find(target.grid_id);
@@ -745,23 +754,20 @@ bloks& b = it->second;
 const bloks_const_data* info = b.get_info();
 const crawt* rec = b.get_recipe();
 BlockSize sz = info ? info->get_oriented_size(b.dir, b.roll) : BlockSize{ 1, 1, 1 };
+unsigned returnedItemId = ResolveBlockItemId(b);
 auto returnItem = [&](slot s) {
 if (s.id == 0 || s.predmet == 0) return;
 slot rem = inv.add(s);
 if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
 };
-unsigned returnedItemId = ResolveBlockItemId(b);
 if (returnedItemId != 0)
 {
-unsigned returnedCount = 1;
-if (!AddItemPreferHotbar(returnedItemId, returnedCount))
+if (!AddItemPreferHotbar(returnedItemId, 1))
 {
-slot rem = inv.add(slot(returnedItemId, (uint8_t)returnedCount));
+slot rem = inv.add(slot(returnedItemId, 1));
 if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
 }
 }
-
-
 if (rec)
 {
 if (rec->in1.id != 0 && b.in1 > 0) returnItem(slot((unsigned)rec->in1.id, b.in1));
@@ -1571,6 +1577,7 @@ namespace
         GridPos select_end = { 0, 0, 0 };
 
         bool is_pasting = false;
+        uint8_t paste_rotation = 0;
         float paste_distance = 40.0f;
         BlockSize bounds_size = { 1, 1, 1 };
         std::vector<BlueprintItemEntry> entries;
@@ -1799,23 +1806,31 @@ namespace
             maxZ = std::max(maxZ, t.rel_pos.z);
         }
 
+        // Единая точка отсчёта — минимальный угол сжатого куба minCell
+        GridPos minCell = { minX, minY, minZ };
         g_bp.bounds_size = { maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1 };
-        int centerX = minX + g_bp.bounds_size.x / 2;
-        int centerY = minY + g_bp.bounds_size.y / 2;
-        int centerZ = minZ + g_bp.bounds_size.z / 2;
 
         for (auto& e : raw)
         {
-            e.rel_pos.x -= centerX;
-            e.rel_pos.y -= centerY;
-            e.rel_pos.z -= centerZ;
+            e.rel_pos.x -= minCell.x;
+            e.rel_pos.y -= minCell.y;
+            e.rel_pos.z -= minCell.z;
         }
 
         for (auto& t : rawTurrets)
         {
-            t.rel_pos.x -= centerX;
-            t.rel_pos.y -= centerY;
-            t.rel_pos.z -= centerZ;
+            t.rel_pos.x -= minCell.x;
+            t.rel_pos.y -= minCell.y;
+            t.rel_pos.z -= minCell.z;
+            t.bounds_size = g_bp.bounds_size;
+        }
+
+        for (const auto& hook : g_bp.ext_hooks)
+        {
+            if (hook.normalize_fn)
+            {
+                hook.normalize_fn(minCell, raw);
+            }
         }
 
         g_bp.entries = std::move(raw);
@@ -1836,157 +1851,429 @@ namespace
         Vector3 viewDir = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
         return Vector3Add(playerPos, Vector3Scale(viewDir, g_bp.paste_distance));
     }
-    bool TryExecuteBlueprintPaste(const Camera3D& cam, Vector3 playerPos, float playerRadius, inventori& inv)
-    {
-        if (g_bp.entries.empty() && g_bp.turrets.empty()) return false;
+    const inventori* g_lastBlueprintInv = nullptr;
 
+    unsigned GetTurretItemIdFromBp(const TurretBlueprintItem& t)
+    {
+        return turret_manager.GetItemIdForTurretType(t.type_id);
+    }
+
+    struct BlueprintPlacementPlan
+    {
+        bool valid = false;
+        bool has_snap = false;
+        bool is_new_grid = false;
+        bool new_on_planet = false;
+        int new_planet_idx = -1;
+        uint32_t target_grid_id = 0;
+        Vector3 center_world = { 0.0f, 0.0f, 0.0f };
+        Quaternion rotation = { 0.0f, 0.0f, 0.0f, 1.0f };
+        GridPos paste_origin = { 0, 0, 0 };
+        std::vector<size_t> entry_order;
+        std::vector<bool> entry_valid;
+        std::vector<bool> turret_valid;
+    };
+
+    bool CheckWorldAreaFreeForNewGrid(Vector3 centerWorld, BlockSize rotBounds, int planetIdx)
+    {
+        float halfDiag = std::sqrt((float)(rotBounds.x * rotBounds.x +
+                                           rotBounds.y * rotBounds.y +
+                                           rotBounds.z * rotBounds.z)) * 5.0f;
+
+        // 1. Проверка коллизий со сферами планет (если не привязаны к поверхности конкретной планеты)
+        for (size_t p = 0; p < world_planets.size(); p++)
+        {
+            if ((int)p == planetIdx) continue;
+            float minClearance = world_planets[p].gravity_radius + halfDiag + 5.0f;
+            if (Vector3DistanceSqr(centerWorld, world_planets[p].center) < minClearance * minClearance)
+            {
+                return false;
+            }
+        }
+
+        // 2. В космосе проверяем отсутствие метеоритов в габаритной сфере чертежа
+        if (planetIdx < 0)
+        {
+            float meteorClearance = std::max(40.0f, halfDiag + 10.0f);
+            if (!is_sphere_clear_of_meteors(centerWorld, meteorClearance))
+            {
+                return false;
+            }
+        }
+
+        // 3. Проверка отсутствия пересечения с существующими BuildGrid
+        for (const auto& gPair : world_grids)
+        {
+            const BuildGrid& og = gPair.second;
+            if (og.is_empty()) continue;
+
+            for (const auto& f : og.foundations)
+            {
+                if (Vector3DistanceSqr(centerWorld, og.gridToWorld(f.first)) < (halfDiag + 12.0f) * (halfDiag + 12.0f))
+                    return false;
+            }
+            for (const auto& b : og.blocks)
+            {
+                if (Vector3DistanceSqr(centerWorld, og.gridToWorld(b.first)) < (halfDiag + 12.0f) * (halfDiag + 12.0f))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    BlueprintPlacementPlan EvaluateBlueprintPlacement(const Camera3D& cam)
+    {
+        BlueprintPlacementPlan plan;
+        if (g_bp.entries.empty() && g_bp.turrets.empty()) return plan;
+
+        uint8_t bpRot = g_bp.paste_rotation & 0x03;
+        BlockSize rotBounds = RotateBlueprintSize(g_bp.bounds_size, bpRot);
+        Vector3 viewDir = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+        plan.center_world = Vector3Add(cam.position, Vector3Scale(viewDir, g_bp.paste_distance));
+
+        plan.entry_valid.assign(g_bp.entries.size(), false);
+        plan.turret_valid.assign(g_bp.turrets.size(), false);
+
+        uint32_t snapGridId = 0;
+        GridPos snapCenterCell = { 0, 0, 0 };
+        plan.has_snap = find_snap_grid(plan.center_world, 100.0f, snapGridId, snapCenterCell);
+
+        if (plan.has_snap)
+        {
+            plan.target_grid_id = snapGridId;
+            plan.rotation = world_grids[snapGridId].rotation;
+            plan.paste_origin = {
+                snapCenterCell.x - rotBounds.x / 2,
+                snapCenterCell.y - rotBounds.y / 2,
+                snapCenterCell.z - rotBounds.z / 2
+            };
+        }
+        else
+        {
+            // В открытом космосе (или на планете вне сетки) разрешаем, если есть фундамент или объект с requires_foundation == false
+            bool hasSelfSupporting = false;
+            for (const auto& e : g_bp.entries)
+            {
+                if (e.kind == BlueprintEntityKind::FOUNDATION || !e.requires_foundation)
+                {
+                    hasSelfSupporting = true;
+                    break;
+                }
+            }
+            if (!hasSelfSupporting) return plan;
+
+            int planetIdx = GetPlanetAtWorldPos(plan.center_world);
+            if (!CheckWorldAreaFreeForNewGrid(plan.center_world, rotBounds, planetIdx)) return plan;
+
+            plan.is_new_grid = true;
+            plan.new_planet_idx = planetIdx;
+            if (planetIdx >= 0)
+            {
+                plan.new_on_planet = true;
+                Vector3 radial = Vector3Subtract(plan.center_world, world_planets[planetIdx].center);
+                Vector3 planetUp = (Vector3LengthSqr(radial) > 0.001f) ? Vector3Normalize(radial) : Vector3{ 0.0f, 1.0f, 0.0f };
+                Quaternion qAlign = QuaternionFromVector3ToVector3({ 0.0f, 1.0f, 0.0f }, planetUp);
+                Quaternion qYaw = QuaternionFromAxisAngle(planetUp, new_platform_yaw);
+                plan.rotation = QuaternionMultiply(qYaw, qAlign);
+            }
+            else
+            {
+                Quaternion qYaw = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, new_platform_yaw);
+                Quaternion qPitch = QuaternionFromAxisAngle({ 1.0f, 0.0f, 0.0f }, new_platform_pitch);
+                plan.rotation = QuaternionMultiply(qPitch, qYaw);
+            }
+            plan.paste_origin = { -rotBounds.x / 2, -rotBounds.y / 2, -rotBounds.z / 2 };
+        }
+
+        const BuildGrid* existingGrid = plan.has_snap ? &world_grids[plan.target_grid_id] : nullptr;
+        bool onPlanet = existingGrid ? existingGrid->on_planet : plan.new_on_planet;
+
+        // Инициализация virtualSupportSet: копируем все существующие ячейки целевой BuildGrid
+        std::unordered_set<GridPos, GridPosHash> virtualSupportSet;
+        if (existingGrid)
+        {
+            for (const auto& f : existingGrid->foundations)
+            {
+                const foundation_const_data* info = f.second.get_info();
+                BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+                for (int x = f.first.x; x < f.first.x + sz.x; x++)
+                    for (int y = f.first.y; y < f.first.y + sz.y; y++)
+                        for (int z = f.first.z; z < f.first.z + sz.z; z++)
+                            virtualSupportSet.insert({ x, y, z });
+            }
+            for (const auto& b : existingGrid->blocks)
+            {
+                const bloks_const_data* info = b.second.get_info();
+                BlockSize sz = info ? info->get_oriented_size(b.second.dir, b.second.roll) : BlockSize{ 1, 1, 1 };
+                for (int x = b.first.x; x < b.first.x + sz.x; x++)
+                    for (int y = b.first.y; y < b.first.y + sz.y; y++)
+                        for (int z = b.first.z; z < b.first.z + sz.z; z++)
+                            virtualSupportSet.insert({ x, y, z });
+            }
+            for (const auto& c : existingGrid->conveyors) virtualSupportSet.insert(c.first);
+            for (const auto& ins : existingGrid->inserters) virtualSupportSet.insert(ins.first);
+            for (const auto& d : existingGrid->drills)
+            {
+                if (d.second.type_id < drill_types.size())
+                {
+                    BlockSize sz = drill_types[d.second.type_id].get_size();
+                    for (int x = d.first.x; x < d.first.x + sz.x; x++)
+                        for (int y = d.first.y; y < d.first.y + sz.y; y++)
+                            for (int z = d.first.z; z < d.first.z + sz.z; z++)
+                                virtualSupportSet.insert({ x, y, z });
+                }
+            }
+            for (const auto& l : existingGrid->science_labs)
+            {
+                const lab_const_data* info = l.second.get_info();
+                BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+                for (int x = l.first.x; x < l.first.x + sz.x; x++)
+                    for (int y = l.first.y; y < l.first.y + sz.y; y++)
+                        for (int z = l.first.z; z < l.first.z + sz.z; z++)
+                            virtualSupportSet.insert({ x, y, z });
+            }
+            for (const auto& p : existingGrid->power_poles) virtualSupportSet.insert(p.first);
+        }
+
+        auto isBoxVirtuallyFree = [&](GridPos pos, BlockSize sz) -> bool {
+            if (existingGrid && !existingGrid->is_box_free(pos, sz)) return false;
+            for (int x = pos.x; x < pos.x + sz.x; x++)
+                for (int y = pos.y; y < pos.y + sz.y; y++)
+                    for (int z = pos.z; z < pos.z + sz.z; z++)
+                        if (virtualSupportSet.count({ x, y, z }) > 0) return false;
+            return true;
+        };
+
+        auto hasSupportInSet = [&](GridPos pos, BlockSize sz) -> bool {
+            if (existingGrid && existingGrid->has_box_support(pos, sz)) return true;
+            static const std::array<GridPos, 6> dirs = {{
+                { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }
+            }};
+            for (int x = pos.x; x < pos.x + sz.x; x++)
+            {
+                for (int y = pos.y; y < pos.y + sz.y; y++)
+                {
+                    for (int z = pos.z; z < pos.z + sz.z; z++)
+                    {
+                        if (onPlanet)
+                        {
+                            if (virtualSupportSet.count({ x, y - 1, z }) > 0) return true;
+                        }
+                        else
+                        {
+                            for (int d = 0; d < 6; d++)
+                            {
+                                if (virtualSupportSet.count({ x + dirs[d].x, y + dirs[d].y, z + dirs[d].z }) > 0) return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        auto addBoxToSet = [&](GridPos pos, BlockSize sz) {
+            for (int x = pos.x; x < pos.x + sz.x; x++)
+                for (int y = pos.y; y < pos.y + sz.y; y++)
+for (int z = pos.z; z < pos.z + sz.z; z++)
+virtualSupportSet.insert({ x, y, z });
+};
+auto getTargetPosAndSize = [&](const BlueprintItemEntry& e, GridPos& outPos, BlockSize& outRotSz) {
+outRotSz = RotateBlueprintSize(e.size, bpRot);
+GridPos rotRel = RotateBlueprintRelPos(e.rel_pos, e.size, g_bp.bounds_size, bpRot);
+outPos = { plan.paste_origin.x + rotRel.x, plan.paste_origin.y + rotRel.y, plan.paste_origin.z + rotRel.z };
+};
+std::vector placed(g_bp.entries.size(), false);
+bool allEntriesOk = true;
+// Фаза 1 (Независимые опоры): все фундаменты и все объекты с requires_foundation == false
+for (size_t i = 0; i < g_bp.entries.size(); i++)
+{
+const BlueprintItemEntry& e = g_bp.entries[i];
+if (e.kind != BlueprintEntityKind::FOUNDATION && e.requires_foundation) continue;
+GridPos p; BlockSize rSz;
+getTargetPosAndSize(e, p, rSz);
+bool ok = isBoxVirtuallyFree(p, rSz);
+if (ok && e.kind == BlueprintEntityKind::FOUNDATION && onPlanet)
+{
+int pIdx = plan.new_planet_idx;
+if (existingGrid)
+{
+for (size_t pi = 0; pi < world_planets.size(); pi++)
+{
+if (world_planets[pi].id == existingGrid->planet_id) { pIdx = (int)pi; break; }
+}
+}
+if (pIdx >= 0 && pIdx < (int)world_planets.size())
+{
+Vector3 localCenter = {
+(p.x + (rSz.x - 1) * 0.5f) * 10.0f,
+(p.y + (rSz.y - 1) * 0.5f) * 10.0f,
+(p.z + (rSz.z - 1) * 0.5f) * 10.0f
+};
+Vector3 basePt = existingGrid ? existingGrid->origin : plan.center_world;
+Vector3 wCenter = Vector3Add(basePt, Vector3RotateByQuaternion(localCenter, plan.rotation));
+Vector3 lDown = Vector3RotateByQuaternion({ 0.0f, -1.0f, 0.0f }, plan.rotation);
+Vector3 bCenter = Vector3Add(wCenter, Vector3Scale(lDown, rSz.y * 5.0f));
+float dummyPillar = 0.0f;
+ok = GetPlanetSurfaceDistanceBelow(pIdx, bCenter, 10.0f, dummyPillar);
+}
+}
+if (ok && existingGrid)
+{
+for (const auto& hook : g_bp.ext_hooks)
+{
+if (hook.validate_fn && !hook.validate_fn(*existingGrid, e, plan.paste_origin, bpRot, p))
+{
+ok = false;
+break;
+}
+}
+}
+if (ok)
+{
+placed[i] = true;
+plan.entry_valid[i] = true;
+plan.entry_order.push_back(i);
+addBoxToSet(p, rSz);
+}
+else
+{
+allEntriesOk = false;
+}
+}
+// Фаза 2 (Каскадная пристыковка): итеративно подключаем остальные объекты к virtualSupportSet
+bool addedAny = true;
+while (addedAny)
+{
+addedAny = false;
+for (size_t i = 0; i < g_bp.entries.size(); i++)
+{
+if (placed[i]) continue;
+const BlueprintItemEntry& e = g_bp.entries[i];
+GridPos p; BlockSize rSz;
+getTargetPosAndSize(e, p, rSz);
+if (!isBoxVirtuallyFree(p, rSz)) continue;
+if (!hasSupportInSet(p, rSz)) continue;
+bool hookOk = true;
+if (existingGrid)
+{
+for (const auto& hook : g_bp.ext_hooks)
+{
+if (hook.validate_fn && !hook.validate_fn(*existingGrid, e, plan.paste_origin, bpRot, p))
+{
+hookOk = false;
+break;
+}
+}
+}
+if (!hookOk) continue;
+placed[i] = true;
+plan.entry_valid[i] = true;
+plan.entry_order.push_back(i);
+addBoxToSet(p, rSz);
+addedAny = true;
+}
+}
+for (size_t i = 0; i < g_bp.entries.size(); i++)
+{
+if (!placed[i]) allEntriesOk = false;
+}
+// Проверка турелей с учётом virtualSupportSet
+bool allTurretsOk = true;
+for (size_t ti = 0; ti < g_bp.turrets.size(); ti++)
+{
+const auto& t = g_bp.turrets[ti];
+GridPos rotRel = RotateBlueprintRelPos(t.rel_pos, { 1, 1, 1 }, g_bp.bounds_size, bpRot);
+GridPos tp = { plan.paste_origin.x + rotRel.x, plan.paste_origin.y + rotRel.y, plan.paste_origin.z + rotRel.z };
+bool tOk = isBoxVirtuallyFree(tp, { 1, 1, 1 }) && hasSupportInSet(tp, { 1, 1, 1 });
+if (tOk && existingGrid)
+{
+std::vector single = { t };
+tOk = turret_manager.CanPasteTurretBlueprint(plan.target_grid_id, plan.paste_origin, bpRot, single);
+}
+plan.turret_valid[ti] = tOk;
+if (tOk)
+{
+virtualSupportSet.insert(tp);
+}
+else
+{
+allTurretsOk = false;
+}
+}
+plan.valid = allEntriesOk && allTurretsOk;
+return plan;
+}
+bool TryExecuteBlueprintPaste(const Camera3D& cam, Vector3 playerPos, float playerRadius, inventori& inv)
+{
+if (g_bp.entries.empty() && g_bp.turrets.empty()) return false;
+ComputeBlueprintPasteCenter(cam, playerPos, playerRadius);
+BlueprintPlacementPlan plan = EvaluateBlueprintPlacement(cam);
+if (!plan.valid) return false;
 // 1. Проверяем наличие всех требуемых предметов в инвентаре игрока
 std::unordered_map<unsigned, unsigned> neededItems;
 for (const auto& e : g_bp.entries)
 {
 if (e.item_id != 0) neededItems[e.item_id] += 1;
 }
+for (const auto& t : g_bp.turrets)
+{
+unsigned tItemId = GetTurretItemIdFromBp(t);
+if (tItemId != 0) neededItems[tItemId] += 1;
+}
 for (const auto& kv : neededItems)
 {
 if (CountItemInPlayerInv(inv, kv.first) < kv.second) return false;
 }
-Vector3 pasteCenter = ComputeBlueprintPasteCenter(cam, playerPos, playerRadius);
-// 2. Проверяем попадание в существующую зону BuildGrid или создаём новую (если есть фундамент)
-uint32_t targetGridId = 0;
-GridPos anchorCenter = { 0, 0, 0 };
+// 2. Если чертёж ставится в открытом космосе / на планете вне сетки — создаём новую BuildGrid
+uint32_t targetGridId = plan.target_grid_id;
 bool createdNewGrid = false;
-if (!find_snap_grid(pasteCenter, 100.0f, targetGridId, anchorCenter))
+if (plan.is_new_grid)
 {
-bool hasFoundation = false;
-for (const auto& e : g_bp.entries)
-{
-if (e.kind == BlueprintEntityKind::FOUNDATION) { hasFoundation = true; break; }
-}
-if (!hasFoundation) return false;
-int planetIdx = GetPlanetAtWorldPos(pasteCenter);
-if (planetIdx < 0 && !is_sphere_clear_of_meteors(pasteCenter, 40.0f)) return false;
 BuildGrid newGrid;
 newGrid.id = next_build_grid_id++;
-newGrid.origin = pasteCenter;
-if (planetIdx >= 0)
+newGrid.origin = plan.center_world;
+newGrid.rotation = plan.rotation;
+newGrid.on_planet = plan.new_on_planet;
+if (plan.new_on_planet && plan.new_planet_idx >= 0 && plan.new_planet_idx < (int)world_planets.size())
 {
-Vector3 radial = Vector3Subtract(pasteCenter, world_planets[planetIdx].center);
-Vector3 planetUp = (Vector3LengthSqr(radial) > 0.001f) ? Vector3Normalize(radial) : Vector3{ 0.0f, 1.0f, 0.0f };
-Quaternion qAlign = QuaternionFromVector3ToVector3({ 0.0f, 1.0f, 0.0f }, planetUp);
-Quaternion qYaw = QuaternionFromAxisAngle(planetUp, new_platform_yaw);
-newGrid.rotation = QuaternionMultiply(qYaw, qAlign);
-newGrid.on_planet = true;
-newGrid.planet_id = world_planets[planetIdx].id;
-}
-else
-{
-Quaternion qYaw = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, new_platform_yaw);
-Quaternion qPitch = QuaternionFromAxisAngle({ 1.0f, 0.0f, 0.0f }, new_platform_pitch);
-newGrid.rotation = QuaternionMultiply(qPitch, qYaw);
+newGrid.planet_id = world_planets[plan.new_planet_idx].id;
 }
 targetGridId = newGrid.id;
 world_grids.emplace(targetGridId, std::move(newGrid));
-anchorCenter = { 0, 0, 0 };
 createdNewGrid = true;
 }
 BuildGrid& g = world_grids[targetGridId];
-auto cleanupFailedNewGrid = [&]() {
+uint8_t bpRot = g_bp.paste_rotation & 0x03;
+if (!g_bp.turrets.empty() && !turret_manager.CanPasteTurretBlueprint(targetGridId, plan.paste_origin, bpRot, g_bp.turrets))
+{
 if (createdNewGrid)
 {
 turret_manager.RemoveTurretsOnGrid(targetGridId);
 world_grids.erase(targetGridId);
 }
-};
-// 3. Виртуальная поочерёдная валидация:
-//    Этап А: фундаменты -> Этап Б: блоки без requires_foundation -> Этап В: остальные постройки
-std::unordered_set<GridPos, GridPosHash> virtualOccupied;
-auto isBoxVirtuallyFree = [&](GridPos pos, BlockSize sz) -> bool {
-if (!g.is_box_free(pos, sz)) return false;
-for (int x = pos.x; x < pos.x + sz.x; x++)
-for (int y = pos.y; y < pos.y + sz.y; y++)
-for (int z = pos.z; z < pos.z + sz.z; z++)
-if (virtualOccupied.count({ x, y, z }) > 0) return false;
-return true;
-};
-auto hasVirtualSupport = [&](GridPos pos, BlockSize sz) -> bool {
-if (g.has_box_support(pos, sz)) return true;
-static const std::array<GridPos, 6> dirs = {{
-{ 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }
-}};
-for (int x = pos.x; x < pos.x + sz.x; x++)
-{
-for (int y = pos.y; y < pos.y + sz.y; y++)
-{
-for (int z = pos.z; z < pos.z + sz.z; z++)
-{
-if (g.on_planet)
-{
-if (virtualOccupied.count({ x, y - 1, z }) > 0) return true;
-}
-else
-{
-for (int d = 0; d < 6; d++)
-{
-if (virtualOccupied.count({ x + dirs[d].x, y + dirs[d].y, z + dirs[d].z }) > 0) return true;
-}
-}
-}
-}
-}
 return false;
-};
-auto markVirtualBox = [&](GridPos pos, BlockSize sz) {
-for (int x = pos.x; x < pos.x + sz.x; x++)
-for (int y = pos.y; y < pos.y + sz.y; y++)
-for (int z = pos.z; z < pos.z + sz.z; z++)
-virtualOccupied.insert({ x, y, z });
-};
-// Этап А: Фундаменты
+}
+// 3. Списываем ресурсы (для entries; турели списывают свои предметы внутри PasteTurretBlueprint, либо списываем тут)
 for (const auto& e : g_bp.entries)
 {
-if (e.kind != BlueprintEntityKind::FOUNDATION) continue;
-GridPos p = { anchorCenter.x + e.rel_pos.x, anchorCenter.y + e.rel_pos.y, anchorCenter.z + e.rel_pos.z };
-if (!isBoxVirtuallyFree(p, e.size)) { cleanupFailedNewGrid(); return false; }
-if (!createdNewGrid && !g.is_empty() && !hasVirtualSupport(p, e.size)) { cleanupFailedNewGrid(); return false; }
-markVirtualBox(p, e.size);
+if (e.item_id != 0) ConsumeItemFromPlayerInv(inv, e.item_id, 1);
 }
-        // Этап В: Остальные постройки (требующие опору/фундамент)
-        for (const auto& e : g_bp.entries)
-        {
-            if (e.kind == BlueprintEntityKind::FOUNDATION || !e.requires_foundation) continue;
-            GridPos p = { anchorCenter.x + e.rel_pos.x, anchorCenter.y + e.rel_pos.y, anchorCenter.z + e.rel_pos.z };
-            if (!isBoxVirtuallyFree(p, e.size) || !hasVirtualSupport(p, e.size)) { cleanupFailedNewGrid(); return false; }
-
-            for (const auto& hook : g_bp.ext_hooks)
-            {
-                if (hook.validate_fn && !hook.validate_fn(g, e, p)) { cleanupFailedNewGrid(); return false; }
-            }
-            markVirtualBox(p, e.size);
-        }
-
-        // Проверка турелей в чертеже
-        if (!g_bp.turrets.empty())
-        {
-            for (const auto& t : g_bp.turrets)
-            {
-                GridPos tp = { anchorCenter.x + t.rel_pos.x, anchorCenter.y + t.rel_pos.y, anchorCenter.z + t.rel_pos.z };
-                if (virtualOccupied.count(tp) > 0) { cleanupFailedNewGrid(); return false; }
-            }
-            if (!turret_manager.CanPasteTurretBlueprint(targetGridId, anchorCenter, 0, g_bp.turrets))
-            {
-                cleanupFailedNewGrid();
-                return false;
-            }
-        }
-
-        // 4. Списание предметов из инвентаря и установка всех объектов со всеми настройками
-for (const auto& kv : neededItems)
+auto rotateCardinalDir = [](uint8_t d, uint8_t rot) -> uint8_t {
+if (d == 2 || d == 3) return d;
+static const uint8_t ring[4] = { 0, 4, 1, 5 };
+int idx = 0;
+for (int i = 0; i < 4; i++) { if (ring[i] == (d & 0x07)) { idx = i; break; } }
+return ring[(idx + (rot & 0x03)) & 0x03];
+};
+// 4. Устанавливаем объекты строго в порядке их добавления в virtualSupportSet
+for (size_t idx : plan.entry_order)
 {
-ConsumeItemFromPlayerInv(inv, kv.first, kv.second);
-}
-for (const auto& e : g_bp.entries)
-{
-GridPos p = { anchorCenter.x + e.rel_pos.x, anchorCenter.y + e.rel_pos.y, anchorCenter.z + e.rel_pos.z };
+const BlueprintItemEntry& e = g_bp.entries[idx];
+BlockSize rSz = RotateBlueprintSize(e.size, bpRot);
+GridPos rotRel = RotateBlueprintRelPos(e.rel_pos, e.size, g_bp.bounds_size, bpRot);
+GridPos p = { plan.paste_origin.x + rotRel.x, plan.paste_origin.y + rotRel.y, plan.paste_origin.z + rotRel.z };
 if (e.kind == BlueprintEntityKind::FOUNDATION)
 {
 if (e.type_id < foundation_types.size())
@@ -1994,6 +2281,26 @@ if (e.type_id < foundation_types.size())
 foundation_node node;
 node.type_id = e.type_id;
 node.hp = foundation_types[e.type_id].max_hp;
+if (g.on_planet)
+{
+int pIdx = -1;
+for (size_t pi = 0; pi < world_planets.size(); pi++)
+{
+if (world_planets[pi].id == g.planet_id) { pIdx = (int)pi; break; }
+}
+if (pIdx >= 0)
+{
+Vector3 localCenter = {
+(p.x + (rSz.x - 1) * 0.5f) * 10.0f,
+(p.y + (rSz.y - 1) * 0.5f) * 10.0f,
+(p.z + (rSz.z - 1) * 0.5f) * 10.0f
+};
+Vector3 wCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
+Vector3 lDown = Vector3RotateByQuaternion({ 0.0f, -1.0f, 0.0f }, g.rotation);
+Vector3 bCenter = Vector3Add(wCenter, Vector3Scale(lDown, rSz.y * 5.0f));
+GetPlanetSurfaceDistanceBelow(pIdx, bCenter, 10.0f, node.pillar_height);
+}
+}
 g.foundations.emplace(p, node);
 }
 }
@@ -2002,7 +2309,7 @@ else if (e.kind == BlueprintEntityKind::BLOCK)
 if (e.type_id < blocks_id.size())
 {
 bloks b(e.type_id);
-b.dir = e.dir & 0x03;
+b.dir = (e.dir + bpRot) & 0x03;
 b.roll = e.roll & 0x03;
 b.set_grid_id(g.id);
 if (e.has_recipe)
@@ -2022,7 +2329,7 @@ break;
 }
 uint32_t nid = 0;
 bool pwr = false;
-attach_building_to_power(g, p, e.size, blocks_id[e.type_id].power_usage, false, nid, pwr);
+attach_building_to_power(g, p, rSz, blocks_id[e.type_id].power_usage, false, nid, pwr);
 b.set_power_state(nid, pwr);
 g.blocks.emplace(p, b);
 }
@@ -2034,7 +2341,7 @@ if (e.type_id < conv_types.size())
 conv_handle h;
 h.pool_idx = (uint32_t)g.conv_pool.size();
 h.type_id = e.type_id;
-h.dir = e.dir & 0x07;
+h.dir = rotateCardinalDir(e.dir, bpRot);
 h.roll = e.roll & 0x03;
 h.connected = 0;
 conv_payload payload{};
@@ -2050,7 +2357,7 @@ if (e.type_id < inserter_types.size())
 {
 inserter_node node;
 node.type_id = e.type_id;
-node.dir = e.dir & 0x07;
+node.dir = rotateCardinalDir(e.dir, bpRot);
 node.roll = e.roll & 0x03;
 node.filter_on = e.filter_on;
 node.item_id = e.filter_item_id;
@@ -2063,20 +2370,18 @@ else
 {
 for (const auto& hook : g_bp.ext_hooks)
 {
-if (hook.place_fn) hook.place_fn(g, e, p);
+if (hook.place_fn) hook.place_fn(g, e, plan.paste_origin, bpRot, p);
 }
 }
 }
-        if (!g_bp.turrets.empty())
-        {
-            turret_manager.PasteTurretBlueprint(targetGridId, anchorCenter, 0, g_bp.turrets, inv);
-        }
-
-        ping_unconnected_conveyors(g);
-        PlayRandomBuildSound();
-        return true;
-    }
-
+if (!g_bp.turrets.empty())
+{
+turret_manager.PasteTurretBlueprint(targetGridId, plan.paste_origin, bpRot, g_bp.turrets, inv);
+}
+ping_unconnected_conveyors(g);
+PlayRandomBuildSound();
+return true;
+}
 }
 void RegisterBlueprintExternalHooks(const BlueprintExternalHooks& hooks)
 {
@@ -2084,9 +2389,8 @@ g_bp.ext_hooks.push_back(hooks);
 }
 bool IsBlueprintPasteActive()
 {
-    return g_bp.is_pasting && (!g_bp.entries.empty() || !g_bp.turrets.empty());
+return g_bp.is_pasting && (!g_bp.entries.empty() || !g_bp.turrets.empty());
 }
-
 void CancelBlueprintMode()
 {
 g_bp.is_selecting = false;
@@ -2094,6 +2398,7 @@ g_bp.is_pasting = false;
 }
 void UpdateBlueprintSystem(const Camera3D& cam, Vector3 playerPos, float playerRadius, inventori& inv, bool anyMenuOpen)
 {
+g_lastBlueprintInv = &inv;
 if (anyMenuOpen)
 {
 g_bp.is_selecting = false;
@@ -2145,22 +2450,31 @@ g_bp.is_selecting = false;
 CaptureBlueprintFromSelection();
 }
 }
-    // Вставка: Ctrl + V
-    if (ctrlDown && IsKeyPressed(KEY_V) && (!g_bp.entries.empty() || !g_bp.turrets.empty()))
-    {
-        g_bp.is_selecting = false;
-        g_bp.is_pasting = !g_bp.is_pasting;
-        if (g_bp.is_pasting)
-        {
-            ComputeBlueprintPasteCenter(cam, playerPos, playerRadius);
-        }
-    }
+// Вставка: Ctrl + V
+if (ctrlDown && IsKeyPressed(KEY_V) && (!g_bp.entries.empty() || !g_bp.turrets.empty()))
+{
+g_bp.is_selecting = false;
+g_bp.is_pasting = !g_bp.is_pasting;
+if (g_bp.is_pasting)
+{
+g_bp.paste_rotation = 0;
+ComputeBlueprintPasteCenter(cam, playerPos, playerRadius);
+}
+}
 if (g_bp.is_pasting)
 {
 if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) || IsKeyPressed(KEY_ESCAPE))
 {
 g_bp.is_pasting = false;
 return;
+}
+if (IsActionPressed(ACT_ROTATE_DIR))
+{
+g_bp.paste_rotation = (g_bp.paste_rotation + 1) & 0x03;
+}
+if (IsActionPressed(ACT_ROTATE_ROLL))
+{
+g_bp.paste_rotation = (g_bp.paste_rotation + 3) & 0x03;
 }
 float wheel = GetMouseWheelMove();
 if (wheel != 0.0f)
@@ -2204,62 +2518,150 @@ DrawCubeWires({ 0, 0, 0 }, sx * 10.0f + 0.4f, sy * 10.0f + 0.4f, sz * 10.0f + 0.
 rlPopMatrix();
 }
 }
-    if (g_bp.is_pasting && (!g_bp.entries.empty() || !g_bp.turrets.empty()))
-    {
-Vector3 viewDir = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
-Vector3 centerWorld = Vector3Add(cam.position, Vector3Scale(viewDir, g_bp.paste_distance));
-uint32_t snapGridId = 0;
-GridPos snapAnchor = { 0, 0, 0 };
-bool hasSnap = find_snap_grid(centerWorld, 100.0f, snapGridId, snapAnchor);
-Quaternion rot = hasSnap
-? world_grids[snapGridId].rotation
-: QuaternionMultiply(QuaternionFromAxisAngle({ 1.0f, 0.0f, 0.0f }, new_platform_pitch),
-QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, new_platform_yaw));
-Vector3 baseOrigin = hasSnap ? world_grids[snapGridId].gridToWorld(snapAnchor) : centerWorld;
-Vector3 axis; float angle;
-QuaternionToAxisAngle(rot, &axis, &angle);
-for (const auto& e : g_bp.entries)
+if (g_bp.is_pasting && (!g_bp.entries.empty() || !g_bp.turrets.empty
+()))
 {
-Vector3 localOff = {
-(e.rel_pos.x + (e.size.x - 1) * 0.5f) * 10.0f,
-(e.rel_pos.y + (e.size.y - 1) * 0.5f) * 10.0f,
-(e.rel_pos.z + (e.size.z - 1) * 0.5f) * 10.0f
-};
-Vector3 itemWorld = Vector3Add(baseOrigin, Vector3RotateByQuaternion(localOff, rot));
-Color ghostCol = (e.kind == BlueprintEntityKind::FOUNDATION) ? SKYBLUE : GREEN;
-            rlPushMatrix();
-                rlTranslatef(itemWorld.x, itemWorld.y, itemWorld.z);
-                rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
-                DrawCube({ 0, 0, 0 }, e.size.x * 9.6f, e.size.y * 9.6f, e.size.z * 9.6f, Fade(ghostCol, 0.25f));
-                DrawCubeWires({ 0, 0, 0 }, e.size.x * 10.0f, e.size.y * 10.0f, e.size.z * 10.0f, ghostCol);
-            rlPopMatrix();
-        }
-
-        for (const auto& t : g_bp.turrets)
-        {
-            Vector3 localOff = { t.rel_pos.x * 10.0f, t.rel_pos.y * 10.0f, t.rel_pos.z * 10.0f };
-            Vector3 itemWorld = Vector3Add(baseOrigin, Vector3RotateByQuaternion(localOff, rot));
-
-            rlPushMatrix();
-                rlTranslatef(itemWorld.x, itemWorld.y, itemWorld.z);
-                rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
-                DrawCube({ 0, 0, 0 }, 9.6f, 9.6f, 9.6f, Fade(ORANGE, 0.25f));
-                DrawCubeWires({ 0, 0, 0 }, 10.0f, 10.0f, 10.0f, ORANGE);
-            rlPopMatrix();
-        }
-    }
+uint8_t bpRot = g_bp.paste_rotation & 0x03;
+BlueprintPlacementPlan plan = EvaluateBlueprintPlacement(cam);
+bool hasEnoughItems = true;
+if (g_lastBlueprintInv != nullptr)
+{
+std::unordered_map<unsigned, unsigned> needed;
+for (const auto& e : g_bp.entries) if (e.item_id != 0) needed[e.item_id] += 1;
+for (const auto& t : g_bp.turrets)
+{
+unsigned tItemId = GetTurretItemIdFromBp(t);
+if (tItemId != 0) needed[tItemId] += 1;
 }
-
-void DrawBlueprintHUD()
+for (const auto& kv : needed)
 {
-    if (g_bp.is_selecting)
-    {
-        DrawTextRu("КОПИРОВАНИЕ [Ctrl+C]: наведите на край области и отпустите C", 14, GetScreenHeight() - 120, 16, GOLD);
-    }
-    else if (g_bp.is_pasting && (!g_bp.entries.empty() || !g_bp.turrets.empty()))
-    {
-        int totalCount = (int)(g_bp.entries.size() + g_bp.turrets.size());
-        DrawTextRu(TextFormat("ЧЕРТЁЖ (%d шт.) | [ЛКМ/F] Построить | [Колёсико] Дистанция: %.0fм | [ПКМ/ESC] Отмена",
-            totalCount, g_bp.paste_distance), 14, GetScreenHeight() - 120, 16, GREEN);
-    }
+if (CountItemInPlayerInv(*g_lastBlueprintInv, kv.first) < kv.second)
+{
+hasEnoughItems = false;
+break;
+}
+}
+}
+Vector3 axis; float angle;
+QuaternionToAxisAngle(plan.rotation, &axis, &angle);
+auto cellToWorld = [&](GridPos gp, BlockSize sz) -> Vector3 {
+Vector3 localOff = {
+(gp.x + (sz.x - 1) * 0.5f) * 10.0f,
+(gp.y + (sz.y - 1) * 0.5f) * 10.0f,
+(gp.z + (sz.z - 1) * 0.5f) * 10.0f
+};
+return plan.has_snap
+? Vector3Add(world_grids[plan.target_grid_id].origin, Vector3RotateByQuaternion(localOff, plan.rotation))
+: Vector3Add(plan.center_world, Vector3RotateByQuaternion(localOff, plan.rotation));
+};
+for (size_t i = 0; i < g_bp.entries.size(); i++)
+{
+const BlueprintItemEntry& e = g_bp.entries[i];
+BlockSize rSz = RotateBlueprintSize(e.size, bpRot);
+GridPos rotRel = RotateBlueprintRelPos(e.rel_pos, e.size, g_bp.bounds_size, bpRot);
+GridPos p = { plan.paste_origin.x + rotRel.x, plan.paste_origin.y + rotRel.y, plan.paste_origin.z + rotRel.z };
+Vector3 itemWorld = cellToWorld(p, rSz);
+bool itemOk = plan.valid && hasEnoughItems && (i < plan.entry_valid.size() && plan.entry_valid[i]);
+Color ghostCol = !itemOk ? RED : ((e.kind == BlueprintEntityKind::FOUNDATION) ? SKYBLUE : GREEN);
+rlPushMatrix();
+rlTranslatef(itemWorld.x, itemWorld.y, itemWorld.z);
+rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
+DrawCube({ 0, 0, 0 }, rSz.x * 9.6f, rSz.y * 9.6f, rSz.z * 9.6f, Fade(ghostCol, 0.28f));
+DrawCubeWires({ 0, 0, 0 }, rSz.x * 10.0f, rSz.y * 10.0f, rSz.z * 10.0f, ghostCol);
+rlPopMatrix();
+}
+for (size_t ti = 0; ti < g_bp.turrets.size(); ti++)
+{
+const auto& t = g_bp.turrets[ti];
+GridPos rotRel = RotateBlueprintRelPos(t.rel_pos, { 1, 1, 1 }, g_bp.bounds_size, bpRot);
+GridPos tp = { plan.paste_origin.x + rotRel.x, plan.paste_origin.y + rotRel.y, plan.paste_origin.z + rotRel.z };
+Vector3 itemWorld = cellToWorld(tp, { 1, 1, 1 });
+bool tOk = plan.valid && hasEnoughItems && (ti < plan.turret_valid.size() && plan.turret_valid[ti]);
+Color ghostCol = !tOk ? RED : ORANGE;
+rlPushMatrix();
+rlTranslatef(itemWorld.x, itemWorld.y, itemWorld.z);
+rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
+DrawCube({ 0, 0, 0 }, 9.6f, 9.6f, 9.6f, Fade(ghostCol, 0.28f));
+DrawCubeWires({ 0, 0, 0 }, 10.0f, 10.0f, 10.0f, ghostCol);
+rlPopMatrix();
+}
+}
+}
+void DrawBlueprintHUD(const inventori* invPtr)
+{
+int screenW = GetScreenWidth();
+int screenH = GetScreenHeight();
+if (g_bp.is_selecting)
+{
+DrawTextRu("КОПИРОВАНИЕ [Ctrl+C]: наведите на край области и отпустите C", 14, screenH - 120, 16, GOLD);
+return;
+}
+if (!g_bp.is_pasting || (g_bp.entries.empty() && g_bp.turrets.empty())) return;
+const inventori* inv = (invPtr != nullptr) ? invPtr : g_lastBlueprintInv;
+std::vector<std::pair<unsigned, unsigned>> reqList;
+auto addReq = [&](unsigned itemId) {
+if (itemId == 0) return;
+for (size_t i = 0; i < reqList.size(); i++)
+{
+if (reqList[i].first == itemId)
+{
+reqList[i].second += 1;
+return;
+}
+}
+reqList.push_back({ itemId, 1 });
+};
+for (const auto& e : g_bp.entries) addReq(e.item_id);
+for (const auto& t : g_bp.turrets) addReq(GetTurretItemIdFromBp(t));
+const int slotSize = 48;
+const int slotGap = 8;
+const int padX = 14;
+const int headerH = 24;
+const int countH = 18;
+const int padY = 8;
+int itemsCount = std::max(1, (int)reqList.size());
+int contentW = itemsCount * slotSize + (itemsCount - 1) * slotGap;
+int panelW = std::max(380, contentW + padX * 2);
+int panelH = padY + headerH + slotSize + countH + padY;
+// Размещаем аккуратно над хотбаром по центру экрана
+int panelX = (screenW - panelW) / 2;
+int panelY = screenH - 96 - panelH;
+Rectangle panelRect = { (float)panelX, (float)panelY, (float)panelW, (float)panelH };
+DrawUiPanelBg(ui_textures.hud_research, panelRect, WHITE, Fade(Color{ 14, 18, 28, 255 }, 0.88f), SKYBLUE);
+DrawTextRu(TextFormat("ЧЕРТЁЖ | [ЛКМ/F] Построить  [R/T] Поворот  [Колёсико] %.0fм  [ПКМ/ESC] Отмена", g_bp.paste_distance),
+panelX + padX, panelY + padY, 13, GOLD);
+int startX = panelX + (panelW - contentW) / 2;
+int iconY = panelY + padY + headerH;
+for (size_t i = 0; i < reqList.size(); i++)
+{
+unsigned itemId = reqList[i].first;
+unsigned reqCnt = reqList[i].second;
+unsigned haveCnt = (inv != nullptr) ? CountItemInPlayerInv(*inv, itemId) : 0;
+bool enough = (inv != nullptr) ? (haveCnt >= reqCnt) : true;
+int sx = startX + (int)i * (slotSize + slotGap);
+Rectangle r = { (float)sx, (float)iconY, (float)slotSize, (float)slotSize };
+if (CheckCollisionPointRec(GetMousePosition(), r))
+{
+hovered_tooltip_item_id = itemId;
+}
+Color brdCol = enough ? GREEN : RED;
+DrawRectangle(sx, iconY, slotSize, slotSize, Fade(BLACK, 0.65f));
+DrawRectangleLines(sx, iconY, slotSize, slotSize, brdCol);
+if (itemId < item_textures.size() && item_textures[itemId].id != 0)
+{
+Texture2D tex = item_textures[itemId];
+DrawTexturePro(tex,
+{ 0.0f, 0.0f, (float)tex.width, (float)tex.height },
+{ (float)sx + 4.0f, (float)iconY + 4.0f, (float)slotSize - 8.0f, (float)slotSize - 8.0f },
+{ 0.0f, 0.0f }, 0.0f, WHITE);
+}
+else
+{
+DrawTextRu(TextFormat("#%u", itemId), sx + 6, iconY + 15, 13, WHITE);
+}
+const char* cntText = (inv != nullptr)
+? TextFormat("%u/%u", haveCnt, reqCnt)
+: TextFormat("?/%u", reqCnt);
+DrawTextRu(cntText, sx + 2, iconY + slotSize + 2, 13, enough ? GREEN : RED);
+}
 }

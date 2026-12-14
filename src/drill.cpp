@@ -580,7 +580,7 @@ const drill_node& d = it->second;
 auto returnItem = [&](slot s) {
 if (s.id == 0 || s.predmet == 0) return;
 slot rem = inv.add(s);
-if (rem.id != 0 && rem.predmet > 0) droped.push_back(drop(dropPos, rem));
+if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
 };
 if (d.type_id < drill_types.size())
 {
@@ -593,7 +593,8 @@ if (info.target_id != 0)
 {
     if (!AddItemPreferHotbar(info.target_id, 1))
     {
-        returnItem(slot(info.target_id, 1));
+        slot rem = inv.add(slot(info.target_id, 1));
+        if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
     }
 }
 for (int s = 0; s < info.slot_count; s++)
@@ -824,6 +825,16 @@ rlPopMatrix();
 }
 }
 
+static uint8_t RotateDrillDirCW(uint8_t d, uint8_t rot)
+{
+    uint8_t dir = d % 6;
+    if (dir == 2 || dir == 3) return dir;
+    static const uint8_t ring[4] = { 0, 4, 1, 5 }; // +X -> +Z -> -X -> -Z
+    int idx = 0;
+    for (int i = 0; i < 4; i++) { if (ring[i] == dir) { idx = i; break; } }
+    return ring[(idx + (rot & 0x03)) & 0x03];
+}
+
 void collect_drills_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries)
 {
     for (const auto& pair : g.drills)
@@ -836,30 +847,27 @@ void collect_drills_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos bo
         BlockSize sz = info.get_size();
         if ((d.dir % 6) == 4 || (d.dir % 6) == 5) std::swap(sz.x, sz.z);
 
-        int maxX = anchor.x + sz.x - 1;
-        int maxY = anchor.y + sz.y - 1;
-        int maxZ = anchor.z + sz.z - 1;
+        bool overlaps = !(anchor.x + sz.x - 1 < boxMin.x || anchor.x > boxMax.x ||
+                          anchor.y + sz.y - 1 < boxMin.y || anchor.y > boxMax.y ||
+                          anchor.z + sz.z - 1 < boxMin.z || anchor.z > boxMax.z);
+        if (!overlaps) continue;
 
-        if (anchor.x >= boxMin.x && maxX <= boxMax.x &&
-            anchor.y >= boxMin.y && maxY <= boxMax.y &&
-            anchor.z >= boxMin.z && maxZ <= boxMax.z)
-        {
-            BlueprintItemEntry entry;
-            entry.kind = BlueprintEntityKind::DRILL;
-            entry.rel_pos = { anchor.x - boxMin.x, anchor.y - boxMin.y, anchor.z - boxMin.z };
-            entry.size = sz;
-            entry.type_id = d.type_id;
-            entry.item_id = info.target_id;
-            entry.dir = d.dir % 6;
-            entry.roll = 0;
-            entry.requires_foundation = true;
-            outEntries.push_back(entry);
-        }
+        BlueprintItemEntry entry;
+        entry.kind = BlueprintEntityKind::DRILL;
+        entry.rel_pos = anchor; // Сырая координата сетки; ядро чертежей само вычтет minCell
+        entry.size = sz;
+        entry.type_id = d.type_id;
+        entry.item_id = info.target_id;
+        entry.dir = d.dir % 6;
+        entry.roll = 0;
+        entry.requires_foundation = true;
+        outEntries.push_back(entry);
     }
 }
 
-bool validate_drill_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+bool validate_drill_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos)
 {
+    (void)pasteOrigin;
     const drill_const_data* infoPtr = nullptr;
     if (entry.type_id < drill_types.size() && (entry.item_id == 0 || drill_types[entry.type_id].target_id == entry.item_id))
     {
@@ -877,11 +885,26 @@ bool validate_drill_blueprint(const BuildGrid& g, const BlueprintItemEntry& entr
         }
     }
     if (!infoPtr) return false;
-    return can_place_drill_on_grid(g, *infoPtr, targetPos, entry.dir % 6);
+
+    uint8_t rotDir = RotateDrillDirCW(entry.dir, blueprintRotation);
+    int bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ;
+    int hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ;
+    get_drill_grid_boxes(*infoPtr, targetPos, rotDir, infoPtr->reach_blocks,
+                         bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+                         hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ);
+
+    GridPos beamAnchor = { hMinX, hMinY, hMinZ };
+    BlockSize beamSz = { hMaxX - hMinX + 1, hMaxY - hMinY + 1, hMaxZ - hMinZ + 1 };
+    if (beamSz.x > 0 && beamSz.y > 0 && beamSz.z > 0)
+    {
+        if (!g.is_box_free(beamAnchor, beamSz)) return false;
+    }
+    return true;
 }
 
-void place_drill_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos)
+void place_drill_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos)
 {
+    (void)pasteOrigin;
     int foundType = -1;
     if (entry.type_id < drill_types.size() && (entry.item_id == 0 || drill_types[entry.type_id].target_id == entry.item_id))
     {
@@ -900,8 +923,7 @@ void place_drill_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, G
     }
     if (foundType < 0) return;
 
-    uint8_t dir = entry.dir % 6;
-    if (!can_place_drill_on_grid(g, drill_types[foundType], targetPos, dir)) return;
+    uint8_t dir = RotateDrillDirCW(entry.dir, blueprintRotation);
 
     drill_node node;
     node.type_id = (uint32_t)foundType;

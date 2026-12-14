@@ -462,6 +462,26 @@ void UpdateConveyorLineBuild(bool buildDown, bool buildReleased, bool cancelOrMe
             return;
         }
 
+        auto isWithinGridBounds = [&](GridPos p) -> bool {
+            if (g.is_empty())
+            {
+                return std::abs(p.x) <= 64 && std::abs(p.y) <= 64 && std::abs(p.z) <= 64;
+            }
+            for (int dx = -10; dx <= 10; dx++)
+                for (int dy = -10; dy <= 10; dy++)
+                    for (int dz = -10; dz <= 10; dz++)
+                        if (!can_place_conveyor_at(g, { p.x + dx, p.y + dy, p.z + dz }))
+                            return true;
+            return false;
+        };
+
+        auto hasLineSupport = [&](GridPos p, bool hasPrevGhost) -> bool {
+            if (g.has_neighbor_support(p)) return true;
+            // За пределами фундамента (в космосе) предыдущий валидный призрак конвейера является соседней опорой
+            if (!g.on_planet && hasPrevGhost && isWithinGridBounds(p)) return true;
+            return false;
+        };
+
         int maxSteps = std::min(steps, (int)maxAvailable - 1);
         for (int i = 0; i <= maxSteps; i++)
         {
@@ -470,7 +490,8 @@ void UpdateConveyorLineBuild(bool buildDown, bool buildReleased, bool cancelOrMe
                 g_convLine.start_cell.y + step.y * i,
                 g_convLine.start_cell.z + step.z * i
             };
-            if (!can_place_conveyor_at(g, p) || !g.has_neighbor_support(p))
+            bool hasPrevGhost = !g_convLine.ghost_cells.empty();
+            if (!can_place_conveyor_at(g, p) || !hasLineSupport(p, hasPrevGhost))
             {
                 break;
             }
@@ -486,7 +507,8 @@ void UpdateConveyorLineBuild(bool buildDown, bool buildReleased, bool cancelOrMe
         for (size_t i = 0; i < g_convLine.ghost_cells.size() && builtCount < available; i++)
         {
             GridPos p = g_convLine.ghost_cells[i];
-            if (!can_place_conveyor_at(g, p) || !g.has_neighbor_support(p)) break;
+            if (!can_place_conveyor_at(g, p)) break;
+            if (!g.has_neighbor_support(p) && (g.on_planet || builtCount == 0)) break;
 
             conv_handle h;
             h.pool_idx = (uint32_t)g.conv_pool.size();

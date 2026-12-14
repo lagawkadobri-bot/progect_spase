@@ -132,7 +132,8 @@ struct TurretProjectile
 // Элемент чертежа турели для Ctrl+C / Ctrl+V
 struct TurretBlueprintItem
 {
-    GridPos rel_pos = { 0, 0, 0 }; // Смещение относительно опорного угла выделения
+    GridPos rel_pos = { 0, 0, 0 }; // Координата в сетке (после нормализации в bloks.cpp — смещение от minCell)
+    BlockSize bounds_size = { 1, 1, 1 }; // Габарит всего выделения чертежа для точного поворота around +Y
     int type_id = 0;
     uint8_t rotation = 0;
     TurretTargetMode target_mode = TurretTargetMode::HOSTILE_ONLY;
@@ -196,6 +197,7 @@ public:
     size_t GetLoadedTurretTypesCount() const { return turret_types.size(); }
     const TurretType* GetTurretType(int typeId) const;
     const TurretType* GetTurretTypeByItem(int itemId) const;
+    unsigned GetItemIdForTurretType(int typeId) const;
     bool CanPlaceTurretItem(unsigned itemId) const;
 
     // Строительство, демонтаж и проверка занятости ячеек BuildGrid

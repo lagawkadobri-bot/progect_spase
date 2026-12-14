@@ -140,15 +140,9 @@ namespace
         }
     }
 
-    GridPos RotateRelPosXZ(GridPos rel, uint8_t extraRot)
+    GridPos RotateTurretRelInBounds(GridPos relPos, BlockSize objSize, BlockSize boundsSize, uint8_t rot)
     {
-        switch (extraRot & 3)
-        {
-            case 1: return { -rel.z, rel.y,  rel.x };
-            case 2: return { -rel.x, rel.y, -rel.z };
-            case 3: return {  rel.z, rel.y, -rel.x };
-            default: return rel;
-        }
+        return RotateBlueprintRelPos(relPos, objSize, boundsSize, rot);
     }
 }
 
@@ -366,9 +360,16 @@ bool TurretManager::LoadConfig(const std::string& filepath)
 }
 const TurretType* TurretManager::GetTurretType(int typeId) const
 {
-auto it = turret_types.find(typeId);
-return (it != turret_types.end()) ? &it->second : nullptr;
+    auto it = turret_types.find(typeId);
+    return (it != turret_types.end()) ? &it->second : nullptr;
 }
+
+unsigned TurretManager::GetItemIdForTurretType(int typeId) const
+{
+    const TurretType* type = GetTurretType(typeId);
+    return (type && type->item_id > 0) ? (unsigned)type->item_id : 0;
+}
+
 const TurretType* TurretManager::GetTurretTypeByItem(int itemId) const
 {
 auto it = item_to_type_id.find(itemId);
@@ -975,13 +976,14 @@ gridShouldScanThisFrame[gid] = false;
 auto gIt = world_grids.find(t.grid_id);
 if (gIt == world_grids.end()) continue;
 BuildGrid& g = gIt->second;
-// Проверка энергии
-if (type->uses_power)
-{
-if (t.net_id > 0 && t.net_id <= g.power_grids.size())
-t.has_power = g.power_grids[t.net_id - 1].powered;
-else
-t.has_power = false;
+        // Проверка энергии
+        if (type->uses_power)
+        {
+            if (t.net_id > 0 && t.net_id < g.power_grids.size())
+                t.has_power = g.power_grids[t.net_id].powered;
+            else
+                t.has_power = false;
+
 if (!t.has_power)
 {
 t.has_active_target = false;
@@ -1403,7 +1405,10 @@ void TurretManager::CopyTurretsInAABB(uint32_t gridId, GridPos minCell, GridPos 
             continue;
 
         TurretBlueprintItem bp;
-        bp.rel_pos = { t.anchor.x - lo.x, t.anchor.y - lo.y, t.anchor.z - lo.z };
+        // Сохраняем исходный якорь t.anchor (как в collect_power_for_blueprint):
+        // bloks.cpp сам приведёт rel_pos к единому minCell всех объектов чертежа
+        bp.rel_pos = t.anchor;
+        bp.bounds_size = { hi.x - lo.x + 1, hi.y - lo.y + 1, hi.z - lo.z + 1 };
         bp.type_id = t.type_id;
         bp.rotation = t.rotation & 3;
         bp.target_mode = t.target_mode;
@@ -1425,6 +1430,18 @@ bool TurretManager::CanPasteTurretBlueprint(uint32_t gridId, GridPos baseAnchor,
     std::vector<std::pair<GridPos, BlockSize>> placedBoxes;
     placedBoxes.reserve(items.size());
 
+    // Вычисляем габарит группы турелей (если bounds_size не был уточнён снаружи)
+    int maxX = 1, maxY = 1, maxZ = 1;
+    for (const auto& bp : items)
+    {
+        const TurretType* tType = GetTurretType(bp.type_id);
+        BlockSize bSz = tType ? tType->get_rotated_size(bp.rotation) : BlockSize{ 1, 1, 1 };
+        maxX = std::max({ maxX, bp.bounds_size.x, bp.rel_pos.x + bSz.x });
+        maxY = std::max({ maxY, bp.bounds_size.y, bp.rel_pos.y + bSz.y });
+        maxZ = std::max({ maxZ, bp.bounds_size.z, bp.rel_pos.z + bSz.z });
+    }
+    BlockSize effectiveBounds = { maxX, maxY, maxZ };
+
     for (const auto& bp : items)
     {
         const TurretType* type = GetTurretType(bp.type_id);
@@ -1432,8 +1449,9 @@ bool TurretManager::CanPasteTurretBlueprint(uint32_t gridId, GridPos baseAnchor,
             return false;
 
         uint8_t finalRot = (bp.rotation + rotation) & 3;
+        BlockSize oldSz = type->get_rotated_size(bp.rotation);
         BlockSize sz = type->get_rotated_size(finalRot);
-        GridPos rotRel = RotateRelPosXZ(bp.rel_pos, rotation);
+        GridPos rotRel = RotateTurretRelInBounds(bp.rel_pos, oldSz, effectiveBounds, rotation);
         GridPos targetAnchor = {
             baseAnchor.x + rotRel.x,
             baseAnchor.y + rotRel.y,
@@ -1468,6 +1486,17 @@ void TurretManager::PasteTurretBlueprint(uint32_t gridId, GridPos baseAnchor, ui
     BuildGrid& g = gIt->second;
     int placedCount = 0;
 
+    int maxX = 1, maxY = 1, maxZ = 1;
+    for (const auto& bp : items)
+    {
+        const TurretType* tType = GetTurretType(bp.type_id);
+        BlockSize bSz = tType ? tType->get_rotated_size(bp.rotation) : BlockSize{ 1, 1, 1 };
+        maxX = std::max({ maxX, bp.bounds_size.x, bp.rel_pos.x + bSz.x });
+        maxY = std::max({ maxY, bp.bounds_size.y, bp.rel_pos.y + bSz.y });
+        maxZ = std::max({ maxZ, bp.bounds_size.z, bp.rel_pos.z + bSz.z });
+    }
+    BlockSize effectiveBounds = { maxX, maxY, maxZ };
+
     for (const auto& bp : items)
     {
         const TurretType* type = GetTurretType(bp.type_id);
@@ -1478,8 +1507,9 @@ void TurretManager::PasteTurretBlueprint(uint32_t gridId, GridPos baseAnchor, ui
             continue;
 
         uint8_t finalRot = (bp.rotation + rotation) & 3;
+        BlockSize oldSz = type->get_rotated_size(bp.rotation);
         BlockSize sz = type->get_rotated_size(finalRot);
-        GridPos rotRel = RotateRelPosXZ(bp.rel_pos, rotation);
+        GridPos rotRel = RotateTurretRelInBounds(bp.rel_pos, oldSz, effectiveBounds, rotation);
         GridPos targetAnchor = {
             baseAnchor.x + rotRel.x,
             baseAnchor.y + rotRel.y,

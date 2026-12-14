@@ -37,12 +37,12 @@ void draw_power_preview(const power_const_data& info, Vector3 aimWorldPos);
 void draw_power_hud_tooltip(const Camera3D& cam);
 
 void collect_drills_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries);
-bool validate_drill_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos);
-void place_drill_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos);
+bool validate_drill_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos);
+void place_drill_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos);
 
 void collect_power_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries);
-bool validate_power_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos);
-void place_power_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos targetPos);
+bool validate_power_blueprint(const BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos);
+void place_power_from_blueprint(BuildGrid& g, const BlueprintItemEntry& entry, GridPos pasteOrigin, uint8_t blueprintRotation, GridPos targetPos);
 
 void RegisterMiningPowerBlueprintHooks();
 void RegisterPowerMiningScienceBlueprintHooks();

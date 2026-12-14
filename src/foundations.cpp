@@ -497,13 +497,12 @@ void dismantle_foundation(GridTarget target, inventori& inv, Vector3 dropPos)
     }
 
     const foundation_const_data* info = fIt->second.get_info();
-    if (info && info->target_id != 0)
+    unsigned returnedItemId = info ? info->target_id : 0;
+    if (returnedItemId != 0)
     {
-        unsigned returnedItemId = info->target_id;
-        unsigned returnedCount = 1;
-        if (!AddItemPreferHotbar(returnedItemId, returnedCount))
+        if (!AddItemPreferHotbar(returnedItemId, 1))
         {
-            slot rem = inv.add(slot(returnedItemId, (uint8_t)returnedCount));
+            slot rem = inv.add(slot(returnedItemId, 1));
             if (rem.id != 0 && rem.predmet > 0) SpawnItemDrop(dropPos, rem);
         }
     }
