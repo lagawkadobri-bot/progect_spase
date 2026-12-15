@@ -380,6 +380,7 @@ void ResetDefaultSettings()
     game_settings.map_render_radius = 3;
     game_settings.mob_simulation_dist = 1200.0f;
     game_settings.enemy_render_dist = 800.0f;
+    game_settings.logistics_detail_dist = 45.0f;
     game_settings.master_volume = 1.0f;
     game_settings.music_volume = 0.7f;
     game_settings.music_delay_min = 10.0f;
@@ -434,6 +435,7 @@ void SaveSettings()
 
     game_settings.master_volume = std::clamp(game_settings.master_volume, 0.0f, 1.0f);
     game_settings.music_volume = std::clamp(game_settings.music_volume, 0.0f, 1.0f);
+    game_settings.logistics_detail_dist = std::clamp(game_settings.logistics_detail_dist, 10.0f, 200.0f);
 
     out << game_settings.lod_3d_dist << " " << game_settings.lod_2d_dist << " "
         << game_settings.max_render_dist << " " << game_settings.chunk_render_radius << "\n";
@@ -441,7 +443,8 @@ void SaveSettings()
         << (game_settings.fullscreen ? 1 : 0) << " " << game_settings.map_render_radius << " "
         << game_settings.mob_simulation_dist << " " << game_settings.enemy_render_dist << " "
         << mMin << " " << mMax << " "
-        << game_settings.master_volume << " " << game_settings.music_volume << "\n";
+        << game_settings.master_volume << " " << game_settings.music_volume << " "
+        << game_settings.logistics_detail_dist << "\n";
 
     for (int i = 0; i < ACT_COUNT; i++)
     {
@@ -487,6 +490,7 @@ void LoadSettings()
     float musMax = 45.0f;
     float mastVol = 1.0f;
     float musVol = 0.7f;
+    float logDist = 45.0f;
     if (lineIss >> fsFlag)
     {
         game_settings.fullscreen = (fsFlag != 0);
@@ -512,6 +516,10 @@ void LoadSettings()
                                 if (lineIss >> musVol)
                                 {
                                     game_settings.music_volume = std::clamp(musVol, 0.0f, 1.0f);
+                                    if (lineIss >> logDist)
+                                    {
+                                        game_settings.logistics_detail_dist = std::clamp(logDist, 10.0f, 200.0f);
+                                    }
                                 }
                             }
                         }
@@ -858,23 +866,23 @@ void DrawSettingsOverlay(bool& isOpen)
     {
         // ВКЛАДКА "ГРАФИКА"
         float prevLod3d = game_settings.lod_3d_dist;
-        DrawSettingsSlider({ px + 35, contentY + 24, pw - 70, 14 }, "Дальность 3D-моделей", game_settings.lod_3d_dist, 100.0f, 10000.0f, 100.0f);
+        DrawSettingsSlider({ px + 35, contentY + 20, pw - 70, 12 }, "Дальность 3D-моделей", game_settings.lod_3d_dist, 100.0f, 10000.0f, 100.0f);
         if (blockMouseActions) game_settings.lod_3d_dist = prevLod3d;
         if (game_settings.lod_2d_dist < game_settings.lod_3d_dist) game_settings.lod_2d_dist = game_settings.lod_3d_dist;
 
         float prevLod2d = game_settings.lod_2d_dist;
-        DrawSettingsSlider({ px + 35, contentY + 84, pw - 70, 14 }, "Порог 2D-моделей", game_settings.lod_2d_dist, 100.0f, 10000.0f, 100.0f);
+        DrawSettingsSlider({ px + 35, contentY + 72, pw - 70, 12 }, "Порог 2D-моделей", game_settings.lod_2d_dist, 100.0f, 10000.0f, 100.0f);
         if (blockMouseActions) game_settings.lod_2d_dist = prevLod2d;
 
         // Ползунок дальности прорисовки в чанках (1 .. 15)
-        Rectangle chBar = { px + 35, contentY + 144, pw - 70, 14 };
+        Rectangle chBar = { px + 35, contentY + 124, pw - 70, 12 };
         int crVal = game_settings.chunk_render_radius;
         int gridSide = (crVal == 1) ? 1 : ((crVal - 1) * 2 + 1);
         const char* chDesc = (crVal == 1)
             ? "Дальность прорисовки (чанков): 1 (только текущий + соседний вблизи)"
             : TextFormat("Дальность прорисовки (чанков): %d (куб %dx%dx%d)", crVal, gridSide, gridSide, gridSide);
 
-        DrawTextRu(chDesc, (int)chBar.x, (int)chBar.y - 22, 18, WHITE);
+        DrawTextRu(chDesc, (int)chBar.x, (int)chBar.y - 21, 17, WHITE);
         DrawRectangleRec(chBar, Color{ 22, 26, 36, 255 });
         DrawRectangleLinesEx(chBar, 1.5f, SKYBLUE);
 
@@ -892,13 +900,13 @@ void DrawSettingsOverlay(bool& isOpen)
         }
 
         // Ползунок радиуса прорисовки чанков 3D-карты (1 .. 25)
-        Rectangle mapBar = { px + 35, contentY + 204, pw - 70, 14 };
+        Rectangle mapBar = { px + 35, contentY + 176, pw - 70, 12 };
         int mrVal = std::clamp(game_settings.map_render_radius, 1, 25);
         game_settings.map_render_radius = mrVal;
         int mapGridSide = (mrVal - 1) * 2 + 1;
         const char* mapDesc = TextFormat("Дальность прорисовки карты (чанков): %d (куб %dx%dx%d)", mrVal, mapGridSide, mapGridSide, mapGridSide);
 
-        DrawTextRu(mapDesc, (int)mapBar.x, (int)mapBar.y - 22, 18, WHITE);
+        DrawTextRu(mapDesc, (int)mapBar.x, (int)mapBar.y - 21, 17, WHITE);
         DrawRectangleRec(mapBar, Color{ 22, 26, 36, 255 });
         DrawRectangleLinesEx(mapBar, 1.5f, SKYBLUE);
 
@@ -916,16 +924,21 @@ void DrawSettingsOverlay(bool& isOpen)
 
         // Ползунок дистанции симуляции мобов (200 .. 4000 м)
         float prevMobSim = game_settings.mob_simulation_dist;
-        DrawSettingsSlider({ px + 35, contentY + 264, pw - 70, 14 }, "Дистанция симуляции мобов", game_settings.mob_simulation_dist, 200.0f, 4000.0f, 50.0f);
+        DrawSettingsSlider({ px + 35, contentY + 228, pw - 70, 12 }, "Дистанция симуляции мобов", game_settings.mob_simulation_dist, 200.0f, 4000.0f, 50.0f);
         if (blockMouseActions) game_settings.mob_simulation_dist = prevMobSim;
 
         // Ползунок дистанции отрисовки мобов (150 .. 4000 м)
         float prevEnemyRend = game_settings.enemy_render_dist;
-        DrawSettingsSlider({ px + 35, contentY + 324, pw - 70, 14 }, "Дистанция отрисовки мобов", game_settings.enemy_render_dist, 150.0f, 4000.0f, 50.0f);
+        DrawSettingsSlider({ px + 35, contentY + 280, pw - 70, 12 }, "Дистанция отрисовки мобов", game_settings.enemy_render_dist, 150.0f, 4000.0f, 50.0f);
         if (blockMouseActions) game_settings.enemy_render_dist = prevEnemyRend;
 
+        // Ползунок детализации конвейеров и манипуляторов (10 .. 200 м)
+        float prevLogDist = game_settings.logistics_detail_dist;
+        DrawSettingsSlider({ px + 35, contentY + 332, pw - 70, 12 }, "Детализация конвейеров и манипуляторов", game_settings.logistics_detail_dist, 10.0f, 200.0f, 5.0f);
+        if (blockMouseActions) game_settings.logistics_detail_dist = prevLogDist;
+
         bool prevFullscreen = game_settings.fullscreen;
-        DrawSettingsCheckbox({ px + 35, contentY + 365, 28, 28 }, "Полноэкранный режим", game_settings.fullscreen);
+        DrawSettingsCheckbox({ px + 35, contentY + 372, 26, 26 }, "Полноэкранный режим", game_settings.fullscreen);
         if (blockMouseActions)
         {
             game_settings.fullscreen = prevFullscreen;

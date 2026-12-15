@@ -1,5 +1,6 @@
 
 #include "structurs.hpp"
+#include "engine_core.hpp"
 #include "buildings.hpp"
 #include "logistics.hpp"
 #include "mining_power.hpp"
@@ -546,6 +547,7 @@ void EnsureGameplayAssetsLoaded()
     *(instancingShader.locs + 10) = GetShaderLocationAttrib(instancingShader, "instanceTransform");
     locCamPos3D = GetShaderLocation(instancingShader, "camPos");
     locCamDir3D = GetShaderLocation(instancingShader, "camDir");
+    g_instancedBatcher.Init(instancingShader, locCamPos3D, locCamDir3D);
 
     farQuadMesh = CreateBillboardQuadMesh();
     farShader2D = LoadShaderFromMemory(vsInstancing2D, fsInstancing);
@@ -2136,6 +2138,7 @@ void InitGame()
     LoadGameFont();
     rlSetClipPlanes(1.0, 150000000.0);
     world_seed = GetRandomValue(1, 99999999);
+    g_jobSystem.Init();
     InitModsSystem();
     mob_manager.Init();
     mob_manager.LoadConfig("mobs.txt");
@@ -2252,6 +2255,8 @@ void DrawMeteorsInstanced(const Camera3D& camera)
 // 5. ОТРИСОВКА 3D-МИРА
 void DrawWorld3D(const gg& player)
 {
+    g_instancedBatcher.BeginFrame();
+
     BeginMode3D(player.data.camera);
 
         DrawBiomeSkybox(player.data.camera);
@@ -2366,6 +2371,7 @@ void DrawWorld3D(const gg& player)
 
         DrawMeteorSparks();
         mob_manager.Draw3D(player.data.camera, game_settings.enemy_render_dist);
+        g_instancedBatcher.Flush(player.data.camera);
 
     EndMode3D();
 }
@@ -2914,6 +2920,8 @@ int main()
 
     // Очистка ресурсов перед выходом
     if (isGeneratingSector && sectorGenFuture.valid()) sectorGenFuture.wait();
+    g_jobSystem.Shutdown();
+    g_instancedBatcher.Shutdown();
     UnloadFoundationsModels();
     UnloadLabsModels();
     UnloadDrillsModels();

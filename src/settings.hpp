@@ -46,6 +46,7 @@ struct GameSettings
     int map_render_radius = 3;
     float mob_simulation_dist = 1200.0f; // Дистанция симуляции мобов (200.0f - 4000.0f м)
     float enemy_render_dist = 800.0f;    // Дистанция отображения врагов (150.0f - 4000.0f м)
+    float logistics_detail_dist = 45.0f; // Дальность отрисовки предметов на конвейерах и движений манипуляторов (10..200 м)
     float master_volume = 1.0f;          // Общая громкость (0.0 .. 1.0)
     float music_volume = 0.7f;           // Громкость фоновой музыки (0.0 .. 1.0)
     float music_delay_min = 10.0f;       // Мин. пауза между треками (сек)
