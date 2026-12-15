@@ -7,10 +7,101 @@ std::vector<PlanetData> world_planets;
 static Model fallbackPlanetSphere = { 0 };
 static Texture2D fallbackGrayTex = { 0 };
 
+static inline bool IsChunkCellSolid(const PlanetMacroChunk& mc, size_t cIdx, int layer)
+{
+    if (cIdx >= mc.cells.size()) return false;
+    const PlanetTriFace& cell = mc.cells[cIdx];
+    int surf = cell.surface_layer;
+    if (layer < 0 || layer > surf) return false;
+
+    // Если чанк ни разу не копали — буферы RLE не выделены, вся порода целая
+    if (!mc.has_modifications || cIdx >= mc.min_dug_layers.size()) return true;
+
+    int minDug = mc.min_dug_layers[cIdx];
+    if (minDug < 0 || layer < minDug) return true; // Ниже максимальной глубины раскопок всегда сплошная порода
+
+    const auto& runs = mc.rle_columns[cIdx];
+    int curLayer = minDug;
+    for (size_t i = 0; i < runs.size(); i++)
+    {
+        int nextLayer = curLayer + (int)runs[i].count;
+        if (layer < nextLayer)
+        {
+            return runs[i].state != 0;
+        }
+        curLayer = nextLayer;
+    }
+    return true;
+}
+
 static inline bool IsCellSolid(const PlanetData& pd, uint32_t globalTriId, int layer, int surfLayer)
 {
-    if (layer < 0 || layer > surfLayer) return false;
-    return pd.removed_cells.find({ globalTriId, (uint16_t)layer }) == pd.removed_cells.end();
+    (void)surfLayer;
+    uint32_t mIdx = globalTriId / 100000;
+    uint32_t cIdx = globalTriId % 100000;
+    if (mIdx >= pd.macro_chunks.size()) return false;
+    return IsChunkCellSolid(pd.macro_chunks[mIdx], (size_t)cIdx, layer);
+}
+
+// Лениво выделяет RLE-структуры только при первом разрушении блока в макро-чанке и пересжимает колонку до глубины копания
+static void RemoveChunkCellRle(PlanetMacroChunk& mc, size_t cIdx, int removedLayer)
+{
+    if (cIdx >= mc.cells.size()) return;
+    int surf = mc.cells[cIdx].surface_layer;
+    if (removedLayer < 0 || removedLayer > surf) return;
+
+    if (!mc.has_modifications)
+    {
+        mc.has_modifications = true;
+        mc.min_dug_layers.assign(mc.cells.size(), -1);
+        mc.rle_columns.resize(mc.cells.size());
+    }
+
+    int oldMinDug = mc.min_dug_layers[cIdx];
+    int newMinDug = (oldMinDug < 0) ? removedLayer : std::min(oldMinDug, removedLayer);
+    int span = surf - newMinDug + 1;
+
+    // Разворачиваем только затронутый отрезок [newMinDug .. surf] во временный байтовый срез
+    std::vector<uint8_t> tempStates((size_t)span, 1);
+    if (oldMinDug >= 0 && !mc.rle_columns[cIdx].empty())
+    {
+        int curL = oldMinDug;
+        for (const auto& run : mc.rle_columns[cIdx])
+        {
+            for (uint16_t k = 0; k < run.count; k++)
+            {
+                int l = curL + (int)k;
+                if (l >= newMinDug && l <= surf)
+                {
+                    tempStates[(size_t)(l - newMinDug)] = run.state;
+                }
+            }
+            curL += (int)run.count;
+        }
+    }
+
+    tempStates[(size_t)(removedLayer - newMinDug)] = 0;
+
+    // Упаковываем обратно в RLE-сегменты (подряд идущие одинаковые состояния)
+    auto& outRuns = mc.rle_columns[cIdx];
+    outRuns.clear();
+    uint8_t curState = tempStates[0];
+    uint16_t curCount = 1;
+    for (size_t i = 1; i < tempStates.size(); i++)
+    {
+        if (tempStates[i] == curState && curCount < 0xFFFF)
+        {
+            curCount++;
+        }
+        else
+        {
+            outRuns.push_back({ curCount, curState });
+            curState = tempStates[i];
+            curCount = 1;
+        }
+    }
+    outRuns.push_back({ curCount, curState });
+    mc.min_dug_layers[cIdx] = newMinDug;
 }
 
 static inline void SetLayerExposed(PlanetTriFace& cell, int layer, bool exposed)
@@ -506,6 +597,10 @@ static void RequestPlanetAssetsAsync(int planetIdx)
     }).detach();
 }
 
+static void BuildPlanetIcosphere(PlanetData& pd);
+static void BuildPlanetOres(PlanetData& pd);
+static void RebuildMacroChunkTransformsWorker(PlanetData& pd, size_t mIdx);
+
 void UpdatePlanetsStreaming(const Vector3& playerPos)
 {
     EnsurePlanetFallbacks();
@@ -519,7 +614,15 @@ void UpdatePlanetsStreaming(const Vector3& playerPos)
             {
                 PlanetData& pd = world_planets[p.planet_idx];
 
-                                if (pd.mid_3d_path != "none" && std::filesystem::exists(pd.mid_3d_path))
+                if (p.far_img.data != nullptr)
+                {
+                    pd.far_2d_tex = LoadTextureFromImage(p.far_img);
+                    pd.map_avg_color = p.avg_color;
+                    UnloadImage(p.far_img);
+                    p.far_img = { 0 };
+                }
+
+                if (pd.mid_3d_path != "none" && std::filesystem::exists(pd.mid_3d_path))
                 {
                     pd.mid_3d_model = LoadModel(pd.mid_3d_path.c_str());
                 }
@@ -548,13 +651,86 @@ void UpdatePlanetsStreaming(const Vector3& playerPos)
         ready_planet_assets.clear();
     }
 
-    // 2. Запрашиваем подгрузку ресурсов для планет заранее (до зоны 3D-модели gravity_radius * 2)
+    // 2. Запрашиваем подгрузку ассетов и фоновую генерацию геометрии/руд в g_jobSystem
     for (int i = 0; i < (int)world_planets.size(); i++)
     {
-        float dist = Vector3Distance(playerPos, world_planets[i].center);
-        if (dist <= world_planets[i].gravity_radius * 3.0f + 5000.0f)
+        PlanetData& pd = world_planets[i];
+        float dist = Vector3Distance(playerPos, pd.center);
+        if (dist <= pd.gravity_radius * 3.0f + 5000.0f)
         {
             RequestPlanetAssetsAsync(i);
+        }
+
+        // Фоновая генерация икосферы и рудных жил при приближении к зоне влияния планеты
+        float genTriggerDist = pd.gravity_radius + std::max(1200.0f, pd.sea_level_radius * 0.25f);
+        if (dist <= genTriggerDist)
+        {
+            bool needStartGen = false;
+            bool isBuilt = false;
+            {
+                std::lock_guard<std::mutex> lock(*pd.data_mutex);
+                isBuilt = pd.surface_built;
+                if (!pd.surface_built && !pd.surface_building)
+                {
+                    pd.surface_building = true;
+                    needStartGen = true;
+                }
+            }
+
+            if (needStartGen)
+            {
+                auto genJob = [&pd]() {
+                    BuildPlanetIcosphere(pd);
+                    BuildPlanetOres(pd);
+                    for (size_t m = 0; m < pd.macro_chunks.size(); m++)
+                    {
+                        RebuildMacroChunkTransformsWorker(pd, m);
+                    }
+                    std::lock_guard<std::mutex> lock(*pd.data_mutex);
+                    pd.surface_built = true;
+                    pd.surface_building = false;
+                };
+
+                if (g_jobSystem.IsInitialized())
+                {
+                    g_jobSystem.Enqueue([genJob](size_t) { genJob(); });
+                }
+                else
+                {
+                    genJob();
+                }
+            }
+            else if (isBuilt)
+            {
+                // Фоновая пересборка только тех макро-чанков, в которых изменились блоки (dirty == true)
+                for (size_t m = 0; m < pd.macro_chunks.size(); m++)
+                {
+                    PlanetMacroChunk& mc = pd.macro_chunks[m];
+                    bool needRebuild = false;
+                    {
+                        std::lock_guard<std::mutex> lock(*mc.transforms_mutex);
+                        if (mc.dirty && !mc.rebuilding)
+                        {
+                            mc.rebuilding = true;
+                            needRebuild = true;
+                        }
+                    }
+
+                    if (needRebuild)
+                    {
+                        if (g_jobSystem.IsInitialized())
+                        {
+                            g_jobSystem.Enqueue([&pd, m](size_t) {
+                                RebuildMacroChunkTransformsWorker(pd, m);
+                            });
+                        }
+                        else
+                        {
+                            RebuildMacroChunkTransformsWorker(pd, m);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -667,7 +843,6 @@ static int ComputePlanetSurfaceLayerAtDir(const PlanetData& pd, Vector3 dir)
 static void BuildPlanetIcosphere(PlanetData& pd)
 {
     if (pd.surface_built) return;
-    pd.surface_built = true;
     pd.macro_chunks.clear();
 
     const float t = (1.0f + std::sqrt(5.0f)) * 0.5f;
@@ -823,6 +998,24 @@ static void BuildPlanetIcosphere(PlanetData& pd)
             pd.macro_chunks[m].cells[c].surface_layer = smoothedHeights[m][c];
         }
     }
+    for (auto& kv : pd.pending_rle_mods)
+    {
+        uint32_t mIdx = kv.first / 100000;
+        uint32_t cIdx = kv.first % 100000;
+        if (mIdx < pd.macro_chunks.size() && cIdx < pd.macro_chunks[mIdx].cells.size())
+        {
+            PlanetMacroChunk& mc = pd.macro_chunks[mIdx];
+            if (!mc.has_modifications)
+            {
+                mc.has_modifications = true;
+                mc.min_dug_layers.assign(mc.cells.size(), -1);
+                mc.rle_columns.resize(mc.cells.size());
+            }
+            mc.min_dug_layers[cIdx] = kv.second.first;
+            mc.rle_columns[cIdx] = std::move(kv.second.second);
+        }
+    }
+    pd.pending_rle_mods.clear();
 
     // Первичная расстановка флагов exposed_layers для ВСЕХ дышащих слоёв (верхняя крышка + все открытые боковые обрывы)
     for (size_t m = 0; m < pd.macro_chunks.size(); m++)
@@ -946,10 +1139,10 @@ static int ResolvePlanetCellLayerSlot(const PlanetData& pd, const PlanetTriFace&
     return 2;
 }
 
-static void RebuildMacroChunkTransforms(PlanetData& pd, size_t mIdx)
+static void RebuildMacroChunkTransformsWorker(PlanetData& pd, size_t mIdx)
 {
     PlanetMacroChunk& mc = pd.macro_chunks[mIdx];
-    for (int k = 0; k < 5; k++) mc.layer_transforms[k].clear();
+    for (int k = 0; k < 5; k++) mc.back_transforms[k].clear();
 
     for (size_t c = 0; c < mc.cells.size(); c++)
     {
@@ -962,10 +1155,20 @@ static void RebuildMacroChunkTransforms(PlanetData& pd, size_t mIdx)
             if (cell.exposed_layers[l] == 0) continue;
 
             int slotIdx = ResolvePlanetCellLayerSlot(pd, cell, l, surf);
-            mc.layer_transforms[slotIdx].push_back(MakePlanetCellMatrix(pd, cell, l));
+            mc.back_transforms[slotIdx].push_back(MakePlanetCellMatrix(pd, cell, l));
         }
     }
-    mc.dirty = false;
+
+    // Короткий swap буферов для потокобезопасной передачи данных в рендер
+    {
+        std::lock_guard<std::mutex> lock(*mc.transforms_mutex);
+        for (int k = 0; k < 5; k++)
+        {
+            mc.front_transforms[k].swap(mc.back_transforms[k]);
+        }
+        mc.dirty = false;
+        mc.rebuilding = false;
+    }
 }
 
 static uint32_t PlanetHashU32(int x, int y, int z, int seed)
@@ -978,7 +1181,6 @@ static uint32_t PlanetHashU32(int x, int y, int z, int seed)
 static void BuildPlanetOres(PlanetData& pd)
 {
     if (pd.ores_built) return;
-    pd.ores_built = true;
     pd.spawned_ores.clear();
 
     if (pd.planet_ore_ids.empty()) return;
@@ -1133,16 +1335,20 @@ void DrawPlanetsFarAndMid(const Camera3D& cam)
                 DrawModel(fallbackPlanetSphere, pd.center, pd.sea_level_radius, GRAY);
             }
         }
-        // Уровень 3 (Детальный: внутри зоны влияния + ~200м): ядро бедрока + 5 слоёв породы + рудные жилы
+        // Уровень 3 (Детальный: внутри зоны влияния + ~200м): только чтение готовых буферов без генерации в главном потоке
         else
         {
-            BuildPlanetIcosphere(pd);
-            BuildPlanetOres(pd);
-
             if (fallbackPlanetSphere.meshCount > 0)
             {
                 DrawModel(fallbackPlanetSphere, pd.center, pd.bedrock_radius, DARKGRAY);
             }
+
+            bool isBuilt = false;
+            {
+                std::lock_guard<std::mutex> lock(*pd.data_mutex);
+                isBuilt = pd.surface_built;
+            }
+            if (!isBuilt) continue;
 
             Vector3 playerDir = (dist > 0.001f) ? Vector3Scale(Vector3Subtract(cam.position, pd.center), 1.0f / dist) : Vector3{ 0.0f, 1.0f, 0.0f };
             float ratio = Clamp(pd.bedrock_radius / std::max(pd.bedrock_radius, dist), 0.0f, 1.0f);
@@ -1177,7 +1383,7 @@ void DrawPlanetsFarAndMid(const Camera3D& cam)
                 if (locDir != -1) SetShaderValue(instancingShader, locDir, &camForward, SHADER_UNIFORM_VEC3);
             }
 
-            float effectiveRenderDist = (float)game_settings.chunk_render_radius * CHUNK_SIZE_METERS;
+            float effectiveRenderDist = std::min((float)game_settings.chunk_render_radius * CHUNK_SIZE_METERS, 1500.0f);
 
             for (size_t m = 0; m < pd.macro_chunks.size(); m++)
             {
@@ -1209,13 +1415,12 @@ void DrawPlanetsFarAndMid(const Camera3D& cam)
                     if (viewAngle > halfFovRad + angularSize) continue;
                 }
 
-                if (mc.dirty) RebuildMacroChunkTransforms(pd, m);
-
+                std::lock_guard<std::mutex> lock(*mc.transforms_mutex);
                 for (int k = 0; k < 5; k++)
                 {
-                    if (!mc.layer_transforms[k].empty())
+                    if (!mc.front_transforms[k].empty())
                     {
-                        DrawMeshInstanced(*activeBlockModel.meshes, layerMats[k], mc.layer_transforms[k].data(), (int)mc.layer_transforms[k].size());
+                        DrawMeshInstanced(*activeBlockModel.meshes, layerMats[k], mc.front_transforms[k].data(), (int)mc.front_transforms[k].size());
                     }
                 }
             }
@@ -1261,8 +1466,14 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
         float dist = Vector3Length(rel);
         if (dist > pd.gravity_radius) continue;
 
-        BuildPlanetIcosphere(pd);
-        BuildPlanetOres(pd);
+        bool isSurfaceReady = false;
+        bool areOresReady = false;
+        {
+            std::lock_guard<std::mutex> lock(*pd.data_mutex);
+            isSurfaceReady = pd.surface_built;
+            areOresReady = pd.ores_built;
+        }
+
         Vector3 radialDir = (dist > 0.001f) ? Vector3Scale(rel, 1.0f / dist) : Vector3{ 0.0f, 1.0f, 0.0f };
 
         bool bounced = false;
@@ -1322,7 +1533,27 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
             }
         };
 
+        // Фоллбэк: пока воксельная икосфера генерируется в фоне, мягко удерживаем игрока на базовой сфере планеты
+        if (!isSurfaceReady)
+        {
+            float fallbackSphereR = pd.sea_level_radius + playerRadius;
+            if (dist < fallbackSphereR)
+            {
+                float impactSpeed = Vector3Length(playerVel);
+                Vector3 hitPt = Vector3Add(pd.center, Vector3Scale(radialDir, pd.sea_level_radius));
+                Texture2D surfTex = fallbackGrayTex;
+                Color surfTint = WHITE;
+                const PlanetBlockType* topBt = GetPlanetBlockTypeById(pd.layer_block_ids[0]);
+                if (topBt && topBt->tex.id != 0) surfTex = topBt->tex;
+
+                playerPos = Vector3Add(pd.center, Vector3Scale(radialDir, fallbackSphereR + 0.05f));
+                applyImpactAndBounce(radialDir, impactSpeed, hitPt, surfTex, surfTint);
+            }
+            continue;
+        }
+
         // 0. Коллизия с рудными жилами планеты (и спавн осколков руды при ударе >= 1.5 м/с)
+        if (areOresReady)
         for (size_t o = 0; o < pd.spawned_ores.size(); o++)
         {
             const PlanetOreNode& ore = pd.spawned_ores[o];
@@ -1550,7 +1781,10 @@ static bool RaycastPlanetSurface(const Camera3D& cam, float maxDist, int& outPla
     if (pIdx < 0) return false;
 
     PlanetData& pd = world_planets[pIdx];
-    BuildPlanetIcosphere(pd);
+    {
+        std::lock_guard<std::mutex> lock(*pd.data_mutex);
+        if (!pd.surface_built) return false;
+    }
 
     Vector3 rayDir = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
     Ray ray = { cam.position, rayDir };
@@ -1733,14 +1967,21 @@ bool TryMinePlanetBlock(const Camera3D& cam, data_gg& pData, inventori& inv)
     }
 
     PlanetData& pd = world_planets[pIdx];
-    BuildPlanetIcosphere(pd);
-    BuildPlanetOres(pd);
+    bool isSurfaceReady = false;
+    bool areOresReady = false;
+    {
+        std::lock_guard<std::mutex> lock(*pd.data_mutex);
+        isSurfaceReady = pd.surface_built;
+        areOresReady = pd.ores_built;
+    }
+    if (!isSurfaceReady) return false;
 
     Vector3 rayDir = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
 
     // 1. Сначала проверяем наведение на рудную сферу планеты (в радиусе 100м)
     int hitOreIdx = -1;
     float bestOreDist = 100.0f;
+    if (areOresReady)
     for (size_t o = 0; o < pd.spawned_ores.size(); o++)
     {
         const PlanetOreNode& node = pd.spawned_ores[o];
@@ -1871,7 +2112,7 @@ bool TryMinePlanetBlock(const Camera3D& cam, data_gg& pData, inventori& inv)
 
         if (nextProg >= maxHp)
         {
-            pd.removed_cells.insert(hitCell);
+            RemoveChunkCellRle(pd.macro_chunks[mIdx], (size_t)localIdx, layer);
             OnPlanetCellRemoved(pd, mIdx, (int)localIdx, layer);
 
             if (blkType && blkType->drop_item_id != 0 && blkType->drop_count > 0)
@@ -2088,4 +2329,91 @@ bool GetPlanetSurfaceDistanceBelow(int planetIdx, Vector3 worldPoint, float maxD
 
     outDropDist = std::max(0.0f, dropDist);
     return true;
+}
+void SavePlanetTerrainMods(const PlanetData& pd, std::ostream& out)
+{
+    uint32_t colCount = (uint32_t)pd.pending_rle_mods.size();
+    for (size_t m = 0; m < pd.macro_chunks.size(); m++)
+    {
+        const PlanetMacroChunk& mc = pd.macro_chunks[m];
+        if (!mc.has_modifications) continue;
+        for (size_t c = 0; c < mc.min_dug_layers.size(); c++)
+        {
+            if (mc.min_dug_layers[c] >= 0) colCount++;
+        }
+    }
+
+    out.write(reinterpret_cast<const char*>(&colCount), sizeof(colCount));
+
+    auto writeEntry = [&](uint32_t gid, int minDug, const std::vector<PlanetColumnRleRun>& runs) {
+        uint16_t runCnt = (uint16_t)runs.size();
+        out.write(reinterpret_cast<const char*>(&gid), sizeof(gid));
+        out.write(reinterpret_cast<const char*>(&minDug), sizeof(minDug));
+        out.write(reinterpret_cast<const char*>(&runCnt), sizeof(runCnt));
+        if (runCnt > 0)
+        {
+            out.write(reinterpret_cast<const char*>(runs.data()), runCnt * sizeof(PlanetColumnRleRun));
+        }
+    };
+
+    for (const auto& kv : pd.pending_rle_mods)
+    {
+        writeEntry(kv.first, kv.second.first, kv.second.second);
+    }
+
+    for (size_t m = 0; m < pd.macro_chunks.size(); m++)
+    {
+        const PlanetMacroChunk& mc = pd.macro_chunks[m];
+        if (!mc.has_modifications) continue;
+        for (size_t c = 0; c < mc.min_dug_layers.size(); c++)
+        {
+            if (mc.min_dug_layers[c] >= 0)
+            {
+                writeEntry((uint32_t)(m * 100000 + c), mc.min_dug_layers[c], mc.rle_columns[c]);
+            }
+        }
+    }
+}
+
+void LoadPlanetTerrainMods(PlanetData& pd, std::istream& in)
+{
+    pd.pending_rle_mods.clear();
+    uint32_t colCount = 0;
+    if (!in.read(reinterpret_cast<char*>(&colCount), sizeof(colCount))) return;
+
+    for (uint32_t i = 0; i < colCount; i++)
+    {
+        uint32_t gid = 0;
+        int minDug = -1;
+        uint16_t runCnt = 0;
+        in.read(reinterpret_cast<char*>(&gid), sizeof(gid));
+        in.read(reinterpret_cast<char*>(&minDug), sizeof(minDug));
+        in.read(reinterpret_cast<char*>(&runCnt), sizeof(runCnt));
+
+        std::vector<PlanetColumnRleRun> runs(runCnt);
+        if (runCnt > 0)
+        {
+            in.read(reinterpret_cast<char*>(runs.data()), runCnt * sizeof(PlanetColumnRleRun));
+        }
+
+        uint32_t mIdx = gid / 100000;
+        uint32_t cIdx = gid % 100000;
+        if (pd.surface_built && mIdx < pd.macro_chunks.size() && cIdx < pd.macro_chunks[mIdx].cells.size())
+        {
+            PlanetMacroChunk& mc = pd.macro_chunks[mIdx];
+            if (!mc.has_modifications)
+            {
+                mc.has_modifications = true;
+                mc.min_dug_layers.assign(mc.cells.size(), -1);
+                mc.rle_columns.resize(mc.cells.size());
+            }
+            mc.min_dug_layers[cIdx] = minDug;
+            mc.rle_columns[cIdx] = std::move(runs);
+            mc.dirty = true;
+        }
+        else
+        {
+            pd.pending_rle_mods[gid] = { minDug, std::move(runs) };
+        }
+    }
 }

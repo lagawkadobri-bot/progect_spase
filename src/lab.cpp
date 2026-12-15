@@ -1,5 +1,6 @@
 #include "structurs.hpp"
 #include "player.hpp"
+#include "engine_core.hpp"
 #include <sstream>
 
 std::vector<ScienceRule> science_rules;
@@ -89,12 +90,23 @@ void LoadScienceData()
     file.close();
 }
 
+namespace
+{
+    struct LabModelNormCache
+    {
+        Matrix offsetScale = MatrixIdentity();
+        bool valid = false;
+    };
+
+    std::vector<LabModelNormCache> lab_model_norm_cache;
+}
+
 void LoadLabsData()
 {
     RegisterMiningPowerBlueprintHooks();
     UnloadLabsModels();
     lab_types.clear();
-
+    lab_model_norm_cache.clear();
 
     std::ifstream file = OpenModConfig("labs.txt");
     if (!file.is_open()) return;
@@ -130,6 +142,7 @@ void LoadLabsData()
         info.allow_inserter = (allow_ins != 0);
         info.power_usage = pwr_use;
 
+        LabModelNormCache normEntry;
         if (model_path != "none" && std::filesystem::exists(model_path))
         {
             if (cache.count(model_path))
@@ -142,9 +155,26 @@ void LoadLabsData()
                 cache[model_path] = m;
                 info.model = m;
             }
+
+            if (info.model != nullptr && info.model->meshCount > 0)
+            {
+                BlockSize baseSz = info.get_size();
+                BoundingBox box = GetModelBoundingBox(*info.model);
+                Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
+                Vector3 meshSize = Vector3Subtract(box.max, box.min);
+                float scaleX = (meshSize.x > 0.001f) ? ((baseSz.x * 10.0f) / meshSize.x) : 1.0f;
+                float scaleY = (meshSize.y > 0.001f) ? ((baseSz.y * 10.0f) / meshSize.y) : 1.0f;
+                float scaleZ = (meshSize.z > 0.001f) ? ((baseSz.z * 10.0f) / meshSize.z) : 1.0f;
+
+                Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
+                Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
+                normEntry.offsetScale = MatrixMultiply(matOffset, matScale);
+                normEntry.valid = true;
+            }
         }
 
         lab_types.push_back(info);
+        lab_model_norm_cache.push_back(normEntry);
     }
     file.close();
 }
@@ -260,65 +290,93 @@ static const ScienceRule* find_unlocked_science_rule(unsigned itemId)
     return nullptr;
 }
 
+namespace
+{
+    struct LabScienceEvent
+    {
+        unsigned sci_id = 0;
+        unsigned sci_amount = 0;
+    };
+
+    ThreadScratchPool<LabScienceEvent> g_labScienceEvents;
+}
+
+void SimulateSingleGridLabs(BuildGrid& g, float dt, size_t workerId)
+{
+    if (g.science_labs.empty()) return;
+
+    size_t slotId = (workerId == SIZE_MAX) ? 0 : workerId;
+    auto& evBuf = g_labScienceEvents.Get(slotId);
+
+    for (auto& pair : g.science_labs)
+    {
+        lab_node& lab = pair.second;
+        const lab_const_data* info = lab.get_info();
+        if (!info) continue;
+
+        if (info->power_usage < 0 && !lab.has_power) continue;
+
+        if (lab.in_slot.id == 0 || lab.in_slot.predmet == 0)
+        {
+            lab.in_slot = { 0, 0 };
+            lab.is_researching = false;
+            lab.timer = 0.0f;
+            continue;
+        }
+
+        const ScienceRule* rule = find_unlocked_science_rule((unsigned)lab.in_slot.id);
+        if (rule == nullptr)
+        {
+            lab.is_researching = false;
+            lab.timer = 0.0f;
+            continue;
+        }
+
+        if (!active_tech_needs_science(rule->out_sci_id) || (unsigned)lab.in_slot.predmet < rule->in_count)
+        {
+            lab.is_researching = false;
+            lab.timer = 0.0f;
+            continue;
+        }
+
+        if (!lab.is_researching)
+        {
+            lab.is_researching = true;
+            lab.timer = rule->time_sec;
+        }
+
+        float speedMult = (info->speed > 0) ? ((float)info->speed / 4.0f) : 1.0f;
+        lab.timer -= dt * speedMult;
+
+        if (lab.timer <= 0.0f)
+        {
+            lab.in_slot.predmet -= (uint8_t)rule->in_count;
+            if (lab.in_slot.predmet == 0) lab.in_slot.id = 0;
+
+            evBuf.push_back({ rule->out_sci_id, rule->out_sci_count });
+
+            lab.is_researching = false;
+            lab.timer = 0.0f;
+        }
+    }
+}
+
+void FlushLabScienceEvents()
+{
+    g_labScienceEvents.ForEachCollected([](const LabScienceEvent& ev) {
+        add_science_to_active_tech(ev.sci_id, ev.sci_amount);
+    });
+    g_labScienceEvents.ClearAllKeepCapacity();
+}
+
 void tick_all_labs()
 {
     float dt = GetFrameTime();
-
     for (auto& gPair : world_grids)
     {
-        BuildGrid& g = gPair.second;
-        for (auto& pair : g.science_labs)
-        {
-            lab_node& lab = pair.second;
-            const lab_const_data* info = lab.get_info();
-            if (!info) continue;
-
-            if (info->power_usage < 0 && !lab.has_power) continue;
-
-            if (lab.in_slot.id == 0 || lab.in_slot.predmet == 0)
-            {
-                lab.in_slot = { 0, 0 };
-                lab.is_researching = false;
-                lab.timer = 0.0f;
-                continue;
-            }
-
-            const ScienceRule* rule = find_unlocked_science_rule((unsigned)lab.in_slot.id);
-            if (rule == nullptr)
-            {
-                lab.is_researching = false;
-                lab.timer = 0.0f;
-                continue;
-            }
-
-            if (!active_tech_needs_science(rule->out_sci_id) || (unsigned)lab.in_slot.predmet < rule->in_count)
-            {
-                lab.is_researching = false;
-                lab.timer = 0.0f;
-                continue;
-            }
-
-            if (!lab.is_researching)
-            {
-                lab.is_researching = true;
-                lab.timer = rule->time_sec;
-            }
-
-            float speedMult = (info->speed > 0) ? ((float)info->speed / 4.0f) : 1.0f;
-            lab.timer -= dt * speedMult;
-
-            if (lab.timer <= 0.0f)
-            {
-                lab.in_slot.predmet -= (uint8_t)rule->in_count;
-                if (lab.in_slot.predmet == 0) lab.in_slot.id = 0;
-
-                add_science_to_active_tech(rule->out_sci_id, rule->out_sci_count);
-
-                lab.is_researching = false;
-                lab.timer = 0.0f;
-            }
-        }
+        SimulateSingleGridLabs(gPair.second, dt, SIZE_MAX);
     }
+    FlushLabScienceEvents();
 }
 
 bool raycast_lab(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist)
@@ -581,58 +639,74 @@ if (lab.in_slot.predmet == 0) lab.in_slot.id = 0;
 }
 }
 }
-void draw_all_labs()
+void draw_all_labs(const Camera3D* cam)
 {
-for (const auto& gPair : world_grids)
-{
-const BuildGrid& g = gPair.second;
-Vector3 axis; float angle;
-QuaternionToAxisAngle(g.rotation, &axis, &angle);
-for (const auto& pair : g.science_labs)
-{
-const lab_node& lab = pair.second;
-const lab_const_data* info = lab.get_info();
-uint8_t rot = lab.rotation & 0x03;
-BlockSize baseSz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
-BlockSize sz = ((rot % 2) == 1) ? BlockSize{ baseSz.z, baseSz.y, baseSz.x } : baseSz;
-Vector3 localCenter = {
-(pair.first.x + (sz.x - 1) * 0.5f) * 10.0f,
-(pair.first.y + (sz.y - 1) * 0.5f) * 10.0f,
-(pair.first.z + (sz.z - 1) * 0.5f) * 10.0f
-};
-Vector3 worldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
-float worldW = sz.x * 10.0f;
-float worldH = sz.y * 10.0f;
-float worldD = sz.z * 10.0f;
-if (info && info->model != nullptr && info->model->meshCount > 0)
-{
-BoundingBox box = GetModelBoundingBox(*info->model);
-Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
-Vector3 meshSize = Vector3Subtract(box.max, box.min);
-float scaleX = (meshSize.x > 0.001f) ? ((baseSz.x * 10.0f) / meshSize.x) : 1.0f;
-float scaleY = (meshSize.y > 0.001f) ? ((baseSz.y * 10.0f) / meshSize.y) : 1.0f;
-float scaleZ = (meshSize.z > 0.001f) ? ((baseSz.z * 10.0f) / meshSize.z) : 1.0f;
-Quaternion qLocalRot = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, -(float)rot * 90.0f * DEG2RAD);
-Quaternion qFinalRot = QuaternionMultiply(g.rotation, qLocalRot);
-Model m = *info->model;
-Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
-Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
-Matrix matRot = QuaternionToMatrix(qFinalRot);
-Matrix matPos = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
-m.transform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matOffset, matScale), matRot), matPos);
-DrawModel(m, { 0.0f, 0.0f, 0.0f }, 1.0f, WHITE);
-}
-else
-{
-rlPushMatrix();
-rlTranslatef(worldCenter.x, worldCenter.y, worldCenter.z);
-rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
-DrawCube({ 0, 0, 0 }, worldW - 0.5f, worldH - 0.5f, worldD - 0.5f, lab.is_researching ? PURPLE : DARKBLUE);
-DrawCubeWires({ 0, 0, 0 }, worldW, worldH, worldD, SKYBLUE);
-rlPopMatrix();
-}
-}
-}
+    for (const auto& gPair : world_grids)
+    {
+        const BuildGrid& g = gPair.second;
+        Vector3 axis; float angle;
+        QuaternionToAxisAngle(g.rotation, &axis, &angle);
+
+        for (const auto& pair : g.science_labs)
+        {
+            const lab_node& lab = pair.second;
+            const lab_const_data* info = lab.get_info();
+            uint8_t rot = lab.rotation & 0x03;
+            BlockSize baseSz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
+            BlockSize sz = ((rot % 2) == 1) ? BlockSize{ baseSz.z, baseSz.y, baseSz.x } : baseSz;
+
+            Vector3 localCenter = {
+                (pair.first.x + (sz.x - 1) * 0.5f) * 10.0f,
+                (pair.first.y + (sz.y - 1) * 0.5f) * 10.0f,
+                (pair.first.z + (sz.z - 1) * 0.5f) * 10.0f
+            };
+            Vector3 worldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
+            float worldW = sz.x * 10.0f;
+            float worldH = sz.y * 10.0f;
+            float worldD = sz.z * 10.0f;
+            float boundingRadius = std::sqrt(worldW * worldW + worldH * worldH + worldD * worldD) * 0.5f;
+
+            if (info && info->model != nullptr && info->model->meshCount > 0)
+            {
+                if (cam != nullptr && !IsSphereInFrustum(*cam, worldCenter, boundingRadius)) continue;
+
+                Matrix matOffsetScale = MatrixIdentity();
+                if (lab_model_norm_cache.size() > lab.type_id && lab_model_norm_cache[lab.type_id].valid)
+                {
+                    matOffsetScale = lab_model_norm_cache[lab.type_id].offsetScale;
+                }
+                else
+                {
+                    BoundingBox box = GetModelBoundingBox(*info->model);
+                    Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
+                    Vector3 meshSize = Vector3Subtract(box.max, box.min);
+                    float scaleX = (meshSize.x > 0.001f) ? ((baseSz.x * 10.0f) / meshSize.x) : 1.0f;
+                    float scaleY = (meshSize.y > 0.001f) ? ((baseSz.y * 10.0f) / meshSize.y) : 1.0f;
+                    float scaleZ = (meshSize.z > 0.001f) ? ((baseSz.z * 10.0f) / meshSize.z) : 1.0f;
+                    matOffsetScale = MatrixMultiply(MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z),
+                                                    MatrixScale(scaleX, scaleY, scaleZ));
+                }
+
+                Quaternion qLocalRot = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, -(float)rot * 90.0f * DEG2RAD);
+                Quaternion qFinalRot = QuaternionMultiply(g.rotation, qLocalRot);
+
+                Matrix matRot = QuaternionToMatrix(qFinalRot);
+                Matrix matPos = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
+                Matrix transform = MatrixMultiply(MatrixMultiply(matOffsetScale, matRot), matPos);
+
+                g_instancedBatcher.SubmitPreCulled(info->model, transform);
+            }
+            else if (cam == nullptr || IsSphereInFrustum(*cam, worldCenter, boundingRadius))
+            {
+                rlPushMatrix();
+                rlTranslatef(worldCenter.x, worldCenter.y, worldCenter.z);
+                rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
+                DrawCube({ 0, 0, 0 }, worldW - 0.5f, worldH - 0.5f, worldD - 0.5f, lab.is_researching ? PURPLE : DARKBLUE);
+                DrawCubeWires({ 0, 0, 0 }, worldW, worldH, worldD, SKYBLUE);
+                rlPopMatrix();
+            }
+        }
+    }
 }
 
 void collect_labs_for_blueprint(const BuildGrid& g, GridPos boxMin, GridPos boxMax, std::vector<BlueprintItemEntry>& outEntries)

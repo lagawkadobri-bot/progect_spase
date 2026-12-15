@@ -1,4 +1,5 @@
 #include "turrets.hpp"
+#include "engine_core.hpp"
 #include "logistics.hpp"
 #include "mining_power.hpp"
 #include "player.hpp"
@@ -1088,11 +1089,17 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
         if (Vector3DistanceSqr(cam.position, baseCenter) > limitSq)
             continue;
 
-        Color tint = (t.hit_flash_timer > 0.0f) ? RED : WHITE;
-        Quaternion baseRot = GetTurretBaseRotation(g, t.rotation);
         BlockSize sz = type->get_rotated_size(t.rotation);
+        float boundRadius = std::sqrt((float)(sz.x * sz.x + sz.y * sz.y + sz.z * sz.z)) * 5.5f;
 
-        // 1. Неподвижное основание
+        // Отсечение турелей вне поля зрения камеры (Frustum Culling)
+        if (!IsSphereInFrustum(cam, baseCenter, boundRadius))
+            continue;
+
+        bool isHitFlashing = (t.hit_flash_timer > 0.0f);
+        Quaternion baseRot = GetTurretBaseRotation(g, t.rotation);
+
+        // 1. Неподвижное основание (GPU-инстансинг через g_instancedBatcher)
         Model* baseMdl = nullptr;
         if (!type->base_model_path.empty() && type->base_model_path != "none")
         {
@@ -1101,18 +1108,28 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
                 baseMdl = const_cast<Model*>(&it->second);
         }
 
-        // 1. Неподвижный корпус/основание в полный габарит куба/ячейки постройки
         if (baseMdl)
         {
-            Vector3 axis = { 0.0f, 1.0f, 0.0f };
-            float angle = 0.0f;
-            QuaternionToAxisAngle(baseRot, &axis, &angle);
-            DrawModelEx(*baseMdl, baseCenter, axis, angle * RAD2DEG, Vector3{ 1.0f, 1.0f, 1.0f }, tint);
+            if (isHitFlashing)
+            {
+                Vector3 axis = { 0.0f, 1.0f, 0.0f };
+                float angle = 0.0f;
+                QuaternionToAxisAngle(baseRot, &axis, &angle);
+                DrawModelEx(*baseMdl, baseCenter, axis, angle * RAD2DEG, Vector3{ 1.0f, 1.0f, 1.0f }, RED);
+            }
+            else
+            {
+                Matrix baseMat = MatrixMultiply(
+                    QuaternionToMatrix(baseRot),
+                    MatrixTranslate(baseCenter.x, baseCenter.y, baseCenter.z)
+                );
+                g_instancedBatcher.SubmitPreCulled(baseMdl, baseMat);
+            }
         }
         else
         {
             Vector3 fullBoxSize = { sz.x * 10.0f, sz.y * 10.0f, sz.z * 10.0f };
-            Color bodyFill = (t.hit_flash_timer > 0.0f) ? Color{ 200, 60, 60, 150 } : Color{ 65, 72, 84, 135 };
+            Color bodyFill = isHitFlashing ? Color{ 200, 60, 60, 150 } : Color{ 65, 72, 84, 135 };
             Matrix rotMat = QuaternionToMatrix(g.rotation);
             Matrix transMat = MatrixTranslate(baseCenter.x, baseCenter.y, baseCenter.z);
             rlPushMatrix();
@@ -1122,7 +1139,7 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
             rlPopMatrix();
         }
 
-        // 2. Поворотная пушка внутри габаритов куба корпуса (центральный шар + выступающий ствол)
+        // 2. Поворотная пушка (GPU-инстансинг через g_instancedBatcher)
         Vector3 pivotWorld = GetTurretPivotWorld(g, t, *type);
         Quaternion yawQ = QuaternionFromAxisAngle(Vector3{ 0.0f, 1.0f, 0.0f }, t.yaw_rad);
         Quaternion pitchQ = QuaternionFromAxisAngle(Vector3{ 0.0f, 0.0f, 1.0f }, t.pitch_rad);
@@ -1138,10 +1155,21 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
 
         if (headMdl)
         {
-            Vector3 axis = { 0.0f, 1.0f, 0.0f };
-            float angle = 0.0f;
-            QuaternionToAxisAngle(headRot, &axis, &angle);
-            DrawModelEx(*headMdl, pivotWorld, axis, angle * RAD2DEG, Vector3{ 1.0f, 1.0f, 1.0f }, tint);
+            if (isHitFlashing)
+            {
+                Vector3 axis = { 0.0f, 1.0f, 0.0f };
+                float angle = 0.0f;
+                QuaternionToAxisAngle(headRot, &axis, &angle);
+                DrawModelEx(*headMdl, pivotWorld, axis, angle * RAD2DEG, Vector3{ 1.0f, 1.0f, 1.0f }, RED);
+            }
+            else
+            {
+                Matrix headMat = MatrixMultiply(
+                    QuaternionToMatrix(headRot),
+                    MatrixTranslate(pivotWorld.x, pivotWorld.y, pivotWorld.z)
+                );
+                g_instancedBatcher.SubmitPreCulled(headMdl, headMat);
+            }
         }
         else
         {
@@ -1165,6 +1193,8 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
     for (const auto& proj : projectiles)
     {
         if (Vector3DistanceSqr(cam.position, proj.pos) > limitSq)
+            continue;
+        if (!IsSphereInFrustum(cam, proj.pos, proj.radius * 3.5f))
             continue;
         DrawSphere(proj.pos, proj.radius * 3.0f, GOLD);
     }

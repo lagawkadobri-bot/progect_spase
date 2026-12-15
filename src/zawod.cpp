@@ -3,6 +3,7 @@
 #include "planets.hpp"
 #include "turrets.hpp"
 #include "player.hpp"
+#include "engine_core.hpp"
 
 std::vector<bloks_const_data> blocks_id;
 GridTarget opened_block_target = { 0, { 0, 0, 0 } };
@@ -23,6 +24,23 @@ namespace
     };
 
     std::unordered_map<std::string, LoopSoundEntry> g_loopSounds;
+
+    struct DeferredSoundEvent
+    {
+        std::string sound_path;
+        Vector3 world_pos = { 0.0f, 0.0f, 0.0f };
+    };
+
+    struct DeferredTurretAmmoEvent
+    {
+        uint32_t grid_id = 0;
+        GridPos target_cell = { 0, 0, 0 };
+        unsigned item_id = 0;
+        unsigned count = 0;
+    };
+
+    ThreadScratchPool<DeferredSoundEvent> g_soundScratchPool;
+    ThreadScratchPool<DeferredTurretAmmoEvent> g_turretAmmoScratchPool;
 
     void LoadBuildSoundsInternal()
     {
@@ -101,6 +119,55 @@ void RegisterActiveSoundEmitter(const std::string& soundPath, Vector3 pos)
     }
 }
 
+void QueueGridSoundEmitter(size_t workerId, const std::string& soundPath, Vector3 worldPos)
+{
+    if (soundPath.empty() || soundPath == "none") return;
+    if (workerId == SIZE_MAX)
+    {
+        RegisterActiveSoundEmitter(soundPath, worldPos);
+        return;
+    }
+    g_soundScratchPool.Get(workerId).push_back({ soundPath, worldPos });
+}
+
+void QueueGridTurretAmmoInsert(size_t workerId, uint32_t gridId, GridPos targetCell, unsigned itemId, unsigned count)
+{
+    if (itemId == 0 || count == 0) return;
+    if (workerId == SIZE_MAX)
+    {
+        turret_manager.InsertAmmoAt(gridId, targetCell, itemId, count);
+        return;
+    }
+    g_turretAmmoScratchPool.Get(workerId).push_back({ gridId, targetCell, itemId, count });
+}
+
+void SimulateSingleGridTick(BuildGrid& g, float dt, size_t workerId)
+{
+    for (auto& pair : g.blocks)
+    {
+        if (!pair.second.sleeping())
+        {
+            pair.second.krawting(dt, workerId, pair.first);
+            pair.second.push_outputs_to_neighbors(g, pair.first);
+        }
+    }
+    tick_grid_conveyors(g, dt, workerId);
+    tick_grid_inserters(g, dt, workerId);
+}
+
+void FlushGridSimulationEvents()
+{
+    g_soundScratchPool.ForEachCollected([](const DeferredSoundEvent& ev) {
+        RegisterActiveSoundEmitter(ev.sound_path, ev.world_pos);
+    });
+    g_soundScratchPool.ClearAllKeepCapacity();
+
+    g_turretAmmoScratchPool.ForEachCollected([](const DeferredTurretAmmoEvent& ev) {
+        turret_manager.InsertAmmoAt(ev.grid_id, ev.target_cell, ev.item_id, ev.count);
+    });
+    g_turretAmmoScratchPool.ClearAllKeepCapacity();
+}
+
 void UpdateBuildingLoopSounds(const Vector3& listenerPos, float dt)
 {
     (void)dt;
@@ -152,6 +219,10 @@ void LoadBlocksData()
     UnloadBlocksModels();
     blocks_id.clear();
     LoadBuildSoundsInternal();
+
+    size_t workerCount = g_jobSystem.IsInitialized() ? g_jobSystem.GetWorkerCount() : std::max<size_t>(1, std::thread::hardware_concurrency());
+    g_soundScratchPool.ResizeWorkers(workerCount);
+    g_turretAmmoScratchPool.ResizeWorkers(workerCount);
 
     std::ifstream file = OpenModConfig("zawod.txt");
     if (!file.is_open()) return;
@@ -421,6 +492,7 @@ bool summon_block(slot& bloc, Vector3 aimWorldPos)
             attach_building_to_power(g, xyz, sz, blocks_id[i].power_usage, false, nid, pwr);
             b.set_power_state(nid, pwr);
             g.blocks.emplace(xyz, b);
+            g.mark_solid_box(xyz, sz);
             ping_unconnected_conveyors(g);
             PlayRandomBuildSound();
             return true;
@@ -466,6 +538,14 @@ void bloks::set_recipe(unsigned list_idx)
 
 void bloks::draw(const BuildGrid& g, GridPos anchor) const
 {
+    Camera3D dummyCam{};
+    dummyCam.position = { 0.0f, 0.0f, 0.0f };
+    dummyCam.target = { 0.0f, 0.0f, 0.0f };
+    draw(g, anchor, dummyCam);
+}
+
+void bloks::draw(const BuildGrid& g, GridPos anchor, const Camera3D& cam) const
+{
     uint8_t rot = dir & 0x03;
     uint8_t tilt = roll & 0x03;
     const bloks_const_data* info = get_info();
@@ -478,6 +558,9 @@ void bloks::draw(const BuildGrid& g, GridPos anchor) const
         (anchor.z + (rotSz.z - 1) * 0.5f) * 10.0f
     };
     Vector3 worldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
+
+    float boundRadius = std::sqrt((float)(rotSz.x * rotSz.x + rotSz.y * rotSz.y + rotSz.z * rotSz.z)) * 5.0f;
+    if (!IsSphereInFrustum(cam, worldCenter, boundRadius)) return;
 
     Quaternion localYaw   = QuaternionFromAxisAngle({ 0.0f, 1.0f, 0.0f }, (float)rot * 90.0f * DEG2RAD);
     Quaternion localPitch = QuaternionFromAxisAngle({ 1.0f, 0.0f, 0.0f }, (float)tilt * 90.0f * DEG2RAD);
@@ -498,14 +581,13 @@ void bloks::draw(const BuildGrid& g, GridPos anchor) const
         float scaleY = (meshSize.y > 0.001f) ? (baseH / meshSize.y) : 1.0f;
         float scaleZ = (meshSize.z > 0.001f) ? (baseD / meshSize.z) : 1.0f;
 
-        Model m = *info->model;
         Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
         Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
         Matrix matRot = QuaternionToMatrix(fullRot);
         Matrix matPos = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
 
-        m.transform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matOffset, matScale), matRot), matPos);
-        DrawModel(m, { 0.0f, 0.0f, 0.0f }, 1.0f, WHITE);
+        Matrix fullTransform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matOffset, matScale), matRot), matPos);
+        g_instancedBatcher.Submit(info->model, fullTransform, worldCenter, boundRadius, cam);
     }
     else
     {
@@ -595,8 +677,9 @@ bool bloks::in(slot& why)
     return false;
 }
 
-void bloks::krawting()
+void bloks::krawting(float dt, size_t workerId, GridPos anchor)
 {
+    if (dt < 0.0f) dt = GetFrameTime();
     const bloks_const_data* info = get_info();
     if (!info) return;
 
@@ -658,24 +741,17 @@ return;
         setWorkingPower(true);
         if (gIt != world_grids.end() && !info->work_sound_path.empty() && info->work_sound_path != "none")
         {
-            for (const auto& pair : gIt->second.blocks)
-            {
-                if (&pair.second == this)
-                {
-                    BlockSize sz = info->get_oriented_size(dir, roll);
-                    Vector3 localCenter = {
-                        (pair.first.x + (sz.x - 1) * 0.5f) * 10.0f,
-                        (pair.first.y + (sz.y - 1) * 0.5f) * 10.0f,
-                        (pair.first.z + (sz.z - 1) * 0.5f) * 10.0f
-                    };
-                    Vector3 worldCenter = Vector3Add(gIt->second.origin, Vector3RotateByQuaternion(localCenter, gIt->second.rotation));
-                    RegisterActiveSoundEmitter(info->work_sound_path, worldCenter);
-                    break;
-                }
-            }
+            BlockSize sz = info->get_oriented_size(dir, roll);
+            Vector3 localCenter = {
+                (anchor.x + (sz.x - 1) * 0.5f) * 10.0f,
+                (anchor.y + (sz.y - 1) * 0.5f) * 10.0f,
+                (anchor.z + (sz.z - 1) * 0.5f) * 10.0f
+            };
+            Vector3 worldCenter = Vector3Add(gIt->second.origin, Vector3RotateByQuaternion(localCenter, gIt->second.rotation));
+            QueueGridSoundEmitter(workerId, info->work_sound_path, worldCenter);
         }
         float speedMult = (info->speed > 0) ? ((float)info->speed / 4.0f) : 1.0f;
-        time -= GetFrameTime() * speedMult;
+        time -= dt * speedMult;
 
 if (time <= 0.0f)
 {
@@ -782,6 +858,7 @@ if (has_opened_block && opened_block_target == target)
 has_opened_block = false;
 }
 g.blocks.erase(it);
+g.unmark_solid_box(target.pos, sz);
 for (auto& cPair : g.conveyors)
 {
 GridPos off = cPair.second.get_next_offset();
@@ -1464,6 +1541,7 @@ void ApplyDamageToBuilding(uint32_t gridId, GridPos cell, int damage)
                     has_opened_block = false;
                 }
                 g.blocks.erase(bIt);
+                g.unmark_solid_box(anchor, sz);
                 disconnectConveyorsPointingToBox(anchor, sz);
             }
             return;
@@ -1494,17 +1572,15 @@ void ApplyDamageToBuilding(uint32_t gridId, GridPos cell, int damage)
                 if (deadIdx < lastIdx)
                 {
                     g.conv_pool[deadIdx] = g.conv_pool[lastIdx];
-                    for (auto& pair : g.conveyors)
+                    auto movedIt = g.conveyors.find(g.conv_pool[deadIdx].owner_pos);
+                    if (movedIt != g.conveyors.end())
                     {
-                        if (pair.second.pool_idx == lastIdx)
-                        {
-                            pair.second.pool_idx = deadIdx;
-                            break;
-                        }
+                        movedIt->second.pool_idx = deadIdx;
                     }
                 }
                 g.conv_pool.pop_back();
                 g.conveyors.erase(cIt);
+                g.unmark_solid_box(cell, { 1, 1, 1 });
                 disconnectConveyorsPointingToBox(cell, { 1, 1, 1 });
             }
         }
@@ -1531,6 +1607,7 @@ void ApplyDamageToBuilding(uint32_t gridId, GridPos cell, int damage)
                 has_opened_inserter = false;
             }
             g.inserters.erase(iIt);
+            g.unmark_solid_box(cell, { 1, 1, 1 });
             disconnectConveyorsPointingToBox(cell, { 1, 1, 1 });
         }
         return;
@@ -1551,6 +1628,7 @@ void ApplyDamageToBuilding(uint32_t gridId, GridPos cell, int damage)
             {
                 GridPos anchor = fIt->first;
                 g.foundations.erase(fIt);
+                g.unmark_solid_box(anchor, sz);
                 disconnectConveyorsPointingToBox(anchor, sz);
 
                 bool hasOtherBuildings = !g.blocks.empty() || !g.conveyors.empty() || !g.inserters.empty() ||
@@ -2344,11 +2422,13 @@ h.type_id = e.type_id;
 h.dir = rotateCardinalDir(e.dir, bpRot);
 h.roll = e.roll & 0x03;
 h.connected = 0;
-conv_payload payload{};
-payload.hp = conv_types[e.type_id].max_hp;
-attach_building_to_power(g, p, { 1, 1, 1 }, conv_types[e.type_id].power_usage, true, payload.net_id, payload.has_power);
-g.conv_pool.push_back(payload);
-g.conveyors.emplace(p, h);
+                    conv_payload payload{};
+                    payload.hp = conv_types[e.type_id].max_hp;
+                    payload.owner_pos = p;
+                    attach_building_to_power(g, p, { 1, 1, 1 }, conv_types[e.type_id].power_usage, true, payload.net_id, payload.has_power);
+                    g.conv_pool.push_back(payload);
+                    g.conveyors.emplace(p, h);
+
 }
 }
 else if (e.kind == BlueprintEntityKind::INSERTER)
@@ -2374,12 +2454,15 @@ if (hook.place_fn) hook.place_fn(g, e, plan.paste_origin, bpRot, p);
 }
 }
 }
-if (!g_bp.turrets.empty())
-{
-turret_manager.PasteTurretBlueprint(targetGridId, plan.paste_origin, bpRot, g_bp.turrets, inv);
-}
-ping_unconnected_conveyors(g);
-PlayRandomBuildSound();
+        if (!g_bp.turrets.empty())
+        {
+            turret_manager.PasteTurretBlueprint(targetGridId, plan.paste_origin, bpRot, g_bp.turrets, inv);
+        }
+
+        g.invalidate_solid_cache();
+        ping_unconnected_conveyors(g);
+        PlayRandomBuildSound();
+
 return true;
 }
 }

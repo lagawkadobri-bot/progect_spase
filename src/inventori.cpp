@@ -8,13 +8,21 @@ std::vector<std::string> item_place_sound_paths;
 
 static std::unordered_map<std::string, Sound> cached_inv_sounds;
 
+void UnloadInventorySoundsCache()
+{
+    for (auto& kv : cached_inv_sounds)
+    {
+        if (kv.second.frameCount > 0)
+        {
+            UnloadSound(kv.second);
+        }
+    }
+    cached_inv_sounds.clear();
+}
+
 static void PlayCachedInventorySound(const std::string& rawPath)
 {
     if (rawPath.empty() || rawPath == "none" || rawPath == "NONE") return;
-    if (!IsAudioDeviceReady())
-    {
-        InitAudioDevice();
-    }
     if (!IsAudioDeviceReady()) return;
 
     auto it = cached_inv_sounds.find(rawPath);

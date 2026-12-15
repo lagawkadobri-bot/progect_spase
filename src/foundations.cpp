@@ -2,6 +2,7 @@
 #include "planets.hpp"
 #include "turrets.hpp"
 #include "player.hpp"
+#include "engine_core.hpp"
 #include <sstream>
 
 std::unordered_map<uint32_t, BuildGrid> world_grids;
@@ -114,64 +115,63 @@ bool is_sphere_clear_of_meteors(Vector3 worldCenter, float clearanceRadius)
     return true;
 }
 
-// Проверяет, занята ли конкретная локальная клетка хоть каким-нибудь твёрдым объектом платформы
-static bool is_local_cell_solid(const BuildGrid& g, GridPos cell)
+void BuildGrid::rebuild_solid_cells_cache() const
 {
-    // 1. Фундаменты
-    for (const auto& pair : g.foundations)
+    solid_cells.clear();
+    auto insertBox = [&](GridPos anchor, BlockSize sz) {
+        for (int x = anchor.x; x < anchor.x + sz.x; x++)
+            for (int y = anchor.y; y < anchor.y + sz.y; y++)
+                for (int z = anchor.z; z < anchor.z + sz.z; z++)
+                    solid_cells.insert({ x, y, z });
+    };
+
+    for (const auto& pair : foundations)
     {
         const foundation_const_data* info = pair.second.get_info();
-        BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
-        if (cell.x >= pair.first.x && cell.x < pair.first.x + sz.x &&
-            cell.y >= pair.first.y && cell.y < pair.first.y + sz.y &&
-            cell.z >= pair.first.z && cell.z < pair.first.z + sz.z) return true;
+        insertBox(pair.first, info ? info->get_size() : BlockSize{ 1, 1, 1 });
     }
-    // 2. Заводы
-    // 2. Заводы
-    for (const auto& pair : g.blocks)
+    for (const auto& pair : blocks)
     {
         const bloks_const_data* info = pair.second.get_info();
-        BlockSize sz = info ? info->get_oriented_size(pair.second.dir, pair.second.roll) : BlockSize{ 1, 1, 1 };
-        if (cell.x >= pair.first.x && cell.x < pair.first.x + sz.x &&
-            cell.y >= pair.first.y && cell.y < pair.first.y + sz.y &&
-            cell.z >= pair.first.z && cell.z < pair.first.z + sz.z) return true;
+        insertBox(pair.first, info ? info->get_oriented_size(pair.second.dir, pair.second.roll) : BlockSize{ 1, 1, 1 });
     }
-
-    // 3. Конвейеры и манипуляторы
-    if (g.conveyors.count(cell)) return true;
-    if (g.inserters.count(cell)) return true;
-
-    // 4. Буры (корпус)
-    for (const auto& pair : g.drills)
+    for (const auto& pair : conveyors) solid_cells.insert(pair.first);
+    for (const auto& pair : inserters) solid_cells.insert(pair.first);
+    for (const auto& pair : drills)
     {
         if (pair.second.type_id >= drill_types.size()) continue;
-        BlockSize sz = drill_types[pair.second.type_id].get_size();
-        if (cell.x >= pair.first.x && cell.x < pair.first.x + sz.x &&
-            cell.y >= pair.first.y && cell.y < pair.first.y + sz.y &&
-            cell.z >= pair.first.z && cell.z < pair.first.z + sz.z) return true;
+        insertBox(pair.first, drill_types[pair.second.type_id].get_size());
     }
-    // 5. Лаборатории
-    for (const auto& pair : g.science_labs)
+    for (const auto& pair : science_labs)
     {
         const lab_const_data* info = pair.second.get_info();
-        BlockSize sz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
-        if (cell.x >= pair.first.x && cell.x < pair.first.x + sz.x &&
-            cell.y >= pair.first.y && cell.y < pair.first.y + sz.y &&
-            cell.z >= pair.first.z && cell.z < pair.first.z + sz.z) return true;
+        insertBox(pair.first, info ? info->get_size() : BlockSize{ 1, 1, 1 });
     }
-    // 6. Опоры ЛЭП
-    for (const auto& pair : g.power_poles)
+    for (const auto& pair : power_poles)
     {
         const power_const_data* info = pair.second.get_info();
         int r = info ? info->radius : 0;
-        if (cell.x >= pair.first.x - r && cell.x <= pair.first.x + r &&
-            cell.y >= pair.first.y - r && cell.y <= pair.first.y + r &&
-            cell.z >= pair.first.z - r && cell.z <= pair.first.z + r) return true;
+        insertBox({ pair.first.x - r, pair.first.y - r, pair.first.z - r }, { r * 2 + 1, r * 2 + 1, r * 2 + 1 });
     }
-    // 7. Турели
-    if (turret_manager.IsCellOccupiedByTurret(g.id, cell)) return true;
 
+    solid_cells_dirty = false;
+}
+
+bool BuildGrid::is_cell_solid_cached(GridPos cell) const
+{
+    if (solid_cells_dirty)
+    {
+        rebuild_solid_cells_cache();
+    }
+    if (solid_cells.count(cell) > 0) return true;
+    if (turret_manager.IsCellOccupiedByTurret(id, cell)) return true;
     return false;
+}
+
+// Проверяет, занята ли конкретная локальная клетка хоть каким-нибудь твёрдым объектом платформы за O(1)
+static bool is_local_cell_solid(const BuildGrid& g, GridPos cell)
+{
+    return g.is_cell_solid_cached(cell);
 }
 
 bool BuildGrid::has_neighbor_support(GridPos cell) const
@@ -381,6 +381,7 @@ bool summon_foundation(slot& hand, Vector3 aimWorldPos)
         node.pillar_height = pillarH;
         node.hp = info.max_hp;
         g.foundations.emplace(localPos, node);
+        g.mark_solid_box(localPos, sz);
         ResetPlanetDigTarget();
         PlayRandomBuildSound();
         return true;
@@ -497,6 +498,7 @@ void dismantle_foundation(GridTarget target, inventori& inv, Vector3 dropPos)
     }
 
     const foundation_const_data* info = fIt->second.get_info();
+    BlockSize fSz = info ? info->get_size() : BlockSize{ 1, 1, 1 };
     unsigned returnedItemId = info ? info->target_id : 0;
     if (returnedItemId > 0)
     {
@@ -507,6 +509,7 @@ void dismantle_foundation(GridTarget target, inventori& inv, Vector3 dropPos)
         }
     }
     g.foundations.erase(fIt);
+    g.unmark_solid_box(target.pos, fSz);
 
     if (g.foundations.empty() && !hasOtherBuildings)
     {
@@ -592,6 +595,14 @@ rlPopMatrix();
 }
 void draw_all_foundations()
 {
+    Camera3D dummyCam{};
+    dummyCam.position = { 0.0f, 0.0f, 0.0f };
+    dummyCam.target = { 0.0f, 0.0f, 0.0f };
+    draw_all_foundations(dummyCam);
+}
+
+void draw_all_foundations(const Camera3D& cam)
+{
 for (const auto& gPair : world_grids)
 {
 const BuildGrid& g = gPair.second;
@@ -613,14 +624,22 @@ Vector3 localCenter = {
 (fPair.first.z + (sz.z - 1) * 0.5f) * 10.0f
 };
 Vector3 worldCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localCenter, g.rotation));
+float boundRadius = std::sqrt((float)(sz.x * sz.x + sz.y * sz.y + sz.z * sz.z)) * 5.0f + pillarH * 0.5f;
+if (!IsSphereInFrustum(cam, worldCenter, boundRadius)) continue;
+
 if (info && info->model != nullptr && info->model->meshCount > 0)
 {
-DrawModelEx(*info->model, worldCenter, axis, angle * RAD2DEG, { 1.0f, 1.0f, 1.0f }, WHITE);
+Matrix matRot = QuaternionToMatrix(g.rotation);
+Matrix matTrans = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
+g_instancedBatcher.Submit(info->model, MatrixMultiply(matRot, matTrans), worldCenter, boundRadius, cam);
+
 if (pillarH > 0.05f)
 {
 Vector3 lDown = Vector3RotateByQuaternion({ 0.0f, -1.0f, 0.0f }, g.rotation);
 Vector3 pCenter = Vector3Add(worldCenter, Vector3Scale(lDown, sz.y * 5.0f + pillarH * 0.5f));
-DrawModelEx(*info->model, pCenter, axis, angle * RAD2DEG, { 1.0f, pillarH / (sz.y * 10.0f), 1.0f }, LIGHTGRAY);
+Matrix pScale = MatrixScale(1.0f, pillarH / (sz.y * 10.0f), 1.0f);
+Matrix pTrans = MatrixTranslate(pCenter.x, pCenter.y, pCenter.z);
+g_instancedBatcher.Submit(info->model, MatrixMultiply(MatrixMultiply(pScale, matRot), pTrans), pCenter, boundRadius, cam);
 }
 }
 else

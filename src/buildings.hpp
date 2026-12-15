@@ -145,9 +145,10 @@ struct conv_handle
     uint32_t dir : 4;
     uint32_t roll : 4;
     uint32_t connected : 1;
-    uint32_t reserved : 7;
+    uint32_t cached_shape : 4;
+    uint32_t reserved : 3;
 
-    conv_handle() : pool_idx(0), type_id(0), dir(0), roll(0), connected(0), reserved(0) {}
+    conv_handle() : pool_idx(0), type_id(0), dir(0), roll(0), connected(0), cached_shape(0), reserved(0) {}
 
     GridPos get_next_offset() const
     {
@@ -189,6 +190,7 @@ struct conv_payload
     uint32_t net_id = 0;
     bool has_power = false;
     int hp = 60;
+    GridPos owner_pos = { 0, 0, 0 };
 };
 
 struct inserter_const_data
@@ -382,10 +384,11 @@ public:
     const struct crawt* get_recipe() const;
 
     bool in(slot& why);
-    void krawting();
+    void krawting(float dt = -1.0f, size_t workerId = SIZE_MAX, GridPos anchor = { 0, 0, 0 });
     void catch_up_crafting(double elapsed_sec);
     void push_outputs_to_neighbors(BuildGrid& g, GridPos anchor);
     void draw(const BuildGrid& g, GridPos anchor) const;
+    void draw(const BuildGrid& g, GridPos anchor, const Camera3D& cam) const;
 };
 
 struct BuildGrid
@@ -406,6 +409,31 @@ struct BuildGrid
     std::unordered_map<GridPos, lab_node, GridPosHash> science_labs;
     std::unordered_map<GridPos, power_node, GridPosHash> power_poles;
     std::vector<PowerGrid> power_grids;
+
+    mutable std::unordered_set<GridPos, GridPosHash> solid_cells;
+    mutable bool solid_cells_dirty = true;
+
+    void mark_solid_box(GridPos anchor, BlockSize sz)
+    {
+        if (solid_cells_dirty) return;
+        for (int x = anchor.x; x < anchor.x + sz.x; x++)
+            for (int y = anchor.y; y < anchor.y + sz.y; y++)
+                for (int z = anchor.z; z < anchor.z + sz.z; z++)
+                    solid_cells.insert({ x, y, z });
+    }
+
+    void unmark_solid_box(GridPos anchor, BlockSize sz)
+    {
+        if (solid_cells_dirty) return;
+        for (int x = anchor.x; x < anchor.x + sz.x; x++)
+            for (int y = anchor.y; y < anchor.y + sz.y; y++)
+                for (int z = anchor.z; z < anchor.z + sz.z; z++)
+                    solid_cells.erase({ x, y, z });
+    }
+
+    void invalidate_solid_cache() { solid_cells_dirty = true; }
+    void rebuild_solid_cells_cache() const;
+    bool is_cell_solid_cached(GridPos cell) const;
 
     Vector3 gridToWorld(GridPos gp) const
     {
@@ -516,6 +544,10 @@ extern bool has_opened_block;
 void LoadBlocksData();
 void UnloadBlocksModels();
 void RegisterActiveSoundEmitter(const std::string& soundPath, Vector3 worldPos);
+void QueueGridSoundEmitter(size_t workerId, const std::string& soundPath, Vector3 worldPos);
+void QueueGridTurretAmmoInsert(size_t workerId, uint32_t gridId, GridPos targetCell, unsigned itemId, unsigned count);
+void SimulateSingleGridTick(BuildGrid& g, float dt, size_t workerId);
+void FlushGridSimulationEvents();
 void UpdateBuildingLoopSounds(const Vector3& listenerPos, float dt);
 void PlayRandomBuildSound();
 void ApplyDamageToBuilding(uint32_t gridId, GridPos cell, int damage);
@@ -538,6 +570,7 @@ bool summon_foundation(slot& hand, Vector3 aimWorldPos);
 bool raycast_foundation(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist);
 void dismantle_foundation(GridTarget target, class inventori& inv, Vector3 dropPos);
 void draw_foundation_preview(const foundation_const_data& info, Vector3 aimWorldPos);
+void draw_all_foundations(const Camera3D& cam);
 void draw_all_foundations();
 bool is_sphere_clear_of_meteors(Vector3 worldCenter, float radius);
 bool find_snap_grid(Vector3 aimWorldPos, float maxSnapDist, uint32_t& outGridId, GridPos& outLocalPos);

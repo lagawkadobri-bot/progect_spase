@@ -5,10 +5,26 @@ std::vector<crawt> cr;
 std::vector<out_data> potok_cr;
 std::vector<CraftFolder> craft_folders;
 
+static std::unordered_map<std::string, Sound> cached_craft_sounds;
+
+void UnloadCraftSoundsCache()
+{
+    for (auto& kv : cached_craft_sounds)
+    {
+        if (kv.second.frameCount > 0)
+        {
+            UnloadSound(kv.second);
+        }
+    }
+    cached_craft_sounds.clear();
+}
+
 void see()
 {
+    UnloadCraftSoundsCache();
     cr.clear();
     std::ifstream file = OpenModConfig("crawt.txt");
+
     if (!file.is_open()) return;
 
     std::string line;
@@ -67,12 +83,9 @@ void see()
     file.close();
 }
 
-static std::unordered_map<std::string, Sound> cached_craft_sounds;
-
 void PlayCraftSound(const std::string& rawPath)
 {
     if (rawPath.empty() || rawPath == "none" || rawPath == "NONE") return;
-    if (!IsAudioDeviceReady()) InitAudioDevice();
     if (!IsAudioDeviceReady()) return;
 
     auto it = cached_craft_sounds.find(rawPath);

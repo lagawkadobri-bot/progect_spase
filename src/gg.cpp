@@ -50,10 +50,6 @@ static Sound TryLoadSoundSafe(const char* filename)
 static void EnsurePlayerAudioLoaded()
 {
     if (player_audio.initialized) return;
-    if (!IsAudioDeviceReady())
-    {
-        InitAudioDevice();
-    }
     if (!IsAudioDeviceReady()) return;
 
     player_audio.initialized = true;
@@ -1204,43 +1200,82 @@ void gg::open_bacpac()
     }
 }
 
-// Звёздное небо вокруг игрока
+// Звёздное небо вокруг игрока (запечённый статический Mesh -> 1 Draw Call)
 static void DrawStarsSkybox(const Vector3& camPos)
 {
-    struct Star { Vector3 dir; Color col; float size; };
-    static std::vector<Star> stars;
+    static Mesh starsMesh = { 0 };
+    static Material starsMat = { 0 };
+    static bool initialized = false;
 
-    if (stars.empty())
+    if (!initialized)
     {
-        stars.reserve(1200);
-        for (int i = 0; i < 1200; i++)
+        initialized = true;
+        const int starCount = 1200;
+        const float skyDist = 2000.0f;
+
+        // По 2 треугольника (6 вершин) на каждую звезду
+        starsMesh.vertexCount = starCount * 6;
+        starsMesh.triangleCount = starCount * 2;
+        starsMesh.vertices = (float*)MemAlloc(starsMesh.vertexCount * 3 * sizeof(float));
+        starsMesh.colors = (unsigned char*)MemAlloc(starsMesh.vertexCount * 4 * sizeof(unsigned char));
+
+        int vIdx = 0;
+        int cIdx = 0;
+
+        for (int i = 0; i < starCount; i++)
         {
             Vector3 d = {
                 (float)GetRandomValue(-1000, 1000),
                 (float)GetRandomValue(-1000, 1000),
                 (float)GetRandomValue(-1000, 1000)
             };
-            if (Vector3Length(d) == 0.0f) d.z = 1.0f;
+            if (Vector3LengthSqr(d) < 0.0001f) d.z = 1.0f;
             d = Vector3Normalize(d);
 
             int tint = GetRandomValue(0, 10);
             Color c = WHITE;
             if (tint < 3) c = { 180, 210, 255, 255 };
             else if (tint > 7) c = { 255, 235, 190, 255 };
+            c.a = (unsigned char)GetRandomValue(110, 255);
 
-            unsigned char alpha = (unsigned char)GetRandomValue(110, 255);
-            c.a = alpha;
+            float halfSz = ((GetRandomValue(1, 10) > 8) ? 3.5f : 2.0f) * 0.65f;
+            Vector3 center = Vector3Scale(d, skyDist);
 
-            float sz = (GetRandomValue(1, 10) > 8) ? 3.5f : 2.0f;
-            stars.push_back({ d, c, sz });
+            Vector3 refUp = (std::fabs(d.y) < 0.95f) ? Vector3{ 0.0f, 1.0f, 0.0f } : Vector3{ 1.0f, 0.0f, 0.0f };
+            Vector3 right = Vector3Normalize(Vector3CrossProduct(refUp, d));
+            Vector3 up = Vector3CrossProduct(d, right);
+
+            Vector3 rOff = Vector3Scale(right, halfSz);
+            Vector3 uOff = Vector3Scale(up, halfSz);
+
+            Vector3 p0 = Vector3Subtract(Vector3Subtract(center, rOff), uOff);
+            Vector3 p1 = Vector3Subtract(Vector3Add(center, rOff), uOff);
+            Vector3 p2 = Vector3Add(Vector3Add(center, rOff), uOff);
+            Vector3 p3 = Vector3Add(Vector3Subtract(center, rOff), uOff);
+
+            const Vector3 quadVerts[6] = { p0, p1, p2, p0, p2, p3 };
+            for (int k = 0; k < 6; k++)
+            {
+                starsMesh.vertices[vIdx++] = quadVerts[k].x;
+                starsMesh.vertices[vIdx++] = quadVerts[k].y;
+                starsMesh.vertices[vIdx++] = quadVerts[k].z;
+
+                starsMesh.colors[cIdx++] = c.r;
+                starsMesh.colors[cIdx++] = c.g;
+                starsMesh.colors[cIdx++] = c.b;
+                starsMesh.colors[cIdx++] = c.a;
+            }
         }
+
+        UploadMesh(&starsMesh, false);
+        starsMat = LoadMaterialDefault();
     }
 
-    float skyDist = 2000.0f;
-    for (size_t i = 0; i < stars.size(); i++)
+    if (starsMesh.vaoId != 0)
     {
-        Vector3 pos = Vector3Add(camPos, Vector3Scale(stars[i].dir, skyDist));
-        DrawCube(pos, stars[i].size, stars[i].size, stars[i].size, stars[i].col);
+        rlDisableBackfaceCulling();
+        DrawMesh(starsMesh, starsMat, MatrixTranslate(camPos.x, camPos.y, camPos.z));
+        rlEnableBackfaceCulling();
     }
 }
 
@@ -1341,7 +1376,13 @@ void gg::DrawSpaceDust() const
         if (alpha <= 0.04f) continue;
 
         Vector3 worldEnd = Vector3Subtract(wp, Vector3Scale(streakDir, streakLen));
-        DrawLine3D(wp, worldEnd, Fade(SKYBLUE, alpha));
+        Color col = Fade(SKYBLUE, alpha);
+
+        rlBegin(RL_LINES);
+            rlColor4ub(col.r, col.g, col.b, col.a);
+            rlVertex3f(wp.x, wp.y, wp.z);
+            rlVertex3f(worldEnd.x, worldEnd.y, worldEnd.z);
+        rlEnd();
     }
 }
 
@@ -1504,20 +1545,23 @@ void UpdateAndDrawImpactDebris(const Camera3D& camera)
             DrawCube(p.pos, p.size, p.size, p.size, Fade(p.tint, alpha));
         }
 
-        p.life -= dt;
-        if (p.life <= 0.0f)
+        if (!is_game_paused)
         {
-            impact_debris_pool[i] = impact_debris_pool.back();
-            impact_debris_pool.pop_back();
-            continue;
+            p.life -= dt;
+            if (p.life <= 0.0f)
+            {
+                impact_debris_pool[i] = impact_debris_pool.back();
+                impact_debris_pool.pop_back();
+                continue;
+            }
+
+            p.pos = Vector3Add(p.pos, Vector3Scale(p.vel, dt));
+            p.vel = Vector3Scale(p.vel, std::max(0.0f, 1.0f - 0.75f * dt));
+            p.rot += p.rot_speed * dt;
         }
-
-        p.pos = Vector3Add(p.pos, Vector3Scale(p.vel, dt));
-        p.vel = Vector3Scale(p.vel, std::max(0.0f, 1.0f - 0.75f * dt));
-        p.rot += p.rot_speed * dt;
-
     }
 }
+
 
 void gg::draw(const Model& laser_m, const Model& boom_m) const
 {

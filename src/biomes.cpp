@@ -269,15 +269,25 @@ void UpdateBiomeStreamingAndSkybox(const Vector3& playerPos)
         }
     }
 
-    // Предзагрузка соседних биомов при приближении к границам (за 1.5 км)
-    const float probe = 1500.0f;
-    static const Vector3 offsets[6] = {
-        { probe, 0, 0 }, { -probe, 0, 0 }, { 0, probe, 0 }, { 0, -probe, 0 }, { 0, 0, probe }, { 0, 0, -probe }
-    };
-    for (int i = 0; i < 6; i++)
+    // Предзагрузка соседних биомов при приближении к границам (не чаще раза в 0.5 сек или при смещении > 200 м)
+    static float neighborBiomeCheckTimer = 0.0f;
+    static Vector3 lastNeighborCheckPos = { 999999.0f, 999999.0f, 999999.0f };
+    neighborBiomeCheckTimer += GetFrameTime();
+
+    if (neighborBiomeCheckTimer >= 0.5f || Vector3DistanceSqr(playerPos, lastNeighborCheckPos) > (200.0f * 200.0f))
     {
-        int nearB = GetBiomeAtWorldPos(Vector3Add(playerPos, offsets[i]));
-        if (nearB != -1) RequestBiomeAssetsAsync(nearB);
+        neighborBiomeCheckTimer = 0.0f;
+        lastNeighborCheckPos = playerPos;
+
+        const float probe = 1500.0f;
+        static const Vector3 offsets[6] = {
+            { probe, 0, 0 }, { -probe, 0, 0 }, { 0, probe, 0 }, { 0, -probe, 0 }, { 0, 0, probe }, { 0, 0, -probe }
+        };
+        for (int i = 0; i < 6; i++)
+        {
+            int nearB = GetBiomeAtWorldPos(Vector3Add(playerPos, offsets[i]));
+            if (nearB != -1) RequestBiomeAssetsAsync(nearB);
+        }
     }
 
     // 3. Плавная смена альфа-канала за 10 секунд

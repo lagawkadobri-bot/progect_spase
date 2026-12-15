@@ -1,6 +1,8 @@
 #pragma once
 #include "structurs.hpp"
+#include "engine_core.hpp"
 #include <mutex>
+#include <memory>
 
 struct PlanetCellCoord
 {
@@ -13,12 +15,11 @@ struct PlanetCellCoord
     }
 };
 
-struct PlanetCellHash
+// RLE-сегмент колонки породы: количество подряд идущих слоёв с одинаковым состоянием (1 = порода, 0 = выкопано)
+struct PlanetColumnRleRun
 {
-    size_t operator()(const PlanetCellCoord& c) const
-    {
-        return ((size_t)c.tri_id * 73856093) ^ ((size_t)c.layer * 19349663);
-    }
+    uint16_t count = 0;
+    uint8_t state = 1;
 };
 
 struct PlanetTriFace
@@ -38,8 +39,18 @@ struct PlanetMacroChunk
     Vector3 center_dir = { 0.0f, 1.0f, 0.0f };
     float angular_radius = 0.2f;
     std::vector<PlanetTriFace> cells;
-    std::array<std::vector<Matrix>, 5> layer_transforms;
+
+    // Двойная буферизация матриц инстансинга: рендер читает front_transforms, фоновый воркер пишет в back_transforms
+    std::array<std::vector<Matrix>, 5> front_transforms;
+    std::array<std::vector<Matrix>, 5> back_transforms;
+    std::unique_ptr<std::mutex> transforms_mutex = std::make_unique<std::mutex>();
     bool dirty = true;
+    bool rebuilding = false;
+
+    // Компактное RLE-хранилище изменений (0 байт пока has_modifications == false)
+    bool has_modifications = false;
+    std::vector<int> min_dug_layers; // Минимальный слой (глубина), до которого докопали в каждой ячейке (-1 = не тронута)
+    std::vector<std::vector<PlanetColumnRleRun>> rle_columns; // RLE-последовательность от min_dug_layers[c] до surface_layer
 };
 
 struct PlanetBlockType
@@ -139,9 +150,12 @@ struct PlanetData
     bool assets_loading = false;
 
     bool surface_built = false;
+    bool surface_building = false;
     bool ores_built = false;
+    std::unique_ptr<std::mutex> data_mutex = std::make_unique<std::mutex>();
+
     std::vector<PlanetMacroChunk> macro_chunks;
-    std::unordered_set<PlanetCellCoord, PlanetCellHash> removed_cells;
+    std::unordered_map<uint32_t, std::pair<int, std::vector<PlanetColumnRleRun>>> pending_rle_mods;
 
     std::vector<PlanetOreNode> spawned_ores;
     std::unordered_set<uint32_t> removed_ores;
@@ -170,3 +184,6 @@ bool TryMinePlanetBlock(const Camera3D& cam, data_gg& pData, inventori& inv);
 void DrawPlanetMiningHud(const Camera3D& cam, const data_gg& pData);
 bool GetPlanetSurfaceDistanceBelow(int planetIdx, Vector3 worldPoint, float maxDropDist, float& outDropDist);
 void ResetPlanetDigTarget();
+
+void SavePlanetTerrainMods(const PlanetData& pd, std::ostream& out);
+void LoadPlanetTerrainMods(PlanetData& pd, std::istream& in);

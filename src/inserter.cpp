@@ -1,6 +1,8 @@
 #include "structurs.hpp"
 #include "turrets.hpp"
 #include "player.hpp"
+#include "engine_core.hpp"
+#include "settings.hpp"
 #include "rlgl.h"
 #include <sstream>
 
@@ -121,6 +123,7 @@ bool summon_inserter(slot& hand, Vector3 aimWorldPos, uint8_t dir, uint8_t roll)
     attach_building_to_power(g, xyz, { 1, 1, 1 }, inserter_types[foundType].power_usage, true, node.net_id, node.has_power);
 
     g.inserters.emplace(xyz, node);
+    g.mark_solid_box(xyz, { 1, 1, 1 });
     ping_unconnected_conveyors(g);
     PlayRandomBuildSound();
     return true;
@@ -274,7 +277,7 @@ static bool try_grab_from_behind(BuildGrid& g, GridPos backPos, inserter_node& i
 }
 
 // Попытка выгрузить предмет вперёд строго внутри своей платформы g
-static bool try_drop_in_front(BuildGrid& g, GridPos insPos, GridPos frontPos, inserter_node& ins)
+static bool try_drop_in_front(BuildGrid& g, GridPos insPos, GridPos frontPos, inserter_node& ins, size_t workerId = SIZE_MAX)
 {
     if (ins.item_id == 0 || ins.count <= 0) return false;
 
@@ -317,8 +320,18 @@ break;
     // 4. В турель спереди
     if (turret_manager.CanInsertAmmoAt(g.id, frontPos, (unsigned)ins.item_id))
     {
-        if (turret_manager.InsertAmmoAt(g.id, frontPos, (unsigned)ins.item_id, (unsigned)ins.count))
+        if (workerId == SIZE_MAX)
         {
+            if (turret_manager.InsertAmmoAt(g.id, frontPos, (unsigned)ins.item_id, (unsigned)ins.count))
+            {
+                ins.count = 0;
+                if (ins.filter_on == 0) ins.item_id = 0;
+                return true;
+            }
+        }
+        else
+        {
+            QueueGridTurretAmmoInsert(workerId, g.id, frontPos, (unsigned)ins.item_id, (unsigned)ins.count);
             ins.count = 0;
             if (ins.filter_on == 0) ins.item_id = 0;
             return true;
@@ -328,12 +341,8 @@ break;
     return false;
 
 }
-void tick_all_inserters()
+void tick_grid_inserters(BuildGrid& g, float dt, size_t workerId)
 {
-float dt = GetFrameTime();
-for (auto& gPair : world_grids)
-{
-BuildGrid& g = gPair.second;
 for (auto& pair : g.inserters)
 {
 inserter_node& ins = pair.second;
@@ -360,11 +369,18 @@ ins.timer -= dt;
 if (ins.timer < 0.0f) ins.timer = 0.0f;
 continue;
 }
-if (try_drop_in_front(g, pair.first, frontPos, ins))
+if (try_drop_in_front(g, pair.first, frontPos, ins, workerId))
 {
 ins.moving = 0;
 }
 }
+}
+void tick_all_inserters()
+{
+float dt = GetFrameTime();
+for (auto& gPair : world_grids)
+{
+tick_grid_inserters(gPair.second, dt, SIZE_MAX);
 }
 }
 bool raycast_inserter(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist)
@@ -436,6 +452,7 @@ if (has_opened_inserter && opened_inserter_target == target)
 has_opened_inserter = false;
 }
 g.inserters.erase(it);
+g.unmark_solid_box(target.pos, { 1, 1, 1 });
 for (auto& pair : g.conveyors)
 {
 GridPos off = pair.second.get_next_offset();
@@ -597,8 +614,9 @@ if (ins.count <= 0) ins.item_id = 0;
 }
 }
 }
-void draw_all_inserters()
+void draw_all_inserters(const Camera3D& cam)
 {
+float detailDistSq = game_settings.logistics_detail_dist * game_settings.logistics_detail_dist;
 for (const auto& gPair : world_grids)
 {
 const BuildGrid& g = gPair.second;
@@ -610,13 +628,17 @@ const inserter_node& ins = pair.second;
 if (ins.type_id >= inserter_types.size()) continue;
 inserter_const_data& info = inserter_types[ins.type_id];
 Vector3 worldPos = g.gridToWorld(pair.first);
+if (!IsSphereInFrustum(cam, worldPos, 8.7f)) continue;
+
+bool isDetailed = Vector3DistanceSqr(cam.position, worldPos) <= detailDistSq;
+
 Vector3 lFwd, lRight, lUp;
 ins.get_basis(lFwd, lRight, lUp);
 Vector3 fwd   = Vector3RotateByQuaternion(lFwd, g.rotation);
 Vector3 right = Vector3RotateByQuaternion(lRight, g.rotation);
 Vector3 up    = Vector3RotateByQuaternion(lUp, g.rotation);
 float t = 0.0f;
-if (ins.moving == 1 && info.speed_sec > 0.0f)
+if (isDetailed && ins.moving == 1 && info.speed_sec > 0.0f)
 {
 t = Clamp(1.0f - (ins.timer / info.speed_sec), 0.0f, 1.0f);
 }
@@ -627,11 +649,6 @@ Vector3 handPos = Vector3Add(worldPos, Vector3Scale(fwd, alongDist));
 handPos = Vector3Add(handPos, Vector3Scale(up, arcUp));
 if (info.model.meshCount > 0)
 {
-if (info.anims != nullptr && info.anim_count > 0)
-{
-int frame = (int)(t * (float)(info.anims->keyframeCount - 1));
-UpdateModelAnimation(info.model, *info.anims, frame);
-}
 Matrix matRot = {
 fwd.x,   up.x, right.x, 0.0f,
 fwd.y,   up.y, right.y, 0.0f,
@@ -639,9 +656,19 @@ fwd.z,   up.z, right.z, 0.0f,
 0.0f,    0.0f, 0.0f,    1.0f
 };
 Matrix matTrans = MatrixTranslate(worldPos.x, worldPos.y, worldPos.z);
+Matrix fullTransform = MatrixMultiply(matRot, matTrans);
+if (isDetailed && info.anims != nullptr && info.anim_count > 0 && ins.moving == 1)
+{
+int frame = (int)(t * (float)(info.anims->keyframeCount - 1));
+UpdateModelAnimation(info.model, *info.anims, frame);
 Model m = info.model;
-m.transform = MatrixMultiply(matRot, matTrans);
+m.transform = fullTransform;
 DrawModel(m, { 0.0f, 0.0f, 0.0f }, 1.0f, WHITE);
+}
+else
+{
+g_instancedBatcher.Submit(&info.model, fullTransform, worldPos, 8.7f, cam);
+}
 }
 else
 {
@@ -651,9 +678,13 @@ rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
 DrawCube({ 0, 0, 0 }, 2.4f, 2.4f, 2.4f, DARKGRAY);
 DrawCubeWires({ 0, 0, 0 }, 2.5f, 2.5f, 2.5f, (ins.filter_on == 1) ? PURPLE : GOLD);
 rlPopMatrix();
+if (isDetailed)
+{
 DrawLine3D(worldPos, handPos, SKYBLUE);
 DrawSphere(handPos, 0.45f, GOLD);
 }
+}
+if (!isDetailed) continue;
 if (ins.count > 0 && ins.item_id != 0)
 {
 unsigned itemId = (unsigned)ins.item_id;
@@ -689,4 +720,11 @@ DrawCube(handPos, 1.4f, 1.4f, 1.4f, ORANGE);
 }
 }
 }
+}
+
+void draw_all_inserters()
+{
+    Camera3D dummyCam{};
+    dummyCam.position = { 0.0f, 0.0f, 0.0f };
+    draw_all_inserters(dummyCam);
 }

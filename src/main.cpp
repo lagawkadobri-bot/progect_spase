@@ -1857,32 +1857,40 @@ qFeedTickTimer = 0.0f;
 }
 }
 
-    const float blockViewDistSq = game_settings.max_render_dist * game_settings.max_render_dist;
-    for (auto& gPair : world_grids)
-    {
-        BuildGrid& g = gPair.second;
-        for (auto& pair : g.blocks)
-        {
-            Vector3 bPos = g.gridToWorld(pair.first);
-            float dx = bPos.x - player.data.xyz.x;
-            float dy = bPos.y - player.data.xyz.y;
-            float dz = bPos.z - player.data.xyz.z;
-            bool outOfRange = (dx * dx + dy * dy + dz * dz) > blockViewDistSq;
-            pair.second.set_sleep(outOfRange);
-            if (!pair.second.sleeping())
-            {
-                pair.second.krawting();
-                pair.second.push_outputs_to_neighbors(g, pair.first);
-            }
-        }
-    }
-tick_all_conveyors();
-tick_all_inserters();
-tick_all_drills();
-tick_all_labs();
-tick_power_grids();
-
 float frameDt = GetFrameTime();
+const float blockViewDistSq = game_settings.max_render_dist * game_settings.max_render_dist;
+
+std::vector<BuildGrid*> activeGrids;
+activeGrids.reserve(world_grids.size());
+for (auto& gPair : world_grids)
+{
+    BuildGrid& g = gPair.second;
+    if (g.is_empty()) continue;
+
+    for (auto& pair : g.blocks)
+    {
+        Vector3 bPos = g.gridToWorld(pair.first);
+        float dx = bPos.x - player.data.xyz.x;
+        float dy = bPos.y - player.data.xyz.y;
+        float dz = bPos.z - player.data.xyz.z;
+        bool outOfRange = (dx * dx + dy * dy + dz * dz) > blockViewDistSq;
+        pair.second.set_sleep(outOfRange);
+    }
+    activeGrids.push_back(&g);
+}
+
+if (!activeGrids.empty())
+{
+    g_jobSystem.ParallelFor(activeGrids.size(), [&](size_t i, size_t workerId) {
+        BuildGrid& g = *activeGrids[i];
+        SimulateSingleGridTick(g, frameDt, workerId);
+        SimulateGridMiningPowerLab(g, frameDt, workerId);
+    }, 1);
+
+    FlushGridSimulationEvents();
+    FlushMiningPowerLabEvents();
+}
+
 UpdateBuildingLoopSounds(player.data.xyz, frameDt);
 UpdateMeteorSparks(frameDt);
 
@@ -1902,7 +1910,6 @@ mobCtx.use_chunk_streaming = true;
 
 MobUpdateResult mobRes = mob_manager.Update(mobCtx);
 turret_manager.Update(frameDt, mobRes);
-mob_manager.ProcessPlayerLaserShots(shots, player.cannon_damage, mobRes);
 player.apply_mob_events(mobRes);
 }
 
@@ -2133,7 +2140,7 @@ void InitGame()
     InitAudioDevice();
     LoadSettings();
     SetExitKey(KEY_NULL);
-    SetTargetFPS(60);
+    SetTargetFPS(500);
     DisableCursor();
     LoadGameFont();
     rlSetClipPlanes(1.0, 150000000.0);
@@ -2172,49 +2179,44 @@ void DrawMeteorsInstanced(const Camera3D& camera)
     }
 
 
-    std::array<std::future<void>, NUM_SHARDS> buildFutures;
-    for (int s = 0; s < NUM_SHARDS; s++)
-    {
-        buildFutures[s] = std::async(std::launch::async, [&, s]() {
-            if (!shards[s].dirty) return;
+    g_jobSystem.ParallelFor(NUM_SHARDS, [&](size_t sIdx, size_t /*workerId*/) {
+        int s = (int)sIdx;
+        if (!shards[s].dirty) return;
 
-            shards[s].transforms3D.assign(ore_types.size(), {});
-            shards[s].transforms2D.assign(ore_types.size(), {});
+        shards[s].transforms3D.assign(ore_types.size(), {});
+        shards[s].transforms2D.assign(ore_types.size(), {});
 
-            
-            for (const auto& cPair : shards[s].chunks)
+        for (const auto& cPair : shards[s].chunks)
+        {
+            // Логические чанки вокруг дальних баз не отправляются на отрисовку
+            if (!cPair.second.render_visible) continue;
+
+            for (const auto& m : cPair.second.meteors)
             {
-                // Логические чанки вокруг дальних баз не отправляются на отрисовку
-                if (!cPair.second.render_visible) continue;
+                if (m.radius == 0 || m.ore_idx >= ore_types.size()) continue;
 
-                for (const auto& m : cPair.second.meteors)
-                {
-                    if (m.radius == 0 || m.ore_idx >= ore_types.size()) continue;
+                Vector3 worldPos = m.spawn_grid.toWorld();
+                float dx = worldPos.x - camera.position.x;
+                float dy = worldPos.y - camera.position.y;
+                float dz = worldPos.z - camera.position.z;
+                float distSq = dx * dx + dy * dy + dz * dz;
 
-                    Vector3 worldPos = m.spawn_grid.toWorld();
-                    float dx = worldPos.x - camera.position.x;
-                    float dy = worldPos.y - camera.position.y;
-                    float dz = worldPos.z - camera.position.z;
-                    float distSq = dx * dx + dy * dy + dz * dz;
+                if (distSq > maxRenderDistSq) continue;
 
-                    if (distSq > maxRenderDistSq) continue;
+                float visualRadius = (float)m.radius * (float)radius_m;
 
-                    float visualRadius = (float)m.radius * (float)radius_m;
+                Matrix matScale = MatrixScale(visualRadius, visualRadius, visualRadius);
+                Matrix matTrans = MatrixTranslate(worldPos.x, worldPos.y, worldPos.z);
+                Matrix fullMat = MatrixMultiply(matScale, matTrans);
 
-                    Matrix matScale = MatrixScale(visualRadius, visualRadius, visualRadius);
-                    Matrix matTrans = MatrixTranslate(worldPos.x, worldPos.y, worldPos.z);
-                    Matrix fullMat = MatrixMultiply(matScale, matTrans);
-
-                    if (distSq <= lodSwitchDistSq)
-                        shards[s].transforms3D[m.ore_idx].push_back(fullMat);
-                    else
-                        shards[s].transforms2D[m.ore_idx].push_back(fullMat);
-                }
+                if (distSq <= lodSwitchDistSq)
+                    shards[s].transforms3D[m.ore_idx].push_back(fullMat);
+                else
+                    shards[s].transforms2D[m.ore_idx].push_back(fullMat);
             }
-            shards[s].dirty = false;
-        });
-    }
-    for (int s = 0; s < NUM_SHARDS; s++) buildFutures[s].wait();
+        }
+        shards[s].dirty = false;
+    }, 1);
 
     // 1. Сначала рисуем ближний 3D-слой (заполняет буфер глубины Early-Z для перекрытия фона)
     if (meteor3d.meshCount > 0)
@@ -2264,7 +2266,7 @@ void DrawWorld3D(const gg& player)
         player.draw(laserModel, laserBoomModel);
         DrawMeteorsInstanced(player.data.camera);
 
-        draw_all_foundations();
+        draw_all_foundations(player.data.camera);
 
         for (const auto& gPair : world_grids)
         {
@@ -2273,14 +2275,14 @@ void DrawWorld3D(const gg& player)
             {
                 if (!pair.second.sleeping())
                 {
-                    pair.second.draw(g, pair.first);
+                    pair.second.draw(g, pair.first, player.data.camera);
                 }
             }
         }
 
         draw_all_conveyors(player.data.camera);
         draw_conveyor_line_preview();
-        draw_all_inserters();
+        draw_all_inserters(player.data.camera);
         draw_all_drills();
         draw_all_labs();
         draw_all_power_poles();
@@ -2930,7 +2932,13 @@ int main()
     UnloadBlocksModels();
     UnloadAllPlanets();
     UnloadAllBiomesAndOres();
+    UnloadTechSounds();
     UnloadUiTextures();
+    if (gameFont.texture.id != 0)
+    {
+        UnloadFont(gameFont);
+        gameFont = { 0 };
+    }
     UnloadMesh(farQuadMesh);
     UnloadShader(farShader2D);
     UnloadShader(instancingShader);

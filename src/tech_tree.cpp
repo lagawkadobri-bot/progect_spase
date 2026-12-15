@@ -315,6 +315,8 @@ bool active_tech_needs_science(unsigned sci_id)
     return false;
 }
 
+static std::atomic<bool> pending_tech_complete_sound{ false };
+
 static void check_tech_completion(TechNode& node)
 {
     if (node.completed) return;
@@ -323,8 +325,15 @@ static void check_tech_completion(TechNode& node)
         if (node.req_lines[i].current < node.req_lines[i].required) return;
     }
     node.completed = true;
-    EnsureTechSoundsLoaded();
-    if (snd_tech_complete.frameCount > 0) PlaySound(snd_tech_complete);
+    if (std::this_thread::get_id() == std::thread::id())
+    {
+        pending_tech_complete_sound.store(true, std::memory_order_release);
+    }
+    else
+    {
+        EnsureTechSoundsLoaded();
+        if (snd_tech_complete.frameCount > 0) PlaySound(snd_tech_complete);
+    }
     TriggerTechCompletedPopup(node.title_desc);
 
     for (size_t q = 0; q < research_queue.size(); q++)

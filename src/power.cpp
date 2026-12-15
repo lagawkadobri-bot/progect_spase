@@ -1,8 +1,10 @@
 #include "structurs.hpp"
 #include "turrets.hpp"
 #include "player.hpp"
+#include "engine_core.hpp"
 #include <sstream>
 #include <queue>
+
 
 
 std::vector<power_const_data> power_types;
@@ -360,59 +362,76 @@ else lab.has_power = (info->power_usage >= 0);
 }
 turret_manager.SyncPowerWithGrid(g.id);
 }
+void SimulateSinglePowerGridTick(BuildGrid& g, float dt)
+{
+    for (uint32_t id = 1; id < (uint32_t)g.power_grids.size(); id++)
+    {
+        PowerGrid& grid = g.power_grids[id];
+        if (grid.net_power > 0)
+        {
+            if (grid.reserve < 1000.0f)
+            {
+                grid.reserve += (float)grid.net_power * dt;
+                if (grid.reserve > 1000.0f) grid.reserve = 1000.0f;
+            }
+            if (!grid.powered)
+            {
+                grid.powered = true;
+                broadcast_network_state(g, id, true);
+            }
+        }
+        else if (grid.net_power == 0)
+        {
+            if (!grid.powered && grid.reserve >= 400.0f)
+            {
+                grid.powered = true;
+                broadcast_network_state(g, id, true);
+            }
+        }
+        else
+        {
+            if (grid.reserve > 0.0f)
+            {
+                grid.reserve += (float)grid.net_power * dt;
+                if (grid.reserve <= 0.0f)
+                {
+                    grid.reserve = 0.0f;
+                    if (grid.powered)
+                    {
+                        grid.powered = false;
+                        broadcast_network_state(g, id, false);
+                    }
+                }
+            }
+            else if (grid.powered)
+            {
+                grid.powered = false;
+                broadcast_network_state(g, id, false);
+            }
+        }
+    }
+}
+
+void SimulateGridMiningPowerLab(BuildGrid& g, float dt, size_t workerId)
+{
+    SimulateSinglePowerGridTick(g, dt);
+    SimulateSingleGridDrills(g, dt, workerId);
+    SimulateSingleGridLabs(g, dt, workerId);
+}
+
+void FlushMiningPowerLabEvents()
+{
+    FlushDrillMiningEvents();
+    FlushLabScienceEvents();
+}
+
 void tick_power_grids()
 {
-float dt = GetFrameTime();
-for (auto& gPair : world_grids)
-{
-BuildGrid& g = gPair.second;
-for (uint32_t id = 1; id < (uint32_t)g.power_grids.size(); id++)
-{
-PowerGrid& grid = g.power_grids[id];
-if (grid.net_power > 0)
-{
-if (grid.reserve < 1000.0f)
-{
-grid.reserve += (float)grid.net_power * dt;
-if (grid.reserve > 1000.0f) grid.reserve = 1000.0f;
-}
-if (!grid.powered)
-{
-grid.powered = true;
-broadcast_network_state(g, id, true);
-}
-}
-else if (grid.net_power == 0)
-{
-if (!grid.powered && grid.reserve >= 400.0f)
-{
-grid.powered = true;
-broadcast_network_state(g, id, true);
-}
-}
-else
-{
-if (grid.reserve > 0.0f)
-{
-grid.reserve += (float)grid.net_power * dt;
-if (grid.reserve <= 0.0f)
-{
-grid.reserve = 0.0f;
-if (grid.powered)
-{
-grid.powered = false;
-broadcast_network_state(g, id, false);
-}
-}
-}
-else if (grid.powered)
-{
-grid.powered = false;
-broadcast_network_state(g, id, false);
-}
-}
-}
-}
+    float dt = GetFrameTime();
+    for (auto& gPair : world_grids)
+    {
+        SimulateSinglePowerGridTick(gPair.second, dt);
+    }
 }
 bool summon_power(slot& hand, Vector3 aimWorldPos)
 {
@@ -571,45 +590,53 @@ DrawLineEx(kneePos, endPos, 2.0f, lineCol);
 DrawTextRu(TextFormat("POWER GRID #%u | %s | [E] Radius [X] Del", pole.net_id, isPwr ? "ONLINE" : "BLACKOUT"), (int)kneePos.x + 6, (int)kneePos.y - 22, 15, WHITE);
 DrawTextRu(TextFormat("Balance: %s%d | Reserve: %.0f/1000", (netBal > 0 ? "+" : ""), netBal, resVal), (int)kneePos.x + 6, (int)kneePos.y + 6, 14, LIGHTGRAY);
 }
-void draw_all_power_poles()
+void draw_all_power_poles(const Camera3D* cam)
 {
-for (const auto& gPair : world_grids)
-{
-const BuildGrid& g = gPair.second;
-Vector3 axis; float angle;
-QuaternionToAxisAngle(g.rotation, &axis, &angle);
-for (const auto& pair : g.power_poles)
-{
-const power_node& pole = pair.second;
-const power_const_data* info = pole.get_info();
-int r = info ? info->radius : 0;
-Vector3 centerPos = g.gridToWorld(pair.first);
-float worldSize = (r * 2 + 1) * 10.0f;
-if (info && info->model != nullptr && info->model->meshCount > 0)
-{
-BoundingBox box = GetModelBoundingBox(*info->model);
-Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
-Vector3 meshSize = Vector3Subtract(box.max, box.min);
-float scaleX = (meshSize.x > 0.001f) ? (worldSize / meshSize.x) : 1.0f;
-float scaleY = (meshSize.y > 0.001f) ? (worldSize / meshSize.y) : 1.0f;
-float scaleZ = (meshSize.z > 0.001f) ? (worldSize / meshSize.z) : 1.0f;
-Model m = *info->model;
-Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
-Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
-Matrix matRot = QuaternionToMatrix(g.rotation);
-Matrix matPos = MatrixTranslate(centerPos.x, centerPos.y, centerPos.z);
-m.transform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matOffset, matScale), matRot), matPos);
-DrawModel(m, { 0.0f, 0.0f, 0.0f }, 1.0f, WHITE);
-}
-else
-{
-rlPushMatrix();
-rlTranslatef(centerPos.x, centerPos.y, centerPos.z);
-rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
-DrawCube({ 0, 0, 0 }, worldSize * 0.45f, worldSize - 0.5f, worldSize * 0.45f, pole.has_power ? GOLD : DARKGRAY);
-DrawCubeWires({ 0, 0, 0 }, worldSize, worldSize, worldSize, pole.has_power ? YELLOW : RED);
-rlPopMatrix();
-}
+    for (const auto& gPair : world_grids)
+    {
+        const BuildGrid& g = gPair.second;
+        Vector3 axis; float angle;
+        QuaternionToAxisAngle(g.rotation, &axis, &angle);
+
+        for (const auto& pair : g.power_poles)
+        {
+            const power_node& pole = pair.second;
+            const power_const_data* info = pole.get_info();
+            int r = info ? info->radius : 0;
+            Vector3 centerPos = g.gridToWorld(pair.first);
+            float worldSize = (r * 2 + 1) * 10.0f;
+            float boundingRadius = worldSize * 0.8660254f; // 0.5 * sqrt(3) * worldSize
+
+            // 1. Корпус опоры ЛЭП через GPU-батчер инстансинга
+            if (info && info->model != nullptr && info->model->meshCount > 0)
+            {
+                if (cam == nullptr || IsSphereInFrustum(*cam, centerPos, boundingRadius))
+                {
+                    BoundingBox box = GetModelBoundingBox(*info->model);
+                    Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
+                    Vector3 meshSize = Vector3Subtract(box.max, box.min);
+                    float scaleX = (meshSize.x > 0.001f) ? (worldSize / meshSize.x) : 1.0f;
+                    float scaleY = (meshSize.y > 0.001f) ? (worldSize / meshSize.y) : 1.0f;
+                    float scaleZ = (meshSize.z > 0.001f) ? (worldSize / meshSize.z) : 1.0f;
+
+                    Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
+                    Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
+                    Matrix matRot = QuaternionToMatrix(g.rotation);
+                    Matrix matPos = MatrixTranslate(centerPos.x, centerPos.y, centerPos.z);
+                    Matrix transform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matOffset, matScale), matRot), matPos);
+
+                    g_instancedBatcher.SubmitPreCulled(info->model, transform);
+                }
+            }
+            else if (cam == nullptr || IsSphereInFrustum(*cam, centerPos, boundingRadius))
+            {
+                rlPushMatrix();
+                rlTranslatef(centerPos.x, centerPos.y, centerPos.z);
+                rlRotatef(angle * RAD2DEG, axis.x, axis.y, axis.z);
+                DrawCube({ 0, 0, 0 }, worldSize * 0.45f, worldSize - 0.5f, worldSize * 0.45f, pole.has_power ? GOLD : DARKGRAY);
+                DrawCubeWires({ 0, 0, 0 }, worldSize, worldSize, worldSize, pole.has_power ? YELLOW : RED);
+                rlPopMatrix();
+            }
 if (has_inspected_power && inspected_power_target.grid_id == g.id && inspected_power_target.pos == pair.first && info)
 {
 float supSize = (info->supply_radius * 2 + 1) * 10.0f;

@@ -229,21 +229,58 @@ namespace
             }
         }
 
-        // 2. Проверка построек и фундаментов базы (world_grids)
+        // 2. Проверка построек и фундаментов базы (world_grids) с ранним отсевом по AABB и радиусу radius + 15.0f
+        const float maxQueryDist = radius + 15.0f;
+        const float maxQueryDistSq = maxQueryDist * maxQueryDist;
+
         for (const auto& gPair : world_grids)
         {
             const BuildGrid& g = gPair.second;
             if (g.is_empty()) continue;
 
-            // Быстрый отсев дальних баз (радиус базы с запасом 300 м)
+            // Ранний отсев дальних баз по дистанции до origin
             if (Vector3DistanceSqr(center, g.origin) > 300.0f * 300.0f)
                 continue;
+
+            // Переводим сферу проверки в локальное пространство грида и отсекаем по AABB постройки
+            Quaternion invRot = QuaternionInvert(g.rotation);
+            Vector3 localCenter = Vector3RotateByQuaternion(Vector3Subtract(center, g.origin), invRot);
+
+            float minX = 1e30f, minY = 1e30f, minZ = 1e30f;
+            float maxX = -1e30f, maxY = -1e30f, maxZ = -1e30f;
+            auto expandBounds = [&](GridPos gp)
+            {
+                float lx = gp.x * 10.0f;
+                float ly = gp.y * 10.0f;
+                float lz = gp.z * 10.0f;
+                if (lx < minX) minX = lx;
+                if (ly < minY) minY = ly;
+                if (lz < minZ) minZ = lz;
+                if (lx > maxX) maxX = lx;
+                if (ly > maxY) maxY = ly;
+                if (lz > maxZ) maxZ = lz;
+            };
+
+            for (const auto& bPair : g.blocks)       expandBounds(bPair.first);
+            for (const auto& fPair : g.foundations)  expandBounds(fPair.first);
+            for (const auto& dPair : g.drills)       expandBounds(dPair.first);
+            for (const auto& lPair : g.science_labs) expandBounds(lPair.first);
+            for (const auto& cPair : g.conveyors)    expandBounds(cPair.first);
+
+            if (localCenter.x < minX - maxQueryDist || localCenter.x > maxX + maxQueryDist ||
+                localCenter.y < minY - maxQueryDist || localCenter.y > maxY + maxQueryDist ||
+                localCenter.z < minZ - maxQueryDist || localCenter.z > maxZ + maxQueryDist)
+            {
+                continue;
+            }
 
             auto checkCellSphere = [&](GridPos gp, float cellHalfSize)
             {
                 Vector3 wp = g.gridToWorld(gp);
-                float sumR = radius + cellHalfSize;
                 float distSq = Vector3DistanceSqr(center, wp);
+                if (distSq > maxQueryDistSq) return;
+
+                float sumR = radius + cellHalfSize;
                 if (distSq < sumR * sumR)
                 {
                     float dist = std::sqrt(distSq);
@@ -255,11 +292,11 @@ namespace
                 }
             };
 
-            for (const auto& bPair : g.blocks)      checkCellSphere(bPair.first, 5.5f);
-            for (const auto& fPair : g.foundations) checkCellSphere(fPair.first, 5.5f);
-            for (const auto& dPair : g.drills)      checkCellSphere(dPair.first, 5.5f);
-            for (const auto& lPair : g.science_labs)checkCellSphere(lPair.first, 5.5f);
-            for (const auto& cPair : g.conveyors)   checkCellSphere(cPair.first, 4.5f);
+            for (const auto& bPair : g.blocks)       checkCellSphere(bPair.first, 5.5f);
+            for (const auto& fPair : g.foundations)  checkCellSphere(fPair.first, 5.5f);
+            for (const auto& dPair : g.drills)       checkCellSphere(dPair.first, 5.5f);
+            for (const auto& lPair : g.science_labs) checkCellSphere(lPair.first, 5.5f);
+            for (const auto& cPair : g.conveyors)    checkCellSphere(cPair.first, 4.5f);
         }
 
         if (hit)
@@ -269,6 +306,27 @@ namespace
         }
         return hit;
     }
+
+    // Быстрая проверка, находится ли точка в пределах 300 м от любой базы или внутри астероидного поля
+    bool HasNearbyBasesOrMeteors(Vector3 pos)
+    {
+        for (const auto& gPair : world_grids)
+        {
+            if (!gPair.second.is_empty() && Vector3DistanceSqr(pos, gPair.second.origin) <= 300.0f * 300.0f)
+                return true;
+        }
+
+        GridPos ch = WorldToChunkCoord(pos);
+        int sIdx = GetShardIndexForChunk(ch);
+        if (sIdx >= 0 && sIdx < NUM_SHARDS)
+        {
+            auto cIt = shards[sIdx].chunks.find(ch);
+            if (cIt != shards[sIdx].chunks.end() && !cIt->second.meteors.empty())
+                return true;
+        }
+        return false;
+    }
+
 }
 
 int MobIntRange::Roll() const
@@ -1066,13 +1124,15 @@ Vector3 MobManager::ComputeSmartSteering(MobInstance& mob, const MobType& type, 
         steerDir = Vector3Normalize(Vector3Add(steerDir, separation));
     }
 
-    // 3. Осмотр пути на 1 шаг вперёд (метеориты и постройки базы) и выбор свободного объезда
-    float lookAhead = myRadius + 8.0f;
-    Vector3 probePos = Vector3Add(mob.pos, Vector3Scale(steerDir, lookAhead));
-    Vector3 dummyPush;
-    float dummyPen = 0.0f;
+    // 3. Осмотр пути на 1 шаг вперёд только если рядом (в пределах 300 м) есть база или астероидное поле
+    if (HasNearbyBasesOrMeteors(mob.pos))
+    {
+        float lookAhead = myRadius + 8.0f;
+        Vector3 probePos = Vector3Add(mob.pos, Vector3Scale(steerDir, lookAhead));
+        Vector3 dummyPush;
+        float dummyPen = 0.0f;
 
-    if (CheckWorldObstacleSphere(probePos, myRadius + 1.0f, dummyPush, dummyPen))
+        if (CheckWorldObstacleSphere(probePos, myRadius + 1.0f, dummyPush, dummyPen))
     {
         Vector3 right = Vector3CrossProduct(steerDir, mob.up);
         if (Vector3LengthSqr(right) < 0.001f)
@@ -1102,10 +1162,11 @@ Vector3 MobManager::ComputeSmartSteering(MobInstance& mob, const MobType& type, 
             }
         }
 
-        // Если со всех сторон плотно зажато — уходим вдоль нормали выталкивания препятствия
-        if (!foundClear)
-        {
-            steerDir = Vector3Normalize(Vector3Add(steerDir, Vector3Scale(dummyPush, 1.5f)));
+            // Если со всех сторон плотно зажато — уходим вдоль нормали выталкивания препятствия
+            if (!foundClear)
+            {
+                steerDir = Vector3Normalize(Vector3Add(steerDir, Vector3Scale(dummyPush, 1.5f)));
+            }
         }
     }
 
@@ -1503,182 +1564,199 @@ for (int i = 0; i < 3; ++i)
 if (mob.attack_cooldowns[i] > 0.0f)
 mob.attack_cooldowns[i] = std::max(0.0f, mob.attack_cooldowns[i] - dt);
 }
-for (auto& sec : mob.patrol_sectors)
-sec.time_since_visited += dt;
-bool foundFear = false;
-Vector3 fearPos = { 0.0f, 0.0f, 0.0f };
-float bestFearDist = type.sense_fear;
-float distToPlayer = Vector3Distance(mob.pos, ctx.player_pos);
-if (type.sense_fear > 0.0f && ContainsId(type.fear_ids, 0) && distToPlayer <= bestFearDist)
-{
-foundFear = true;
-fearPos = ctx.player_pos;
-bestFearDist = distToPlayer;
-}
-if (type.sense_fear > 0.0f && !type.fear_ids.empty())
-{
-for (const auto& other : active_mobs)
-{
-if (other.uid == mob.uid) continue;
-if (!ContainsId(type.fear_ids, other.type_id)) continue;
-float d = Vector3Distance(mob.pos, other.pos);
-if (d <= bestFearDist)
-{
-foundFear = true;
-fearPos = other.pos;
-bestFearDist = d;
-}
-}
-}
-if (foundFear)
-{
-mob.state = MobAIState::FLEE;
-mob.has_target = false;
-Vector3 away = Vector3Subtract(mob.pos, fearPos);
-if (Vector3LengthSqr(away) < 0.001f) away = mob.forward;
-away = Vector3Normalize(away);
-if (type.run_speed > 0.0f)
-{
-mob.vel = Vector3Scale(away, type.run_speed);
-mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
-SnapMobToSurfaceOrSpace(mob, type);
-UpdateOrientation(mob, away, mob.up, dt);
-}
-return;
-}
-bool hasHealAttack = false;
-for (const auto& atk : type.attacks)
-{
-if (atk.enabled && atk.damage.min_val < 0)
-hasHealAttack = true;
-}
-bool foundEnemy = false;
-bool enemyIsPlayer = false;
-uint64_t enemyMobUid = 0;
-Vector3 enemyPos = { 0.0f, 0.0f, 0.0f };
-float bestTargetDist = 1e30f;
-if (type.sense_aggro > 0.0f && ContainsId(type.aggressive_ids, 0) && distToPlayer <= type.sense_aggro)
-{
-foundEnemy = true;
-enemyIsPlayer = true;
-enemyPos = ctx.player_pos;
-bestTargetDist = distToPlayer;
-}
-    for (const auto& other : active_mobs)
+    for (auto& sec : mob.patrol_sectors)
+        sec.time_since_visited += dt;
+
+    mob.sense_timer -= dt;
+    bool runFullSensorScan = (mob.sense_timer <= 0.0f);
+    if (runFullSensorScan)
     {
-        // Само-цель (для авто-спавна ульем) выбирается только если поблизости нет реальных врагов (игрока)
-        bool isSelf = (other.uid == mob.uid);
-        if (isSelf && !ContainsId(type.aggressive_ids, type.id))
-            continue;
+        mob.sense_timer = 0.20f + RandFloat(0.0f, 0.08f);
 
-        float d = isSelf ? (type.sense_aggro * 0.99f) : Vector3Distance(mob.pos, other.pos);
-
-        if (type.sense_aggro > 0.0f && ContainsId(type.aggressive_ids, other.type_id) && d <= type.sense_aggro)
+        bool foundFear = false;
+        Vector3 fearPos = { 0.0f, 0.0f, 0.0f };
+        float bestFearDist = type.sense_fear;
+        float distToPlayer = Vector3Distance(mob.pos, ctx.player_pos);
+        if (type.sense_fear > 0.0f && ContainsId(type.fear_ids, 0) && distToPlayer <= bestFearDist)
         {
-            if (d < bestTargetDist)
+            foundFear = true;
+            fearPos = ctx.player_pos;
+            bestFearDist = distToPlayer;
+        }
+        if (type.sense_fear > 0.0f && !type.fear_ids.empty())
+        {
+            for (const auto& other : active_mobs)
             {
-                foundEnemy = true;
-                enemyIsPlayer = false;
-                enemyMobUid = other.uid;
-                enemyPos = other.pos;
-                bestTargetDist = d;
+                if (other.uid == mob.uid) continue;
+                if (!ContainsId(type.fear_ids, other.type_id)) continue;
+                float d = Vector3Distance(mob.pos, other.pos);
+                if (d <= bestFearDist)
+                {
+                    foundFear = true;
+                    fearPos = other.pos;
+                    bestFearDist = d;
+                }
+            }
+        }
+        if (foundFear)
+        {
+            mob.state = MobAIState::FLEE;
+            mob.has_target = false;
+            Vector3 away = Vector3Subtract(mob.pos, fearPos);
+            if (Vector3LengthSqr(away) < 0.001f) away = mob.forward;
+            away = Vector3Normalize(away);
+            if (type.run_speed > 0.0f)
+            {
+                mob.vel = Vector3Scale(away, type.run_speed);
+                mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+                SnapMobToSurfaceOrSpace(mob, type);
+                UpdateOrientation(mob, away, mob.up, dt);
+            }
+            return;
+        }
+
+        bool hasHealAttack = false;
+        for (const auto& atk : type.attacks)
+        {
+            if (atk.enabled && atk.damage.min_val < 0)
+                hasHealAttack = true;
+        }
+
+        bool foundEnemy = false;
+        bool enemyIsPlayer = false;
+        uint64_t enemyMobUid = 0;
+        Vector3 enemyPos = { 0.0f, 0.0f, 0.0f };
+        float bestTargetDist = 1e30f;
+
+        if (type.sense_aggro > 0.0f && ContainsId(type.aggressive_ids, 0) && distToPlayer <= type.sense_aggro)
+        {
+            foundEnemy = true;
+            enemyIsPlayer = true;
+            enemyPos = ctx.player_pos;
+            bestTargetDist = distToPlayer;
+        }
+
+        for (const auto& other : active_mobs)
+        {
+            // Само-цель (для авто-спавна ульем) выбирается только если поблизости нет реальных врагов (игрока)
+            bool isSelf = (other.uid == mob.uid);
+            if (isSelf && !ContainsId(type.aggressive_ids, type.id))
+                continue;
+
+            float d = isSelf ? (type.sense_aggro * 0.99f) : Vector3Distance(mob.pos, other.pos);
+
+            if (type.sense_aggro > 0.0f && ContainsId(type.aggressive_ids, other.type_id) && d <= type.sense_aggro)
+            {
+                if (d < bestTargetDist)
+                {
+                    foundEnemy = true;
+                    enemyIsPlayer = false;
+                    enemyMobUid = other.uid;
+                    enemyPos = other.pos;
+                    bestTargetDist = d;
+                }
+            }
+            else if (hasHealAttack && type.sense_friendly > 0.0f && ContainsId(type.friendly_ids, other.type_id) && d <= type.sense_friendly)
+            {
+                const MobType* otherType = GetMobType(other.type_id);
+                if (otherType && otherType->max_hp > 0 && other.hp < otherType->max_hp && d < bestTargetDist)
+                {
+                    foundEnemy = true;
+                    enemyIsPlayer = false;
+                    enemyMobUid = other.uid;
+                    enemyPos = other.pos;
+                    bestTargetDist = d;
+                }
             }
         }
 
-else if (hasHealAttack && type.sense_friendly > 0.0f && ContainsId(type.friendly_ids, other.type_id) && d <= type.sense_friendly)
-{
-const MobType* otherType = GetMobType(other.type_id);
-if (otherType && otherType->max_hp > 0 && other.hp < otherType->max_hp && d < bestTargetDist)
-{
-foundEnemy = true;
-enemyIsPlayer = false;
-enemyMobUid = other.uid;
-enemyPos = other.pos;
-bestTargetDist = d;
-}
-}
-}
-    if (foundEnemy)
-    {
-        mob.has_target = true;
-        mob.target_is_player = enemyIsPlayer;
-        mob.target_kind = enemyIsPlayer ? MobTargetKind::PLAYER : MobTargetKind::MOB;
-        mob.target_mob_uid = enemyMobUid;
-        mob.last_known_target_pos = enemyPos;
-        mob.memory_timer = type.chase_memory_time;
+        if (foundEnemy)
+        {
+            mob.has_target = true;
+            mob.target_is_player = enemyIsPlayer;
+            mob.target_kind = enemyIsPlayer ? MobTargetKind::PLAYER : MobTargetKind::MOB;
+            mob.target_mob_uid = enemyMobUid;
+            mob.last_known_target_pos = enemyPos;
+            mob.memory_timer = type.chase_memory_time;
+        }
+        else
+        {
+            // Если живых врагов рядом нет — проверяем турели и стены базы в радиусе агра
+            float reqPower = 0.0f;
+            if (EvaluateBestBaseTarget(mob, type, reqPower))
+            {
+                float myPower = (float)std::max(1, mob.hp) * std::max(1.0f, EstimateMobDPS(type));
+                // Если в соло сил не хватает и моб подвижный — организуем рейд с сородичами
+                if (myPower < reqPower && (type.run_speed > 0.0f || type.base_speed > 0.0f) && mob.state != MobAIState::RAID_ASSAULT)
+                {
+                    FormOrJoinRaid(mob, type, reqPower);
+                }
+                else if (mob.raid_id == 0)
+                {
+                    mob.state = MobAIState::CHASE;
+                }
+            }
+        }
     }
-    else
+
+    // Между тиками сенсора (и при отсутствии новой цели) сопровождаем уже захваченную цель
+    if (mob.has_target)
     {
-        // Если живых врагов рядом нет — проверяем турели и стены базы в радиусе агра
-        float reqPower = 0.0f;
-        if (EvaluateBestBaseTarget(mob, type, reqPower))
+        if (mob.target_kind == MobTargetKind::PLAYER)
         {
-            float myPower = (float)std::max(1, mob.hp) * std::max(1.0f, EstimateMobDPS(type));
-            // Если в соло сил не хватает и моб подвижный — организуем рейд с сородичами
-            if (myPower < reqPower && (type.run_speed > 0.0f || type.base_speed > 0.0f) && mob.state != MobAIState::RAID_ASSAULT)
+            mob.last_known_target_pos = ctx.player_pos;
+        }
+        else if (mob.target_kind == MobTargetKind::MOB)
+        {
+            bool stillAlive = false;
+            for (const auto& other : active_mobs)
             {
-                FormOrJoinRaid(mob, type, reqPower);
+                if (other.uid == mob.target_mob_uid)
+                {
+                    mob.last_known_target_pos = other.pos;
+                    stillAlive = true;
+                    break;
+                }
             }
-            else if (mob.raid_id == 0)
+            if (!stillAlive)
+                mob.memory_timer = 0.0f;
+        }
+        else if (mob.target_kind == MobTargetKind::TURRET)
+        {
+            bool turretAlive = false;
+            for (const auto& t : turret_manager.GetAllTurrets())
             {
-                mob.state = MobAIState::CHASE;
+                if (t.uid == mob.target_turret_uid && t.hp > 0)
+                {
+                    turretAlive = true;
+                    break;
+                }
+            }
+            if (!turretAlive)
+                mob.memory_timer = 0.0f;
+        }
+
+        else if (mob.target_kind == MobTargetKind::WALL_OR_BLOCK)
+        {
+            auto gIt = world_grids.find(mob.target_grid_id);
+            if (gIt == world_grids.end() ||
+                (!gIt->second.foundations.count(mob.target_grid_pos) &&
+                 !gIt->second.blocks.count(mob.target_grid_pos) &&
+                 !gIt->second.drills.count(mob.target_grid_pos) &&
+                 !gIt->second.science_labs.count(mob.target_grid_pos)))
+            {
+                mob.memory_timer = 0.0f;
             }
         }
-        else if (mob.has_target)
-        {
-            if (mob.target_kind == MobTargetKind::PLAYER)
-                mob.last_known_target_pos = ctx.player_pos;
-            else if (mob.target_kind == MobTargetKind::MOB)
-            {
-                bool stillAlive = false;
-                for (const auto& other : active_mobs)
-                {
-                    if (other.uid == mob.target_mob_uid)
-                    {
-                        mob.last_known_target_pos = other.pos;
-                        stillAlive = true;
-                        break;
-                    }
-                }
-                if (!stillAlive)
-                    mob.memory_timer = 0.0f;
-            }
-            else if (mob.target_kind == MobTargetKind::TURRET)
-            {
-                bool turretAlive = false;
-                for (const auto& t : turret_manager.GetAllTurrets())
-                {
-                    if (t.uid == mob.target_turret_uid && t.hp > 0)
-                    {
-                        turretAlive = true;
-                        break;
-                    }
-                }
-                if (!turretAlive)
-                    mob.memory_timer = 0.0f;
-            }
-            else if (mob.target_kind == MobTargetKind::WALL_OR_BLOCK)
-            {
-                auto gIt = world_grids.find(mob.target_grid_id);
-                if (gIt == world_grids.end() ||
-                    (!gIt->second.foundations.count(mob.target_grid_pos) &&
-                     !gIt->second.blocks.count(mob.target_grid_pos) &&
-                     !gIt->second.drills.count(mob.target_grid_pos) &&
-                     !gIt->second.science_labs.count(mob.target_grid_pos)))
-                {
-                    mob.memory_timer = 0.0f;
-                }
-            }
 
-            mob.memory_timer -= dt;
-            if (mob.memory_timer <= 0.0f)
-            {
-                mob.has_target = false;
-                mob.target_kind = MobTargetKind::NONE;
-                mob.raid_id = 0;
-                mob.is_raid_leader = false;
-                mob.is_raid_tank = false;
-            }
+        mob.memory_timer -= dt;
+        if (mob.memory_timer <= 0.0f)
+        {
+            mob.has_target = false;
+            mob.target_kind = MobTargetKind::NONE;
+            mob.raid_id = 0;
+            mob.is_raid_leader = false;
+            mob.is_raid_tank = false;
         }
     }
 
@@ -2177,22 +2255,27 @@ void MobManager::Draw3D(const Camera3D& cam, float enemyRenderDist) const
 {
     float renderLimit = std::max(50.0f, enemyRenderDist);
     float renderLimitSq = renderLimit * renderLimit;
+    constexpr float TEMP_VISUAL_SCALE = 5.0f;
 
-for (const auto& mob : active_mobs)
-{
-const MobType* type = GetMobType(mob.type_id);
-if (!type) continue;
-if (Vector3DistanceSqr(cam.position, mob.pos) > renderLimitSq)
-continue;
-Color tint = (mob.hit_flash_timer > 0.0f && type->max_hp > 0) ? RED : WHITE;
-Model* mdl = nullptr;
-if (!type->model_path.empty() && type->model_path != "none")
-{
-auto it = model_cache.find(type->model_path);
-if (it != model_cache.end() && it->second.meshCount > 0)
-mdl = const_cast<Model*>(&it->second);
-}
-        constexpr float TEMP_VISUAL_SCALE = 5.0f;
+    for (const auto& mob : active_mobs)
+    {
+        const MobType* type = GetMobType(mob.type_id);
+        if (!type) continue;
+
+        float boundingRadius = GetMobBoundingRadius(*type) * TEMP_VISUAL_SCALE;
+        if (!IsSphereInFrustum(cam, mob.pos, boundingRadius))
+            continue;
+
+        if (Vector3DistanceSqr(cam.position, mob.pos) > renderLimitSq)
+            continue;
+        Color tint = (mob.hit_flash_timer > 0.0f && type->max_hp > 0) ? RED : WHITE;
+        Model* mdl = nullptr;
+        if (!type->model_path.empty() && type->model_path != "none")
+        {
+            auto it = model_cache.find(type->model_path);
+            if (it != model_cache.end() && it->second.meshCount > 0)
+                mdl = const_cast<Model*>(&it->second);
+        }
 
         if (mdl)
         {
@@ -2226,11 +2309,15 @@ mdl = const_cast<Model*>(&it->second);
 
     for (const auto& proj : projectiles)
     {
+        float projVisualRadius = proj.radius * TEMP_VISUAL_SCALE;
+        if (!IsSphereInFrustum(cam, proj.pos, projVisualRadius))
+            continue;
+
         if (Vector3DistanceSqr(cam.position, proj.pos) > renderLimitSq)
             continue;
 
         Color pCol = (proj.damage < 0) ? LIME : RED;
-        DrawSphere(proj.pos, proj.radius * 5.0f, pCol);
+        DrawSphere(proj.pos, projVisualRadius, pCol);
     }
 
 }

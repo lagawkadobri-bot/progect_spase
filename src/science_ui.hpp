@@ -80,7 +80,9 @@ bool raycast_lab(const Camera3D& cam, float maxDist, GridTarget& outTarget, floa
 void dismantle_lab(GridTarget target, class inventori& inv, Vector3 dropPos);
 bool insert_item_to_lab(BuildGrid& g, GridPos pos, unsigned item_id, unsigned count = 1);
 void tick_all_labs();
-void draw_all_labs();
+void SimulateSingleGridLabs(BuildGrid& g, float dt, size_t workerId);
+void FlushLabScienceEvents();
+void draw_all_labs(const Camera3D* cam = nullptr);
 void draw_lab_preview(const lab_const_data& info, Vector3 aimWorldPos, uint8_t rotation = 0);
 void draw_lab_gui(class inventori& inv, Vector3 dropPos);
 void draw_lab_hud_tooltip(const Camera3D& cam);

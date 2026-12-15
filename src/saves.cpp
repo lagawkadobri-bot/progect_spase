@@ -1,11 +1,14 @@
 #include "structurs.hpp"
 #include "planets.hpp"
 #include "mobs.hpp"
+#include "turrets.hpp"
 #include <sstream>
 #include <ctime>
 #include <iomanip>
+#include <thread>
 
 extern MobManager mob_manager;
+extern TurretManager turret_manager;
 
 std::filesystem::path active_mod_dir;
 std::string active_mod_name = "Base";
@@ -107,6 +110,37 @@ std::ifstream OpenModConfig(const std::string& filename)
     return std::ifstream(filename);
 }
 
+static std::string BinaryToHex(const std::string& bin)
+{
+    static const char hexChars[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(bin.size() * 2);
+    for (unsigned char c : bin)
+    {
+        out.push_back(hexChars[(c >> 4) & 0x0F]);
+        out.push_back(hexChars[c & 0x0F]);
+    }
+    return out;
+}
+
+static std::string HexToBinary(const std::string& hex)
+{
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        return 0;
+    };
+    std::string out;
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i + 1 < hex.size(); i += 2)
+    {
+        unsigned char b = (unsigned char)((hexVal(hex[i]) << 4) | hexVal(hex[i + 1]));
+        out.push_back((char)b);
+    }
+    return out;
+}
+
 bool SaveGameToFile(const gg& player, const std::string& customName)
 {
     std::filesystem::path savesDir("saves");
@@ -131,8 +165,7 @@ bool SaveGameToFile(const gg& player, const std::string& customName)
         : customName;
 
     std::filesystem::path fullPath = savesDir / PathFromUtf8(fileName);
-    std::ofstream out(fullPath);
-    if (!out.is_open()) return false;
+    std::ostringstream out;
 
     // 1. Заголовок
     out << "# HEADER\n";
@@ -308,14 +341,15 @@ out << droped[i].xyz.x << " " << droped[i].xyz.y << " " << droped[i].xyz.z << " 
 
 for (size_t p = 0; p < world_planets.size(); p++)
 {
-    if (!world_planets[p].removed_cells.empty())
+    std::ostringstream terrainBinStream(std::ios::binary);
+    SavePlanetTerrainMods(world_planets[p], terrainBinStream);
+    std::string rawTerrainBytes = terrainBinStream.str();
+    if (!rawTerrainBytes.empty())
     {
-        out << "\n# PLANET_REMOVED " << world_planets[p].id << " " << world_planets[p].removed_cells.size() << "\n";
-        for (const auto& cell : world_planets[p].removed_cells)
-        {
-            out << cell.tri_id << " " << cell.layer << "\n";
-        }
+        out << "\n# PLANET_TERRAIN_RLE " << world_planets[p].id << "\n";
+        out << BinaryToHex(rawTerrainBytes) << "\n";
     }
+
     if (!world_planets[p].removed_ores.empty())
     {
         out << "\n# PLANET_ORES_REMOVED " << world_planets[p].id << " " << world_planets[p].removed_ores.size() << "\n";
@@ -342,7 +376,28 @@ for (size_t i = 0; i < activeMobs.size(); i++)
         << m.planet_id << "\n";
 }
 
-out.close();
+const auto& allTurrets = turret_manager.GetAllTurrets();
+out << "\n# TURRETS " << allTurrets.size() << "\n";
+for (size_t i = 0; i < allTurrets.size(); i++)
+{
+    const TurretInstance& t = allTurrets[i];
+    out << t.uid << " " << t.type_id << " " << t.grid_id << " "
+        << t.anchor.x << " " << t.anchor.y << " " << t.anchor.z << " "
+        << (int)t.rotation << " " << t.hp << " " << t.ammo_count << " "
+        << (int)static_cast<uint8_t>(t.target_mode) << " "
+        << t.yaw_rad << " " << t.pitch_rad << "\n";
+}
+
+std::string serializedData = out.str();
+std::thread([fullPath, payload = std::move(serializedData)]() {
+    std::ofstream fileOut(fullPath, std::ios::binary);
+    if (fileOut.is_open())
+    {
+        fileOut.write(payload.data(), (std::streamsize)payload.size());
+        fileOut.close();
+    }
+}).detach();
+
 return true;
 }
 void UpdateAutoSaveTimer(const gg& player)
@@ -412,6 +467,7 @@ if (lines.size() < 7) return false;
 ResetWorldForNewGame(player);
 player.reset_physics();
 mob_manager.ClearAllMobs();
+turret_manager.ClearAllTurrets();
 visited_chunks.clear();
 modified_meteors.clear();
 for (int s = 0; s < NUM_SHARDS; s++)
@@ -457,6 +513,7 @@ struct SavedGridState { GridPos anchor; float reserve; bool powered; };
 std::vector< SavedGridState > savedGrids;
 BuildGrid curGrid;
 bool inGridBlock = false;
+int currentPlanetSectionId = -1;
 in.open(filepath);
 std::string section;
 while (std::getline(in, line))
@@ -468,6 +525,11 @@ if (trimmed[0] == '#')
 {
 std::istringstream hss(trimmed.substr(1));
 hss >> section;
+if (section == "PLANET_TERRAIN_RLE" || section == "PLANET_ORES_REMOVED")
+{
+    currentPlanetSectionId = -1;
+    hss >> currentPlanetSectionId;
+}
 if (section == "TECH_QUEUE")
 {
 int qCnt = 0;
@@ -747,13 +809,22 @@ else if (section == "DROPS")
 }
 else if (section == "PLANET_REMOVED")
 {
-    uint32_t tid = 0;
-    unsigned lyr = 0;
-    if (iss >> tid >> lyr)
+    // Секция устарела после обновления структуры PlanetData — безопасно пропускаем при загрузке старых сейвов
+}
+else if (section == "PLANET_TERRAIN_RLE")
+{
+    std::string hexPayload;
+    if (iss >> hexPayload && !hexPayload.empty())
     {
+        std::string binBytes = HexToBinary(hexPayload);
+        std::istringstream binIn(binBytes, std::ios::binary);
         for (size_t p = 0; p < world_planets.size(); p++)
         {
-            world_planets[p].removed_cells.insert({ tid, (uint16_t)lyr });
+            if (currentPlanetSectionId == -1 || (int)world_planets[p].id == currentPlanetSectionId)
+            {
+                LoadPlanetTerrainMods(world_planets[p], binIn);
+                break;
+            }
         }
     }
 }
@@ -764,7 +835,10 @@ else if (section == "PLANET_ORES_REMOVED")
     {
         for (size_t p = 0; p < world_planets.size(); p++)
         {
-            world_planets[p].removed_ores.insert(nid);
+            if (currentPlanetSectionId == -1 || (int)world_planets[p].id == currentPlanetSectionId)
+            {
+                world_planets[p].removed_ores.insert(nid);
+            }
         }
     }
 }
@@ -786,7 +860,7 @@ else if (section == "MOBS")
             >> spawnPos.x >> spawnPos.y >> spawnPos.z
             >> planetId)
     {
-        uint64_t spawnedUid = mob_manager.SpawnMob(typeId, pos, savedSummonerUid);
+        uint64_t spawnedUid = mob_manager.SpawnMob(typeId, pos, savedSummonerUid, savedUid);
         if (spawnedUid != 0)
         {
             auto& mobs = mob_manager.GetActiveMobsMutable();
@@ -806,8 +880,26 @@ else if (section == "MOBS")
         }
     }
 }
+else if (section == "TURRETS")
+{
+    TurretInstance t;
+    int rotInt = 0, modeInt = 0;
+    if (iss >> t.uid >> t.type_id >> t.grid_id
+            >> t.anchor.x >> t.anchor.y >> t.anchor.z
+            >> rotInt >> t.hp >> t.ammo_count >> modeInt
+            >> t.yaw_rad >> t.pitch_rad)
+    {
+        t.rotation = (uint8_t)(rotInt & 0x03);
+        t.target_mode = static_cast<TurretTargetMode>(modeInt);
+        turret_manager.RestoreTurret(t);
+    }
+}
 }
 in.close();
+for (const auto& gPair : world_grids)
+{
+    turret_manager.SyncPowerWithGrid(gPair.first);
+}
 sync_unlocked_recipes();
 player.reset_physics();
 

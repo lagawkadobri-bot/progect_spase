@@ -1,6 +1,8 @@
 #include "structurs.hpp"
 #include "turrets.hpp"
 #include "player.hpp"
+#include "engine_core.hpp"
+#include "settings.hpp"
 #include "rlgl.h"
 #include <unordered_set>
 #include <sstream>
@@ -229,6 +231,34 @@ bool insert_item_to_conveyor(BuildGrid& g, GridPos pos, unsigned item_id, unsign
     return false;
 }
 
+static ConvShapeModel compute_conveyor_shape_model(const BuildGrid& g, GridPos pos, const conv_handle& h)
+{
+    if (h.dir == 2 || h.dir == 3) return CONV_MODEL_VERTICAL;
+    Vector3 dirVec, rightVec, normalVec;
+    h.get_basis(dirVec, rightVec, normalVec);
+    GridPos backPos  = { pos.x - (int)std::round(dirVec.x),   pos.y - (int)std::round(dirVec.y),   pos.z - (int)std::round(dirVec.z) };
+    GridPos rightPos = { pos.x + (int)std::round(rightVec.x), pos.y + (int)std::round(rightVec.y), pos.z + (int)std::round(rightVec.z) };
+    GridPos leftPos  = { pos.x - (int)std::round(rightVec.x), pos.y - (int)std::round(rightVec.y), pos.z - (int)std::round(rightVec.z) };
+
+    auto feedsIntoMe = [&](GridPos neighborPos) -> bool {
+        auto it = g.conveyors.find(neighborPos);
+        if (it == g.conveyors.end()) return false;
+        GridPos nOff = it->second.get_next_offset();
+        return (neighborPos.x + nOff.x == pos.x && neighborPos.y + nOff.y == pos.y && neighborPos.z + nOff.z == pos.z);
+    };
+
+    bool inBack  = feedsIntoMe(backPos);
+    bool inLeft  = feedsIntoMe(leftPos);
+    bool inRight = feedsIntoMe(rightPos);
+    if (inBack && inLeft && inRight) return CONV_MODEL_CROSS;
+    if (inBack && inLeft)            return CONV_MODEL_T_LEFT;
+    if (inBack && inRight)           return CONV_MODEL_T_RIGHT;
+    if (inLeft && inRight)           return CONV_MODEL_T_SIDES;
+    if (inLeft && !inBack)           return CONV_MODEL_TURN_L;
+    if (inRight && !inBack)          return CONV_MODEL_TURN_R;
+    return CONV_MODEL_STRAIGHT;
+}
+
 void ping_unconnected_conveyors(BuildGrid& g)
 {
     static const std::array<GridPos, 6> dirs = {{
@@ -238,7 +268,11 @@ void ping_unconnected_conveyors(BuildGrid& g)
     for (auto& pair : g.conveyors)
     {
         conv_handle& h = pair.second;
-        if (h.connected == 1 || h.type_id >= conv_types.size()) continue;
+        if (h.type_id >= conv_types.size()) continue;
+
+        h.cached_shape = (uint32_t)compute_conveyor_shape_model(g, pair.first, h);
+
+        if (h.connected == 1) continue;
 
         const conv_const_data& info = conv_types[h.type_id];
         if (info.fluid_mode == FLUID_ONLY)
@@ -299,10 +333,12 @@ bool summon_conveyor(slot& hand, Vector3 aimWorldPos, uint8_t dir, uint8_t roll)
 
     conv_payload payload{};
     payload.hp = conv_types[foundType].max_hp;
+    payload.owner_pos = xyz;
     attach_building_to_power(g, xyz, { 1, 1, 1 }, conv_types[foundType].power_usage, true, payload.net_id, payload.has_power);
 
     g.conv_pool.push_back(payload);
     g.conveyors.emplace(xyz, h);
+    g.mark_solid_box(xyz, { 1, 1, 1 });
 
     ping_unconnected_conveyors(g);
     PlayRandomBuildSound();
@@ -519,10 +555,12 @@ void UpdateConveyorLineBuild(bool buildDown, bool buildReleased, bool cancelOrMe
 
             conv_payload payload{};
             payload.hp = conv_types[g_convLine.conv_type_idx].max_hp;
+            payload.owner_pos = p;
             attach_building_to_power(g, p, { 1, 1, 1 }, conv_types[g_convLine.conv_type_idx].power_usage, true, payload.net_id, payload.has_power);
 
             g.conv_pool.push_back(payload);
             g.conveyors.emplace(p, h);
+            g.mark_solid_box(p, { 1, 1, 1 });
             builtCount++;
         }
 
@@ -613,7 +651,7 @@ return true;
 }
 return false;
 }
-static bool try_send_to_target(BuildGrid& g, GridPos senderPos, GridPos targetPos, unsigned itemId, unsigned count, bool allowDirectFactory)
+static bool try_send_to_target(BuildGrid& g, GridPos senderPos, GridPos targetPos, unsigned itemId, unsigned count, bool allowDirectFactory, size_t workerId = SIZE_MAX)
 {
 if (itemId == 0 || count == 0) return false;
 if (insert_item_to_conveyor(g, targetPos, itemId, count, false, senderPos))
@@ -642,8 +680,16 @@ if (targetPos.x >= bPair.first.x && targetPos.x < bPair.first.x + sz.x &&
 
         if (turret_manager.CanInsertAmmoAt(g.id, targetPos, itemId))
         {
-            if (turret_manager.InsertAmmoAt(g.id, targetPos, itemId, count))
+            if (workerId == SIZE_MAX)
             {
+                if (turret_manager.InsertAmmoAt(g.id, targetPos, itemId, count))
+                {
+                    return true;
+                }
+            }
+            else
+            {
+                QueueGridTurretAmmoInsert(workerId, g.id, targetPos, itemId, count);
                 return true;
             }
         }
@@ -652,15 +698,11 @@ if (targetPos.x >= bPair.first.x && targetPos.x < bPair.first.x + sz.x &&
     return false;
 }
 
-void tick_all_conveyors()
+void tick_grid_conveyors(BuildGrid& g, float dt, size_t workerId)
 {
-    float dt = GetFrameTime();
     static const std::array<GridPos, 6> allDirs = {{
         { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }
     }};
-for (auto& gPair : world_grids)
-{
-BuildGrid& g = gPair.second;
 for (auto& pair : g.conveyors)
 {
 conv_handle& h = pair.second;
@@ -696,7 +738,7 @@ if (nConv != g.conveyors.end())
 const conv_payload& npPayload = g.conv_pool[nConv->second.pool_idx];
 if (npPayload.s1 == p.s1 && npPayload.s3 + 1 >= p.s3) continue;
 }
-if (try_send_to_target(g, pair.first, np, p.s1, 1, info.direct_factory))
+if (try_send_to_target(g, pair.first, np, p.s1, 1, info.direct_factory, workerId))
 {
 p.s3 -= 1;
 if (p.s3 == 0) p.s1 = 0;
@@ -714,14 +756,14 @@ if (hasLane1)
 if (p.timer_lane1 > 0.0f) p.timer_lane1 -= dt;
 else if (info.use_stack_counts)
 {
-if (h.connected == 1 && p.s1 != 0 && p.s3 > 0 && try_send_to_target(g, pair.first, nextPos, p.s1, p.s3, info.direct_factory))
+if (h.connected == 1 && p.s1 != 0 && p.s3 > 0 && try_send_to_target(g, pair.first, nextPos, p.s1, p.s3, info.direct_factory, workerId))
 {
 p.s1 = 0; p.s3 = 0; p.timer_lane1 = info.speed_sec;
 }
 }
 else
 {
-if (p.s1 != 0 && h.connected == 1 && try_send_to_target(g, pair.first, nextPos, p.s1, 1, info.direct_factory))
+if (p.s1 != 0 && h.connected == 1 && try_send_to_target(g, pair.first, nextPos, p.s1, 1, info.direct_factory, workerId))
 p.s1 = 0;
 if (p.s1 == 0 && p.s3 != 0)
 {
@@ -737,14 +779,14 @@ if (hasLane2)
 if (p.timer_lane2 > 0.0f) p.timer_lane2 -= dt;
 else if (info.use_stack_counts)
 {
-if (h.connected == 1 && p.s2 != 0 && p.s4 > 0 && try_send_to_target(g, pair.first, nextPos, p.s2, p.s4, info.direct_factory))
+if (h.connected == 1 && p.s2 != 0 && p.s4 > 0 && try_send_to_target(g, pair.first, nextPos, p.s2, p.s4, info.direct_factory, workerId))
 {
 p.s2 = 0; p.s4 = 0; p.timer_lane2 = info.speed_sec;
 }
 }
 else
 {
-if (p.s2 != 0 && h.connected == 1 && try_send_to_target(g, pair.first, nextPos, p.s2, 1, info.direct_factory))
+if (p.s2 != 0 && h.connected == 1 && try_send_to_target(g, pair.first, nextPos, p.s2, 1, info.direct_factory, workerId))
 p.s2 = 0;
 if (p.s2 == 0 && p.s4 != 0)
 {
@@ -756,6 +798,14 @@ else p.timer_lane2 = info.speed_sec;
 }
 }
 }
+
+void tick_all_conveyors()
+{
+    float dt = GetFrameTime();
+    for (auto& gPair : world_grids)
+    {
+        tick_grid_conveyors(gPair.second, dt, SIZE_MAX);
+    }
 }
 bool raycast_conveyor(const Camera3D& cam, float maxDist, GridTarget& outTarget, float& outDist)
 {
@@ -839,23 +889,22 @@ uint32_t lastIdx = (uint32_t)g.conv_pool.size() - 1;
 if (deadIdx < lastIdx)
 {
 g.conv_pool[deadIdx] = g.conv_pool[lastIdx];
-for (auto& pair : g.conveyors)
+auto movedIt = g.conveyors.find(g.conv_pool[deadIdx].owner_pos);
+if (movedIt != g.conveyors.end())
 {
-if (pair.second.pool_idx == lastIdx)
-{
-pair.second.pool_idx = deadIdx;
-break;
-}
+movedIt->second.pool_idx = deadIdx;
 }
 }
 g.conv_pool.pop_back();
 g.conveyors.erase(it);
+g.unmark_solid_box(target.pos, { 1, 1, 1 });
 for (auto& pair : g.conveyors)
 {
 GridPos off = pair.second.get_next_offset();
 GridPos nextPos = { pair.first.x + off.x, pair.first.y + off.y, pair.first.z + off.z };
 if (nextPos == target.pos) pair.second.connected = 0;
 }
+ping_unconnected_conveyors(g);
 }
 void draw_conveyor_hud_tooltip(const Camera3D& cam)
 {
@@ -938,31 +987,7 @@ Vector3 outConeBase   = Vector3Subtract(outArrowEnd, Vector3Scale(dirVec, 1.3f))
 DrawCylinderEx(outArrowStart, outConeBase, 0.22f, 0.22f, 6, GOLD);
 DrawCylinderEx(outConeBase, outArrowEnd, 0.65f, 0.0f, 8, GOLD);
 }
-static ConvShapeModel get_conveyor_shape_model(const BuildGrid& g, GridPos pos, const conv_handle& h)
-{
-if (h.dir == 2 || h.dir == 3) return CONV_MODEL_VERTICAL;
-Vector3 dirVec, rightVec, normalVec;
-h.get_basis(dirVec, rightVec, normalVec);
-GridPos backPos  = { pos.x - (int)std::round(dirVec.x),   pos.y - (int)std::round(dirVec.y),   pos.z - (int)std::round(dirVec.z) };
-GridPos rightPos = { pos.x + (int)std::round(rightVec.x), pos.y + (int)std::round(rightVec.y), pos.z + (int)std::round(rightVec.z) };
-GridPos leftPos  = { pos.x - (int)std::round(rightVec.x), pos.y - (int)std::round(rightVec.y), pos.z - (int)std::round(rightVec.z) };
-auto feedsIntoMe = [&](GridPos neighborPos) -> bool {
-auto it = g.conveyors.find(neighborPos);
-if (it == g.conveyors.end()) return false;
-GridPos nOff = it->second.get_next_offset();
-return (neighborPos.x + nOff.x == pos.x && neighborPos.y + nOff.y == pos.y && neighborPos.z + nOff.z == pos.z);
-};
-bool inBack  = feedsIntoMe(backPos);
-bool inLeft  = feedsIntoMe(leftPos);
-bool inRight = feedsIntoMe(rightPos);
-if (inBack && inLeft && inRight) return CONV_MODEL_CROSS;
-if (inBack && inLeft)            return CONV_MODEL_T_LEFT;
-if (inBack && inRight)           return CONV_MODEL_T_RIGHT;
-if (inLeft && inRight)           return CONV_MODEL_T_SIDES;
-if (inLeft && !inBack)           return CONV_MODEL_TURN_L;
-if (inRight && !inBack)          return CONV_MODEL_TURN_R;
-return CONV_MODEL_STRAIGHT;
-}
+// Форма конвейера кэшируется в conv_handle::cached_shape при вызове ping_unconnected_conveyors(g)
 void draw_all_conveyors(const Camera3D& cam)
 {
 auto drawFlatItem = [](unsigned itemId, Vector3 itemPos, Vector3 dirVec, Vector3 rightVec, Vector3 normalVec, float halfSize)
@@ -1007,12 +1032,17 @@ if (h.type_id >= conv_types.size() || h.pool_idx >= g.conv_pool.size()) continue
 const conv_const_data& info = conv_types[h.type_id];
 const conv_payload& p = g.conv_pool[h.pool_idx];
 Vector3 worldPos = g.gridToWorld(pair.first);
+if (!IsSphereInFrustum(cam, worldPos, 8.7f)) continue;
+
+float detailDistSq = game_settings.logistics_detail_dist * game_settings.logistics_detail_dist;
+float camDistSq = Vector3DistanceSqr(cam.position, worldPos);
+
 Vector3 lDir, lRight, lNorm;
 h.get_basis(lDir, lRight, lNorm);
 Vector3 dirVec    = Vector3RotateByQuaternion(lDir, g.rotation);
 Vector3 rightVec  = Vector3RotateByQuaternion(lRight, g.rotation);
 Vector3 normalVec = Vector3RotateByQuaternion(lNorm, g.rotation);
-ConvShapeModel shapeIdx = get_conveyor_shape_model(g, pair.first, h);
+ConvShapeModel shapeIdx = (h.cached_shape < CONV_MODEL_COUNT) ? (ConvShapeModel)h.cached_shape : CONV_MODEL_STRAIGHT;
 Model* activeModel = info.models[shapeIdx];
 if (activeModel == nullptr) activeModel = info.models.front();
 if (activeModel != nullptr && activeModel->meshCount > 0)
@@ -1024,9 +1054,7 @@ dirVec.z,   normalVec.z, rightVec.z, 0.0f,
 0.0f,       0.0f,        0.0f,       1.0f
 };
 Matrix matTrans = MatrixTranslate(worldPos.x, worldPos.y, worldPos.z);
-Model m = *activeModel;
-m.transform = MatrixMultiply(matRot, matTrans);
-DrawModel(m, { 0.0f, 0.0f, 0.0f }, 1.0f, WHITE);
+g_instancedBatcher.Submit(activeModel, MatrixMultiply(matRot, matTrans), worldPos, 8.7f, cam);
 }
 else
 {
@@ -1047,6 +1075,7 @@ Vector3 arrowStart = Vector3Add(Vector3Subtract(worldPos, Vector3Scale(dirVec, 3
 Vector3 arrowEnd   = Vector3Add(Vector3Add(worldPos, Vector3Scale(dirVec, 4.0f)), Vector3Scale(normalVec, 1.2f));
 DrawLine3D(arrowStart, arrowEnd, GOLD);
 }
+if (camDistSq > detailDistSq) continue;
 float laneShift = (info.lanes == 2) ? -2.0f : 0.0f;
 float t1 = Clamp(1.0f - (p.timer_lane1 / info.speed_sec), 0.0f, 1.0f);
 if (info.use_stack_counts)
