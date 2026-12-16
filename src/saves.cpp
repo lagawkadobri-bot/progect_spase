@@ -475,7 +475,7 @@ for (int s = 0; s < NUM_SHARDS; s++)
 shards[s].chunks.clear();
 shards[s].dirty = true;
 }
-
+ 
 size_t idx = 1; // Пропускаем строку заголовка
 world_seed = std::stoi(lines[idx++]);
 {

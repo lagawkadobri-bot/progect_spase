@@ -7,7 +7,7 @@ git config user.name $GIT_NAME
 git config user.email $GIT_EMAIL
 
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-$commitMessage = "оптимизацыя + настройки. возможно всё сломалось...: $timestamp"
+$commitMessage = "оптимизацыя + настройки: $timestamp"
 
 Write-Host "Adding files..." -ForegroundColor Cyan
 git add -A
