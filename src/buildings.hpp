@@ -188,9 +188,9 @@ struct conv_payload
     float timer_lane1 = 0.0f;
     float timer_lane2 = 0.0f;
     uint32_t net_id = 0;
-    bool has_power = false;
-    int hp = 60;
     GridPos owner_pos = { 0, 0, 0 };
+    uint16_t hp = 60;
+    bool has_power = false;
 };
 
 struct inserter_const_data
@@ -340,29 +340,27 @@ struct BuildGrid;
 class bloks
 {
 private:
+    double sleep_timestamp = 0.0;
     unsigned type_id = 0;
     unsigned active_recipe_idx = 0;
+    uint32_t grid_id = 0;
+    float time = 0.0f;
     bool flag_aktiw = false;
     bool is_sleeping = false;
-    float time = 0.0f;
-    double sleep_timestamp = 0.0;
-    uint32_t grid_id = 0;
 
 public:
-    uint8_t in1 = 0;
-    uint8_t in2 = 0;
-    uint8_t in3 = 0;
+    uint32_t net_id = 0;
+    int hp = 100;
     slot out1_slot = { 0, 0 };
     slot out2_slot = { 0, 0 };
-
+    uint16_t in1 = 0;
+    uint16_t in2 = 0;
+    uint16_t in3 = 0;
     uint8_t dir = 0;
     uint8_t roll = 0;
     bool recipe_menu_open = false;
-
-    uint32_t net_id = 0;
     bool has_power = false;
     bool power_applied = false;
-    int hp = 100;
 
     bloks(unsigned block_type_id = 0);
 
@@ -412,9 +410,13 @@ struct BuildGrid
 
     mutable std::unordered_set<GridPos, GridPosHash> solid_cells;
     mutable bool solid_cells_dirty = true;
+    mutable GridPos bounds_min = { 0, 0, 0 };
+    mutable GridPos bounds_max = { 0, 0, 0 };
+    mutable bool bounds_dirty = true;
 
     void mark_solid_box(GridPos anchor, BlockSize sz)
     {
+        bounds_dirty = true;
         if (solid_cells_dirty) return;
         for (int x = anchor.x; x < anchor.x + sz.x; x++)
             for (int y = anchor.y; y < anchor.y + sz.y; y++)
@@ -424,6 +426,7 @@ struct BuildGrid
 
     void unmark_solid_box(GridPos anchor, BlockSize sz)
     {
+        bounds_dirty = true;
         if (solid_cells_dirty) return;
         for (int x = anchor.x; x < anchor.x + sz.x; x++)
             for (int y = anchor.y; y < anchor.y + sz.y; y++)
@@ -431,9 +434,15 @@ struct BuildGrid
                     solid_cells.erase({ x, y, z });
     }
 
-    void invalidate_solid_cache() { solid_cells_dirty = true; }
+    void invalidate_solid_cache()
+    {
+        solid_cells_dirty = true;
+        bounds_dirty = true;
+    }
+
     void rebuild_solid_cells_cache() const;
     bool is_cell_solid_cached(GridPos cell) const;
+    void get_local_bounds(GridPos& outMin, GridPos& outMax) const;
 
     Vector3 gridToWorld(GridPos gp) const
     {

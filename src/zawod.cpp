@@ -6,6 +6,7 @@
 #include "engine_core.hpp"
 
 std::vector<bloks_const_data> blocks_id;
+std::vector<Matrix> g_blockOffsetScaleMats;
 GridTarget opened_block_target = { 0, { 0, 0, 0 } };
 bool has_opened_block = false;
 uint8_t build_block_rot = 0;
@@ -218,6 +219,7 @@ void LoadBlocksData()
 {
     UnloadBlocksModels();
     blocks_id.clear();
+    g_blockOffsetScaleMats.clear();
     LoadBuildSoundsInternal();
 
     size_t workerCount = g_jobSystem.IsInitialized() ? g_jobSystem.GetWorkerCount() : std::max<size_t>(1, std::thread::hardware_concurrency());
@@ -298,7 +300,29 @@ void LoadBlocksData()
         if (iss >> arm && arm >= 0) info.armor = arm;
         if (iss >> reqFound) info.requires_foundation = (reqFound != 0);
 
+        Matrix offsetScale = MatrixIdentity();
+        if (info.model != nullptr && info.model->meshCount > 0)
+        {
+            BlockSize baseSz = info.get_size();
+            float baseW = baseSz.x * 10.0f;
+            float baseH = baseSz.y * 10.0f;
+            float baseD = baseSz.z * 10.0f;
+
+            BoundingBox box = GetModelBoundingBox(*info.model);
+            Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
+            Vector3 meshSize = Vector3Subtract(box.max, box.min);
+
+            float scaleX = (meshSize.x > 0.001f) ? (baseW / meshSize.x) : 1.0f;
+            float scaleY = (meshSize.y > 0.001f) ? (baseH / meshSize.y) : 1.0f;
+            float scaleZ = (meshSize.z > 0.001f) ? (baseD / meshSize.z) : 1.0f;
+
+            Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
+            Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
+            offsetScale = MatrixMultiply(matOffset, matScale);
+        }
+
         blocks_id.push_back(info);
+        g_blockOffsetScaleMats.push_back(offsetScale);
     }
 
     file.close();
@@ -569,25 +593,16 @@ void bloks::draw(const BuildGrid& g, GridPos anchor, const Camera3D& cam) const
 
     if (info && info->model != nullptr && info->model->meshCount > 0)
     {
-        float baseW = baseSz.x * 10.0f;
-        float baseH = baseSz.y * 10.0f;
-        float baseD = baseSz.z * 10.0f;
-
-        BoundingBox box = GetModelBoundingBox(*info->model);
-        Vector3 meshCenter = Vector3Lerp(box.min, box.max, 0.5f);
-        Vector3 meshSize = Vector3Subtract(box.max, box.min);
-
-        float scaleX = (meshSize.x > 0.001f) ? (baseW / meshSize.x) : 1.0f;
-        float scaleY = (meshSize.y > 0.001f) ? (baseH / meshSize.y) : 1.0f;
-        float scaleZ = (meshSize.z > 0.001f) ? (baseD / meshSize.z) : 1.0f;
-
-        Matrix matOffset = MatrixTranslate(-meshCenter.x, -meshCenter.y, -meshCenter.z);
-        Matrix matScale = MatrixScale(scaleX, scaleY, scaleZ);
+        Matrix matOffsetScale = MatrixIdentity();
+        if (g_blockOffsetScaleMats.size() != 0 && type_id != g_blockOffsetScaleMats.size())
+        {
+            matOffsetScale = g_blockOffsetScaleMats.at(type_id);
+        }
         Matrix matRot = QuaternionToMatrix(fullRot);
         Matrix matPos = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
-
-        Matrix fullTransform = MatrixMultiply(MatrixMultiply(MatrixMultiply(matOffset, matScale), matRot), matPos);
-        g_instancedBatcher.Submit(info->model, fullTransform, worldCenter, boundRadius, cam);
+        Matrix fullTransform = MatrixMultiply(MatrixMultiply(matOffsetScale, matRot), matPos);
+        Model* mdlPtr = info->model;
+        g_instancedBatcher.Submit(mdlPtr, fullTransform, worldCenter, boundRadius, cam);
     }
     else
     {
@@ -1113,7 +1128,7 @@ DrawRectangleLines(barX, barY, barW, 14, WHITE);
 static double lastClickTime = 0.0;
 static int lastClickedSlotId = -1;
 bool isShiftHeld = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-auto renderMachineSlot = [&](int slotUid, int sx, int sy, unsigned reqId, unsigned curCount, bool isInput, uint8_t* inputStorage, slot* outputStorage)
+auto renderMachineSlot = [&](int slotUid, int sx, int sy, unsigned reqId, unsigned curCount, bool isInput, uint16_t* inputStorage, slot* outputStorage)
 {
 Rectangle r = { (float)sx, (float)sy, (float)slotSize, (float)slotSize };
 bool hover = CheckCollisionPointRec(mouse, r);
@@ -1266,6 +1281,28 @@ void resolve_blocks_collision(Vector3& playerPos, Vector3& playerVel, int& playe
     for (const auto& gPair : world_grids)
     {
         const BuildGrid& g = gPair.second;
+        if (g.is_empty()) continue;
+
+        GridPos bMinGrid, bMaxGrid;
+        g.get_local_bounds(bMinGrid, bMaxGrid);
+
+        Vector3 localBoundsCenter = {
+            (bMinGrid.x + bMaxGrid.x) * 5.0f,
+            (bMinGrid.y + bMaxGrid.y) * 5.0f,
+            (bMinGrid.z + bMaxGrid.z) * 5.0f
+        };
+        Vector3 worldBoundsCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localBoundsCenter, g.rotation));
+
+        float spanX = (float)(bMaxGrid.x - bMinGrid.x + 1) * 10.0f;
+        float spanY = (float)(bMaxGrid.y - bMinGrid.y + 1) * 10.0f + 15.0f; // запас на сваи фундаментов
+        float spanZ = (float)(bMaxGrid.z - bMinGrid.z + 1) * 10.0f;
+        float gridBroadRadius = std::sqrt(spanX * spanX + spanY * spanY + spanZ * spanZ) * 0.5f + playerRadius + 15.0f;
+
+        if (Vector3DistanceSqr(playerPos, worldBoundsCenter) > gridBroadRadius * gridBroadRadius)
+        {
+            continue;
+        }
+
         Quaternion invRot = QuaternionInvert(g.rotation);
 
         auto testLocalAABB = [&](GridPos anchor, BlockSize sz) {

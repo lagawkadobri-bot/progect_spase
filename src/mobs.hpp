@@ -147,10 +147,33 @@ struct MobType
     MobOnHitAction on_hit_action;
 };
 
-struct PatrolSector
+struct PendingMobSummon
 {
-    Vector3 center = { 0.0f, 0.0f, 0.0f };
-    float time_since_visited = 0.0f;
+    int summon_mob_id = 0;
+    Vector3 spawn_pos = { 0.0f, 0.0f, 0.0f };
+    uint64_t summoner_uid = 0;
+};
+
+struct PendingRaidRequest
+{
+    size_t mob_index = 0;
+    float required_power = 0.0f;
+};
+
+struct MobAIScratch
+{
+    std::vector<std::string> sounds_to_play;
+    std::vector<struct MobProjectile> spawned_projectiles;
+    std::vector<PendingMobSummon> pending_summons;
+    std::vector<PendingRaidRequest> raid_requests;
+
+    void Clear()
+    {
+        sounds_to_play.clear();
+        spawned_projectiles.clear();
+        pending_summons.clear();
+        raid_requests.clear();
+    }
 };
 
 struct MobProjectile
@@ -200,11 +223,11 @@ struct MobInstance
 
     MobAIState state = MobAIState::IDLE;
 
-    // Привязка к зоне спавна и сетка 25x25м
+    // Привязка к зоне спавна и лёгкое патрулирование на лету
     Vector3 spawn_pos = { 0.0f, 0.0f, 0.0f };
     int planet_id = -1;
-    std::vector<PatrolSector> patrol_sectors;
-    int current_sector_idx = -1;
+    Vector3 current_patrol_target = { 0.0f, 0.0f, 0.0f };
+    bool has_patrol_target = false;
     float dwell_timer = 0.0f;
     float sector_travel_timer = 0.0f;
     float sector_max_travel_time = 2.0f;
@@ -308,6 +331,16 @@ private:
     std::unordered_map<std::string, Model> model_cache;
     std::unordered_map<std::string, Sound> sound_cache;
 
+    // Статические модели примитивов для пакетного GPU-инстансинга снарядов и заглушек
+    mutable Model fallback_sphere_model = { 0 };
+    mutable Model fallback_cube_model = { 0 };
+
+    // Пространственная хеш-сетка (ячейка 40м) и индекс поиска мобов по UID за O(1)
+    std::unordered_map<GridPos, std::vector<size_t>, GridPosHash> spatial_grid;
+    std::unordered_map<uint64_t, size_t> uid_to_index;
+    std::vector<size_t> sim_mob_indices;
+    std::vector<MobAIScratch> ai_scratch_pool;
+
     uint64_t next_mob_uid = 1;
     uint64_t next_proj_uid = 1;
     float auto_spawn_timer = 0.0f;
@@ -316,9 +349,8 @@ private:
     Model* GetOrLoadModel(const std::string& path);
     void PlayCachedSound(const std::string& path);
 
-    // Генерация сетки патрулирования 25x25м
-    void BuildPatrolGrid(MobInstance& mob, const MobType& type) const;
-    int SelectNextPatrolSector(const MobInstance& mob) const;
+    // Генерация случайной точки патрулирования на лету в радиусе max_wander_radius
+    Vector3 GenerateRandomPatrolPoint(const MobInstance& mob, const MobType& type) const;
 
     // Проверка попадания в хитбокс моба (SPHERE / OBB с +X вперёд)
     bool CheckSphereHitbox(const MobInstance& mob, const MobType& type, Vector3 point, float sphereRadius) const;
@@ -343,8 +375,8 @@ private:
     void UpdateRaidsCoordination(float dt);
 
     // ИИ, сенсоры и стрельба
-    void UpdateMobAI(MobInstance& mob, const MobType& type, const MobUpdateContext& ctx, MobUpdateResult& outResult);
-    void ExecuteAttack(MobInstance& mob, const MobType& type, int slotIdx, Vector3 aimTargetPos, const MobUpdateContext& ctx);
+    void UpdateMobAI(size_t mobIndex, MobInstance& mob, const MobType& type, const MobUpdateContext& ctx, MobUpdateResult& outResult, MobAIScratch* scratch = nullptr);
+    void ExecuteAttack(MobInstance& mob, const MobType& type, int slotIdx, Vector3 aimTargetPos, const MobUpdateContext& ctx, MobAIScratch* scratch = nullptr);
     void UpdateProjectiles(const MobUpdateContext& ctx, MobUpdateResult& outResult);
     void UpdateAutoSpawn(const MobUpdateContext& ctx);
 
@@ -364,6 +396,7 @@ public:
     // Ручной и системный спавн моба (summonerUid = 0 для обычного спавна, forceUid > 0 при загрузке из сохранения)
     uint64_t SpawnMob(int typeId, Vector3 worldPos, uint64_t summonerUid = 0, uint64_t forceUid = 0);
     void ClearAllMobs();
+    void RebuildUidIndex();
 
     // API синхронизации с чанками (4x4x4 км)
     std::vector<MobInstance> ExtractMobsInChunk(GridPos chunkCoord);

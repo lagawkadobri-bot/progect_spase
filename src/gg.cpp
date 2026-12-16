@@ -351,37 +351,51 @@ void gg::shoot()
         apply_mob_events(mobRes);
     }
 
+    GridPos shotBaseChunk = WorldToChunkCoord(data.xyz);
+
     for (int i = (int)shots.size() - 1; i >= 0; i--)
     {
         Vector3 sPos = shots[i].pos;
         bool hitMeteor = false;
 
-        for (int s = 0; s < NUM_SHARDS && !hitMeteor; s++)
+        for (int dxCh = -1; dxCh <= 1 && !hitMeteor; dxCh++)
         {
-            const auto& mList = shards[s].meteors;
-            for (size_t m = 0; m < mList.size(); m++)
+            for (int dyCh = -1; dyCh <= 1 && !hitMeteor; dyCh++)
             {
-                const meteor& met = mList[m];
-                if (met.radius == 0 || met.hp == 0) continue;
-
-                float r = (float)met.radius * (float)radius_m;
-                Vector3 mPos = met.spawn_grid.toWorld();
-
-                // 1. Сверхбыстрое отсечение по осям (AABB) без квадратных корней
-                float dx = sPos.x - mPos.x;
-                if (std::fabs(dx) > r) continue;
-
-                float dy = sPos.y - mPos.y;
-                if (std::fabs(dy) > r) continue;
-
-                float dz = sPos.z - mPos.z;
-                if (std::fabs(dz) > r) continue;
-
-                // 2. Проверка попадания через квадрат расстояния (без sqrtf)
-                if ((dx * dx + dy * dy + dz * dz) <= (r * r))
+                for (int dzCh = -1; dzCh <= 1 && !hitMeteor; dzCh++)
                 {
-                    hitMeteor = true;
-                    break;
+                    GridPos checkChunk = { shotBaseChunk.x + dxCh, shotBaseChunk.y + dyCh, shotBaseChunk.z + dzCh };
+                    int sIdx = GetShardIndexForChunk(checkChunk);
+
+                    auto chunkIt = shards[sIdx].chunks.find(checkChunk);
+                    if (chunkIt == shards[sIdx].chunks.end()) continue;
+
+                    const auto& mList = chunkIt->second.meteors;
+                    for (size_t m = 0; m < mList.size(); m++)
+                    {
+                        const meteor& met = mList[m];
+                        if (met.radius == 0 || met.hp == 0) continue;
+
+                        float r = (float)met.radius * (float)radius_m;
+                        Vector3 mPos = met.spawn_grid.toWorld();
+
+                        // 1. Сверхбыстрое отсечение по осям (AABB) без квадратных корней
+                        float dx = sPos.x - mPos.x;
+                        if (std::fabs(dx) > r) continue;
+
+                        float dy = sPos.y - mPos.y;
+                        if (std::fabs(dy) > r) continue;
+
+                        float dz = sPos.z - mPos.z;
+                        if (std::fabs(dz) > r) continue;
+
+                        // 2. Проверка попадания через квадрат расстояния (без sqrtf)
+                        if ((dx * dx + dy * dy + dz * dz) <= (r * r))
+                        {
+                            hitMeteor = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -545,79 +559,92 @@ void gg::move()
             data.xyz = nextPos;
         }
 
-        // 3. ОПТИМИЗИРОВАННАЯ ПРОВЕРКА СТОЛКНОВЕНИЙ ПО ВСЕМ 4 ШАРДАМ
+        // 3. ОПТИМИЗИРОВАННАЯ ПРОВЕРКА СТОЛКНОВЕНИЙ В ОКРЕСТНОСТИ 3x3x3 ЧАНКОВ ВОКРУГ ИГРОКА
         const float playerRadius = 1.5f;
         bool hardHitOccurred = false;
         bool softHitOccurred = false;
 
-        for (int s = 0; s < NUM_SHARDS; s++)
+        GridPos playerBaseChunk = WorldToChunkCoord(data.xyz);
+        for (int dxCh = -1; dxCh <= 1; dxCh++)
         {
-            const auto& mList = shards[s].meteors;
-            for (size_t i = 0; i < mList.size(); i++)
+            for (int dyCh = -1; dyCh <= 1; dyCh++)
             {
-                const meteor& met = mList[i];
-                if (met.radius == 0 || met.hp == 0) continue;
-
-                Vector3 mPos = met.spawn_grid.toWorld();
-                float hitRadius = ((float)met.radius * radius_m) + playerRadius;
-
-                float dx = data.xyz.x - mPos.x;
-                if (std::fabs(dx) >= hitRadius) continue;
-
-                float dy = data.xyz.y - mPos.y;
-                if (std::fabs(dy) >= hitRadius) continue;
-
-                float dz = data.xyz.z - mPos.z;
-                if (std::fabs(dz) >= hitRadius) continue;
-
-                float distSq = dx * dx + dy * dy + dz * dz;
-                if (distSq < (hitRadius * hitRadius))
+                for (int dzCh = -1; dzCh <= 1; dzCh++)
                 {
-                    float dist = std::sqrt(distSq);
-                    Vector3 pushNormal = (dist > 0.0001f)
-                        ? Vector3{ dx / dist, dy / dist, dz / dist }
-                        : Vector3{ 0.0f, 1.0f, 0.0f };
+                    GridPos checkChunk = { playerBaseChunk.x + dxCh, playerBaseChunk.y + dyCh, playerBaseChunk.z + dzCh };
+                    int sIdx = GetShardIndexForChunk(checkChunk);
 
-                    float penetration = hitRadius - dist;
-                    if (penetration < 0.0f) penetration = 0.0f;
+                    auto chunkIt = shards[sIdx].chunks.find(checkChunk);
+                    if (chunkIt == shards[sIdx].chunks.end()) continue;
 
-                    data.xyz = Vector3Add(mPos, Vector3Scale(pushNormal, hitRadius + 0.05f));
-
-                    float impactSpeed = Vector3Length(data.speed_enertion);
-                    if (impactSpeed >= 1.5f)
+                    const auto& mList = chunkIt->second.meteors;
+                    for (size_t i = 0; i < mList.size(); i++)
                     {
-                        float meteorWorldRad = (float)met.radius * radius_m;
-                        Vector3 hitPoint = Vector3Add(mPos, Vector3Scale(pushNormal, meteorWorldRad));
+                        const meteor& met = mList[i];
+                        if (met.radius == 0 || met.hp == 0) continue;
 
-                        Texture2D meteorTex = { 0 };
-                        const OreType& oreInfo = met.get_ore_info();
-                        if (oreInfo.tex3d.id != 0)
+                        Vector3 mPos = met.spawn_grid.toWorld();
+                        float hitRadius = ((float)met.radius * radius_m) + playerRadius;
+
+                        float dx = data.xyz.x - mPos.x;
+                        if (std::fabs(dx) >= hitRadius) continue;
+
+                        float dy = data.xyz.y - mPos.y;
+                        if (std::fabs(dy) >= hitRadius) continue;
+
+                        float dz = data.xyz.z - mPos.z;
+                        if (std::fabs(dz) >= hitRadius) continue;
+
+                        float distSq = dx * dx + dy * dy + dz * dz;
+                        if (distSq < (hitRadius * hitRadius))
                         {
-                            meteorTex = oreInfo.tex3d;
+                            float dist = std::sqrt(distSq);
+                            Vector3 pushNormal = (dist > 0.0001f)
+                                ? Vector3{ dx / dist, dy / dist, dz / dist }
+                                : Vector3{ 0.0f, 1.0f, 0.0f };
+
+                            float penetration = hitRadius - dist;
+                            if (penetration < 0.0f) penetration = 0.0f;
+
+                            data.xyz = Vector3Add(mPos, Vector3Scale(pushNormal, hitRadius + 0.05f));
+
+                            float impactSpeed = Vector3Length(data.speed_enertion);
+                            if (impactSpeed >= 1.5f)
+                            {
+                                float meteorWorldRad = (float)met.radius * radius_m;
+                                Vector3 hitPoint = Vector3Add(mPos, Vector3Scale(pushNormal, meteorWorldRad));
+
+                                Texture2D meteorTex = { 0 };
+                                const OreType& oreInfo = met.get_ore_info();
+                                if (oreInfo.tex3d.id != 0)
+                                {
+                                    meteorTex = oreInfo.tex3d;
+                                }
+                                else if (met.ore_idx < meteor_textures.size() && meteor_textures[met.ore_idx].id != 0)
+                                {
+                                    meteorTex = meteor_textures[met.ore_idx];
+                                }
+
+                                SpawnImpactDebris(hitPoint, pushNormal, meteorTex, WHITE, impactSpeed);
+                            }
+
+                            if (impactSpeed > 8.5f)
+                            {
+                                int damage = (int)((impactSpeed - 8.5f) * 5.0f);
+                                if (damage < 1) damage = 1;
+                                data.hp = (data.hp > damage) ? (data.hp - damage) : 0;
+                                hardHitOccurred = true;
+                            }
+                            else if (impactSpeed > 0.35f)
+                            {
+                                softHitOccurred = true;
+                            }
+
+                            float bounceForce = 0.8f + (penetration * 0.6f) + (impactSpeed * 0.4f);
+                            if (bounceForce > 8.0f) bounceForce = 8.0f;
+                            data.speed_enertion = Vector3Scale(pushNormal, bounceForce);
                         }
-                        else if (met.ore_idx < meteor_textures.size() && meteor_textures[met.ore_idx].id != 0)
-                        {
-                            meteorTex = meteor_textures[met.ore_idx];
-                        }
-
-                        SpawnImpactDebris(hitPoint, pushNormal, meteorTex, WHITE, impactSpeed);
                     }
-
-                    if (impactSpeed > 8.5f)
-                    {
-                        int damage = (int)((impactSpeed - 8.5f) * 5.0f);
-                        if (damage < 1) damage = 1;
-                        data.hp = (data.hp > damage) ? (data.hp - damage) : 0;
-                        hardHitOccurred = true;
-                    }
-                    else if (impactSpeed > 0.35f)
-                    {
-                        softHitOccurred = true;
-                    }
-
-                    float bounceForce = 0.8f + (penetration * 0.6f) + (impactSpeed * 0.4f);
-                    if (bounceForce > 8.0f) bounceForce = 8.0f;
-                    data.speed_enertion = Vector3Scale(pushNormal, bounceForce);
                 }
             }
         }
@@ -804,12 +831,6 @@ void gg::mine()
                     chunkMeteors.pop_back();
                 }
 
-                shards[bestShardIdx].meteors.clear();
-                for (const auto& cPair : shards[bestShardIdx].chunks)
-                {
-                    const auto& list = cPair.second.meteors;
-                    shards[bestShardIdx].meteors.insert(shards[bestShardIdx].meteors.end(), list.begin(), list.end());
-                }
                 shards[bestShardIdx].dirty = true;
             }
         }
@@ -885,29 +906,44 @@ void gg::scan()
     ray.direction = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
 
     int hitShard = -1;
+    GridPos hitChunkCoord = { 0, 0, 0 };
     int hitIdx = -1;
     float closest = maxScanBeamDist;
 
-    for (int s = 0; s < NUM_SHARDS; s++)
+    GridPos baseChunk = WorldToChunkCoord(data.xyz);
+    for (int dxCh = -1; dxCh <= 1; dxCh++)
     {
-        const auto& mList = shards[s].meteors;
-        for (int i = 0; i < (int)mList.size(); i++)
+        for (int dyCh = -1; dyCh <= 1; dyCh++)
         {
-            const meteor& m = mList[i];
-            if (m.hp == 0 || m.radius == 0) continue;
-
-            Vector3 mPos = m.spawn_grid.toWorld();
-            float r = (float)m.radius * (float)radius_m;
-
-            RayCollision hit = GetRayCollisionSphere(ray, mPos, r);
-            if (hit.hit && hit.distance <= closest)
+            for (int dzCh = -1; dzCh <= 1; dzCh++)
             {
-                Vector3 toTarget = Vector3Subtract(hit.point, ray.position);
-                if (Vector3DotProduct(ray.direction, toTarget) > 0.0f)
+                GridPos checkChunk = { baseChunk.x + dxCh, baseChunk.y + dyCh, baseChunk.z + dzCh };
+                int sIdx = GetShardIndexForChunk(checkChunk);
+
+                auto chunkIt = shards[sIdx].chunks.find(checkChunk);
+                if (chunkIt == shards[sIdx].chunks.end()) continue;
+
+                const auto& mList = chunkIt->second.meteors;
+                for (int i = 0; i < (int)mList.size(); i++)
                 {
-                    closest = hit.distance;
-                    hitShard = s;
-                    hitIdx = i;
+                    const meteor& m = mList[i];
+                    if (m.hp == 0 || m.radius == 0) continue;
+
+                    Vector3 mPos = m.spawn_grid.toWorld();
+                    float r = (float)m.radius * (float)radius_m;
+
+                    RayCollision hit = GetRayCollisionSphere(ray, mPos, r);
+                    if (hit.hit && hit.distance <= closest)
+                    {
+                        Vector3 toTarget = Vector3Subtract(hit.point, ray.position);
+                        if (Vector3DotProduct(ray.direction, toTarget) > 0.0f)
+                        {
+                            closest = hit.distance;
+                            hitShard = sIdx;
+                            hitChunkCoord = checkChunk;
+                            hitIdx = i;
+                        }
+                    }
                 }
             }
         }
@@ -920,7 +956,15 @@ void gg::scan()
         return;
     }
 
-    meteor& target = shards[hitShard].meteors[hitIdx];
+    auto targetChunkIt = shards[hitShard].chunks.find(hitChunkCoord);
+    if (targetChunkIt == shards[hitShard].chunks.end() || hitIdx >= (int)targetChunkIt->second.meteors.size())
+    {
+        data.scan_timer = 0.0f;
+        data.scan_target_grid = { 999999, 999999, 999999 };
+        return;
+    }
+
+    meteor& target = targetChunkIt->second.meteors[hitIdx];
 
     auto modIt = modified_meteors.find(target.spawn_grid);
     bool alreadyScanned = target.scanned || (modIt != modified_meteors.end() && modIt->second.scanned);
@@ -1200,24 +1244,41 @@ void gg::open_bacpac()
     }
 }
 
+static Mesh stars_skybox_mesh = { 0 };
+static Material stars_skybox_mat = { 0 };
+static bool stars_skybox_initialized = false;
+
+void UnloadPlayerVisuals()
+{
+    if (stars_skybox_initialized)
+    {
+        if (stars_skybox_mesh.vaoId != 0 || stars_skybox_mesh.vertices != nullptr)
+        {
+            UnloadMesh(stars_skybox_mesh);
+            stars_skybox_mesh = { 0 };
+        }
+        if (stars_skybox_mat.shader.id != 0)
+        {
+            UnloadMaterial(stars_skybox_mat);
+            stars_skybox_mat = { 0 };
+        }
+        stars_skybox_initialized = false;
+    }
+}
+
 // Звёздное небо вокруг игрока (запечённый статический Mesh -> 1 Draw Call)
 static void DrawStarsSkybox(const Vector3& camPos)
 {
-    static Mesh starsMesh = { 0 };
-    static Material starsMat = { 0 };
-    static bool initialized = false;
-
-    if (!initialized)
+    if (!stars_skybox_initialized)
     {
-        initialized = true;
+        stars_skybox_initialized = true;
         const int starCount = 1200;
         const float skyDist = 2000.0f;
 
-        // По 2 треугольника (6 вершин) на каждую звезду
-        starsMesh.vertexCount = starCount * 6;
-        starsMesh.triangleCount = starCount * 2;
-        starsMesh.vertices = (float*)MemAlloc(starsMesh.vertexCount * 3 * sizeof(float));
-        starsMesh.colors = (unsigned char*)MemAlloc(starsMesh.vertexCount * 4 * sizeof(unsigned char));
+        stars_skybox_mesh.vertexCount = starCount * 6;
+        stars_skybox_mesh.triangleCount = starCount * 2;
+        stars_skybox_mesh.vertices = (float*)MemAlloc(stars_skybox_mesh.vertexCount * 3 * sizeof(float));
+        stars_skybox_mesh.colors = (unsigned char*)MemAlloc(stars_skybox_mesh.vertexCount * 4 * sizeof(unsigned char));
 
         int vIdx = 0;
         int cIdx = 0;
@@ -1256,31 +1317,30 @@ static void DrawStarsSkybox(const Vector3& camPos)
             const Vector3 quadVerts[6] = { p0, p1, p2, p0, p2, p3 };
             for (int k = 0; k < 6; k++)
             {
-                starsMesh.vertices[vIdx++] = quadVerts[k].x;
-                starsMesh.vertices[vIdx++] = quadVerts[k].y;
-                starsMesh.vertices[vIdx++] = quadVerts[k].z;
+                stars_skybox_mesh.vertices[vIdx++] = quadVerts[k].x;
+                stars_skybox_mesh.vertices[vIdx++] = quadVerts[k].y;
+                stars_skybox_mesh.vertices[vIdx++] = quadVerts[k].z;
 
-                starsMesh.colors[cIdx++] = c.r;
-                starsMesh.colors[cIdx++] = c.g;
-                starsMesh.colors[cIdx++] = c.b;
-                starsMesh.colors[cIdx++] = c.a;
+                stars_skybox_mesh.colors[cIdx++] = c.r;
+                stars_skybox_mesh.colors[cIdx++] = c.g;
+                stars_skybox_mesh.colors[cIdx++] = c.b;
+                stars_skybox_mesh.colors[cIdx++] = c.a;
             }
         }
 
-        UploadMesh(&starsMesh, false);
-        starsMat = LoadMaterialDefault();
+        UploadMesh(&stars_skybox_mesh, false);
+        stars_skybox_mat = LoadMaterialDefault();
     }
 
-    if (starsMesh.vaoId != 0)
+    if (stars_skybox_mesh.vaoId != 0)
     {
         rlDisableBackfaceCulling();
-        DrawMesh(starsMesh, starsMat, MatrixTranslate(camPos.x, camPos.y, camPos.z));
+        DrawMesh(stars_skybox_mesh, stars_skybox_mat, MatrixTranslate(camPos.x, camPos.y, camPos.z));
         rlEnableBackfaceCulling();
     }
 }
 
-// Космическая пыль в кубе 3x3x3 м вокруг головы игрока: висит в мировых координатах
-// и при выходе за границу куба телепортируется на противоположную грань вперёд по движению
+// Космическая пыль в кубе 3x3x3 м вокруг головы игрока: единый батч RL_LINES -> 1 Draw Call
 void gg::DrawSpaceDust() const
 {
     static std::vector<Vector3> worldDustPool;
@@ -1313,6 +1373,7 @@ void gg::DrawSpaceDust() const
         : Vector3Normalize(data.view_dir);
     float streakLen = 0.015f + std::min(speed * 0.03f, 0.45f);
 
+    rlBegin(RL_LINES);
     for (size_t i = 0; i < worldDustPool.size(); i++)
     {
         Vector3& wp = worldDustPool[i];
@@ -1378,12 +1439,11 @@ void gg::DrawSpaceDust() const
         Vector3 worldEnd = Vector3Subtract(wp, Vector3Scale(streakDir, streakLen));
         Color col = Fade(SKYBLUE, alpha);
 
-        rlBegin(RL_LINES);
-            rlColor4ub(col.r, col.g, col.b, col.a);
-            rlVertex3f(wp.x, wp.y, wp.z);
-            rlVertex3f(worldEnd.x, worldEnd.y, worldEnd.z);
-        rlEnd();
+        rlColor4ub(col.r, col.g, col.b, col.a);
+        rlVertex3f(wp.x, wp.y, wp.z);
+        rlVertex3f(worldEnd.x, worldEnd.y, worldEnd.z);
     }
+    rlEnd();
 }
 
 static std::vector<ImpactDebrisParticle> impact_debris_pool;
@@ -1489,45 +1549,62 @@ void UpdateAndDrawImpactDebris(const Camera3D& camera)
     Vector3 camRight = Vector3Normalize(Vector3CrossProduct(camDir, camera.up));
     Vector3 camUp = Vector3CrossProduct(camRight, camDir);
 
-    // 1. Отрисовка текстурных осколков (3D-квады с вырезом uv_rect)
+    // Сортируем по texture.id, чтобы отрисовать все осколки с одинаковой текстурой за один батч RL_QUADS
+    std::sort(impact_debris_pool.begin(), impact_debris_pool.end(),
+              [](const ImpactDebrisParticle& a, const ImpactDebrisParticle& b) {
+                  return a.texture.id < b.texture.id;
+              });
+
+    // 1. Батч-отрисовка текстурных осколков (1 rlSetTexture + RL_QUADS на каждую уникальную текстуру)
     rlDisableBackfaceCulling();
-    for (size_t i = 0; i < impact_debris_pool.size(); i++)
+    size_t idx = 0;
+    while (idx < impact_debris_pool.size() && impact_debris_pool[idx].texture.id == 0)
     {
-        const ImpactDebrisParticle& p = impact_debris_pool[i];
-        if (p.texture.id == 0) continue;
+        idx++;
+    }
 
-        float lifeRatio = std::clamp(p.life / p.max_life, 0.0f, 1.0f);
-        float alpha = (lifeRatio > 0.35f) ? 1.0f : (lifeRatio / 0.35f);
-        Color col = Fade(p.tint, alpha);
-
-
-        float rad = p.rot * DEG2RAD;
-        float c = std::cos(rad);
-        float s = std::sin(rad);
-        float half = p.size * 0.5f;
-
-        Vector3 rightRot = Vector3Add(Vector3Scale(camRight, c * half), Vector3Scale(camUp, s * half));
-        Vector3 upRot    = Vector3Add(Vector3Scale(camRight, -s * half), Vector3Scale(camUp, c * half));
-
-        Vector3 v0 = Vector3Subtract(Vector3Subtract(p.pos, rightRot), upRot);
-        Vector3 v1 = Vector3Subtract(Vector3Add(p.pos, rightRot), upRot);
-        Vector3 v2 = Vector3Add(Vector3Add(p.pos, rightRot), upRot);
-        Vector3 v3 = Vector3Add(Vector3Subtract(p.pos, rightRot), upRot);
-
-        float u0 = p.uv_rect.x;
-        float vTex0 = p.uv_rect.y;
-        float u1 = p.uv_rect.x + p.uv_rect.width;
-        float vTex1 = p.uv_rect.y + p.uv_rect.height;
-
-        rlSetTexture(p.texture.id);
+    while (idx < impact_debris_pool.size())
+    {
+        unsigned int curTexId = impact_debris_pool[idx].texture.id;
+        rlSetTexture(curTexId);
         rlBegin(RL_QUADS);
-            rlColor4ub(col.r, col.g, col.b, col.a);
-            rlNormal3f(-camDir.x, -camDir.y, -camDir.z);
+        rlNormal3f(-camDir.x, -camDir.y, -camDir.z);
 
+        while (idx < impact_debris_pool.size() && impact_debris_pool[idx].texture.id == curTexId)
+        {
+            const ImpactDebrisParticle& p = impact_debris_pool[idx];
+
+            float lifeRatio = std::clamp(p.life / p.max_life, 0.0f, 1.0f);
+            float alpha = (lifeRatio > 0.35f) ? 1.0f : (lifeRatio / 0.35f);
+            Color col = Fade(p.tint, alpha);
+
+            float rad = p.rot * DEG2RAD;
+            float c = std::cos(rad);
+            float s = std::sin(rad);
+            float half = p.size * 0.5f;
+
+            Vector3 rightRot = Vector3Add(Vector3Scale(camRight, c * half), Vector3Scale(camUp, s * half));
+            Vector3 upRot    = Vector3Add(Vector3Scale(camRight, -s * half), Vector3Scale(camUp, c * half));
+
+            Vector3 v0 = Vector3Subtract(Vector3Subtract(p.pos, rightRot), upRot);
+            Vector3 v1 = Vector3Subtract(Vector3Add(p.pos, rightRot), upRot);
+            Vector3 v2 = Vector3Add(Vector3Add(p.pos, rightRot), upRot);
+            Vector3 v3 = Vector3Add(Vector3Subtract(p.pos, rightRot), upRot);
+
+            float u0 = p.uv_rect.x;
+            float vTex0 = p.uv_rect.y;
+            float u1 = p.uv_rect.x + p.uv_rect.width;
+            float vTex1 = p.uv_rect.y + p.uv_rect.height;
+
+            rlColor4ub(col.r, col.g, col.b, col.a);
             rlTexCoord2f(u0, vTex1); rlVertex3f(v0.x, v0.y, v0.z);
             rlTexCoord2f(u1, vTex1); rlVertex3f(v1.x, v1.y, v1.z);
             rlTexCoord2f(u1, vTex0); rlVertex3f(v2.x, v2.y, v2.z);
             rlTexCoord2f(u0, vTex0); rlVertex3f(v3.x, v3.y, v3.z);
+
+            idx++;
+        }
+
         rlEnd();
         rlSetTexture(0);
     }
@@ -1658,14 +1735,19 @@ void gg::draw(const Model& laser_m, const Model& boom_m) const
     // 3D-анимация сканирующей зелёной сетки (как в Subnautica)
     if (data.is_scanning && !data.energy_locked && data.energy > 0 && data.scan_target_grid.x != 999999)
     {
-        for (int s = 0; s < NUM_SHARDS; s++)
+        Vector3 scanWorld = data.scan_target_grid.toWorld();
+        GridPos scanChunk = WorldToChunkCoord(scanWorld);
+        int scanShard = GetShardIndexForChunk(scanChunk);
+
+        auto chunkIt = shards[scanShard].chunks.find(scanChunk);
+        if (chunkIt != shards[scanShard].chunks.end())
         {
-            const auto& mList = shards[s].meteors;
+            const auto& mList = chunkIt->second.meteors;
             for (size_t i = 0; i < mList.size(); i++)
             {
                 if (mList[i].spawn_grid == data.scan_target_grid && mList[i].hp > 0)
                 {
-                    Vector3 mPos = mList[i].spawn_grid.toWorld();
+                    Vector3 mPos = scanWorld;
                     float r = (float)mList[i].radius * (float)radius_m;
 
                     // 1. Внешний зелёный каркас всего объекта
@@ -1715,53 +1797,73 @@ void gg::draw_scanner_hud() const
     ray.direction = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
 
     int hitShard = -1;
+    GridPos hitChunkCoord = { 0, 0, 0 };
     int hitIndex = -1;
     float closestDist = maxScanDist;
 
-    for (int s = 0; s < NUM_SHARDS; s++)
+    GridPos baseChunk = WorldToChunkCoord(data.xyz);
+    int chunkRange = std::max(1, (int)std::ceil(maxScanDist / CHUNK_SIZE_METERS));
+
+    for (int dxCh = -chunkRange; dxCh <= chunkRange; dxCh++)
     {
-        const auto& mList = shards[s].meteors;
-        for (int i = 0; i < (int)mList.size(); i++)
+        for (int dyCh = -chunkRange; dyCh <= chunkRange; dyCh++)
         {
-            const meteor& m = mList[i];
-            if (m.radius == 0 || m.hp == 0) continue;
-
-            Vector3 mWorldPos = m.spawn_grid.toWorld();
-            float r = (float)m.radius * (float)radius_m;
-            float maxCheck = maxScanDist + r;
-
-            // 1. Сверхбыстрое отсечение по осям (AABB)
-            float dx = mWorldPos.x - ray.position.x;
-            if (std::fabs(dx) > maxCheck) continue;
-
-            float dy = mWorldPos.y - ray.position.y;
-            if (std::fabs(dy) > maxCheck) continue;
-
-            float dz = mWorldPos.z - ray.position.z;
-            if (std::fabs(dz) > maxCheck) continue;
-
-            // 2. Отсечение по квадрату расстояния до поверхности сферы
-            float distSq = dx * dx + dy * dy + dz * dz;
-            if (distSq > maxCheck * maxCheck) continue;
-
-            // 3. Проверка направления взгляда
-            float dot = dx * ray.direction.x + dy * ray.direction.y + dz * ray.direction.z;
-            if (dot < -r) continue;
-
-            // 4. Точное пересечение луча
-            RayCollision hit = GetRayCollisionSphere(ray, mWorldPos, r);
-            if (hit.hit && hit.distance <= closestDist)
+            for (int dzCh = -chunkRange; dzCh <= chunkRange; dzCh++)
             {
-                closestDist = hit.distance;
-                hitShard = s;
-                hitIndex = i;
+                GridPos checkChunk = { baseChunk.x + dxCh, baseChunk.y + dyCh, baseChunk.z + dzCh };
+                int sIdx = GetShardIndexForChunk(checkChunk);
+
+                auto chunkIt = shards[sIdx].chunks.find(checkChunk);
+                if (chunkIt == shards[sIdx].chunks.end()) continue;
+
+                const auto& mList = chunkIt->second.meteors;
+                for (int i = 0; i < (int)mList.size(); i++)
+                {
+                    const meteor& m = mList[i];
+                    if (m.radius == 0 || m.hp == 0) continue;
+
+                    Vector3 mWorldPos = m.spawn_grid.toWorld();
+                    float r = (float)m.radius * (float)radius_m;
+                    float maxCheck = maxScanDist + r;
+
+                    // 1. Сверхбыстрое отсечение по осям (AABB)
+                    float dx = mWorldPos.x - ray.position.x;
+                    if (std::fabs(dx) > maxCheck) continue;
+
+                    float dy = mWorldPos.y - ray.position.y;
+                    if (std::fabs(dy) > maxCheck) continue;
+
+                    float dz = mWorldPos.z - ray.position.z;
+                    if (std::fabs(dz) > maxCheck) continue;
+
+                    // 2. Отсечение по квадрату расстояния до поверхности сферы
+                    float distSq = dx * dx + dy * dy + dz * dz;
+                    if (distSq > maxCheck * maxCheck) continue;
+
+                    // 3. Проверка направления взгляда
+                    float dot = dx * ray.direction.x + dy * ray.direction.y + dz * ray.direction.z;
+                    if (dot < -r) continue;
+
+                    // 4. Точное пересечение луча
+                    RayCollision hit = GetRayCollisionSphere(ray, mWorldPos, r);
+                    if (hit.hit && hit.distance <= closestDist)
+                    {
+                        closestDist = hit.distance;
+                        hitShard = sIdx;
+                        hitChunkCoord = checkChunk;
+                        hitIndex = i;
+                    }
+                }
             }
         }
     }
 
     if (hitShard == -1 || hitIndex == -1) return;
 
-    const meteor& targetMeteor = shards[hitShard].meteors[hitIndex];
+    auto targetChunkIt = shards[hitShard].chunks.find(hitChunkCoord);
+    if (targetChunkIt == shards[hitShard].chunks.end() || hitIndex >= (int)targetChunkIt->second.meteors.size()) return;
+
+    const meteor& targetMeteor = targetChunkIt->second.meteors[hitIndex];
     Vector3 centerWorld = targetMeteor.spawn_grid.toWorld();
 
     Vector3 toCenter = Vector3Subtract(centerWorld, data.camera.position);

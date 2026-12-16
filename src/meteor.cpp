@@ -113,11 +113,11 @@ int FindOreTypeByRoll(int roll)
 
 // Конструктор метеора: считает итоговые ХП и радиус по множителям из ссылки на OreType
 meteor::meteor(int gx, int gy, int gz, unsigned base_diam, uint16_t ore_type_index)
-    : model(&meteor3d), spawn_grid{ gx, gy, gz }, ore_idx(ore_type_index)
+    : spawn_grid{ gx, gy, gz }, ore_idx(ore_type_index)
 {
     const OreType& info = get_ore_info();
-    hp = base_diam * info.hp_mult;
-    radius = base_diam * info.radius_mult;
+    hp = (uint32_t)(base_diam * info.hp_mult);
+    radius = (uint16_t)(base_diam * info.radius_mult);
 }
 
 const OreType& meteor::get_ore_info() const
@@ -275,12 +275,6 @@ void DrawMeteorSparks()
 void SyncShardMeteors(int shardIdx)
 {
     if (shardIdx < 0 || shardIdx >= NUM_SHARDS) return;
-    shards[shardIdx].meteors.clear();
-    for (const auto& cPair : shards[shardIdx].chunks)
-    {
-        const auto& list = cPair.second.meteors;
-        shards[shardIdx].meteors.insert(shards[shardIdx].meteors.end(), list.begin(), list.end());
-    }
     shards[shardIdx].dirty = true;
 }
 

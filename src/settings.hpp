@@ -44,6 +44,7 @@ struct GameSettings
     float max_render_dist = 5000.0f;
     int chunk_render_radius = 2;
     int map_render_radius = 3;
+    int target_fps = 240;                // Лимит FPS (0 = без ограничения)
     float mob_simulation_dist = 1200.0f; // Дистанция симуляции мобов (200.0f - 4000.0f м)
     float enemy_render_dist = 800.0f;    // Дистанция отображения врагов (150.0f - 4000.0f м)
     float logistics_detail_dist = 45.0f; // Дальность отрисовки предметов на конвейерах и движений манипуляторов (10..200 м)

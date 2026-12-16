@@ -12,14 +12,26 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <thread>
 
 MobManager mob_manager;
 
 namespace
 {
+    constexpr float MOB_SPATIAL_CELL_SIZE = 40.0f;
+
+    inline GridPos WorldToMobSpatialCell(Vector3 pos)
+    {
+        return {
+            (int)std::floor(pos.x / MOB_SPATIAL_CELL_SIZE),
+            (int)std::floor(pos.y / MOB_SPATIAL_CELL_SIZE),
+            (int)std::floor(pos.z / MOB_SPATIAL_CELL_SIZE)
+        };
+    }
+
     std::mt19937& GetRng()
     {
-        static std::mt19937 rng(133742u);
+        thread_local std::mt19937 rng(133742u ^ (uint32_t)std::hash<std::thread::id>{}(std::this_thread::get_id()));
         return rng;
     }
 
@@ -229,7 +241,7 @@ namespace
             }
         }
 
-        // 2. Проверка построек и фундаментов базы (world_grids) с ранним отсевом по AABB и радиусу radius + 15.0f
+        // 2. Проверка построек базы через кэшированный AABB (bounds_min/bounds_max) и O(1) is_cell_solid_cached
         const float maxQueryDist = radius + 15.0f;
         const float maxQueryDistSq = maxQueryDist * maxQueryDist;
 
@@ -238,65 +250,52 @@ namespace
             const BuildGrid& g = gPair.second;
             if (g.is_empty()) continue;
 
-            // Ранний отсев дальних баз по дистанции до origin
-            if (Vector3DistanceSqr(center, g.origin) > 300.0f * 300.0f)
-                continue;
-
-            // Переводим сферу проверки в локальное пространство грида и отсекаем по AABB постройки
+            // Переводим сферу проверки в локальное пространство грида и отсекаем по кэшированному AABB базы
             Quaternion invRot = QuaternionInvert(g.rotation);
             Vector3 localCenter = Vector3RotateByQuaternion(Vector3Subtract(center, g.origin), invRot);
 
-            float minX = 1e30f, minY = 1e30f, minZ = 1e30f;
-            float maxX = -1e30f, maxY = -1e30f, maxZ = -1e30f;
-            auto expandBounds = [&](GridPos gp)
-            {
-                float lx = gp.x * 10.0f;
-                float ly = gp.y * 10.0f;
-                float lz = gp.z * 10.0f;
-                if (lx < minX) minX = lx;
-                if (ly < minY) minY = ly;
-                if (lz < minZ) minZ = lz;
-                if (lx > maxX) maxX = lx;
-                if (ly > maxY) maxY = ly;
-                if (lz > maxZ) maxZ = lz;
-            };
-
-            for (const auto& bPair : g.blocks)       expandBounds(bPair.first);
-            for (const auto& fPair : g.foundations)  expandBounds(fPair.first);
-            for (const auto& dPair : g.drills)       expandBounds(dPair.first);
-            for (const auto& lPair : g.science_labs) expandBounds(lPair.first);
-            for (const auto& cPair : g.conveyors)    expandBounds(cPair.first);
-
-            if (localCenter.x < minX - maxQueryDist || localCenter.x > maxX + maxQueryDist ||
-                localCenter.y < minY - maxQueryDist || localCenter.y > maxY + maxQueryDist ||
-                localCenter.z < minZ - maxQueryDist || localCenter.z > maxZ + maxQueryDist)
+            if (localCenter.x < g.bounds_min.x - maxQueryDist || localCenter.x > g.bounds_max.x + maxQueryDist ||
+                localCenter.y < g.bounds_min.y - maxQueryDist || localCenter.y > g.bounds_max.y + maxQueryDist ||
+                localCenter.z < g.bounds_min.z - maxQueryDist || localCenter.z > g.bounds_max.z + maxQueryDist)
             {
                 continue;
             }
 
-            auto checkCellSphere = [&](GridPos gp, float cellHalfSize)
+            int minGx = (int)std::floor((localCenter.x - maxQueryDist) / 10.0f);
+            int maxGx = (int)std::ceil((localCenter.x + maxQueryDist) / 10.0f);
+            int minGy = (int)std::floor((localCenter.y - maxQueryDist) / 10.0f);
+            int maxGy = (int)std::ceil((localCenter.y + maxQueryDist) / 10.0f);
+            int minGz = (int)std::floor((localCenter.z - maxQueryDist) / 10.0f);
+            int maxGz = (int)std::ceil((localCenter.z + maxQueryDist) / 10.0f);
+
+            for (int gx = minGx; gx <= maxGx; ++gx)
             {
-                Vector3 wp = g.gridToWorld(gp);
-                float distSq = Vector3DistanceSqr(center, wp);
-                if (distSq > maxQueryDistSq) return;
-
-                float sumR = radius + cellHalfSize;
-                if (distSq < sumR * sumR)
+                for (int gy = minGy; gy <= maxGy; ++gy)
                 {
-                    float dist = std::sqrt(distSq);
-                    Vector3 n = (dist > 0.001f) ? Vector3Scale(Vector3Subtract(center, wp), 1.0f / dist) : Vector3{ 0.0f, 1.0f, 0.0f };
-                    float pen = sumR - dist;
-                    totalPush = Vector3Add(totalPush, Vector3Scale(n, pen));
-                    maxPen = std::max(maxPen, pen);
-                    hit = true;
-                }
-            };
+                    for (int gz = minGz; gz <= maxGz; ++gz)
+                    {
+                        GridPos gp = { gx, gy, gz };
+                        if (!g.is_cell_solid_cached(gp))
+                            continue;
 
-            for (const auto& bPair : g.blocks)       checkCellSphere(bPair.first, 5.5f);
-            for (const auto& fPair : g.foundations)  checkCellSphere(fPair.first, 5.5f);
-            for (const auto& dPair : g.drills)       checkCellSphere(dPair.first, 5.5f);
-            for (const auto& lPair : g.science_labs) checkCellSphere(lPair.first, 5.5f);
-            for (const auto& cPair : g.conveyors)    checkCellSphere(cPair.first, 4.5f);
+                        Vector3 wp = g.gridToWorld(gp);
+                        float distSq = Vector3DistanceSqr(center, wp);
+                        if (distSq > maxQueryDistSq)
+                            continue;
+
+                        float sumR = radius + 5.5f;
+                        if (distSq < sumR * sumR)
+                        {
+                            float dist = std::sqrt(distSq);
+                            Vector3 n = (dist > 0.001f) ? Vector3Scale(Vector3Subtract(center, wp), 1.0f / dist) : Vector3{ 0.0f, 1.0f, 0.0f };
+                            float pen = sumR - dist;
+                            totalPush = Vector3Add(totalPush, Vector3Scale(n, pen));
+                            maxPen = std::max(maxPen, pen);
+                            hit = true;
+                        }
+                    }
+                }
+            }
         }
 
         if (hit)
@@ -378,6 +377,22 @@ void MobManager::Unload()
             UnloadSound(kv.second);
     }
     sound_cache.clear();
+
+    if (fallback_sphere_model.meshCount > 0)
+    {
+        UnloadModel(fallback_sphere_model);
+        fallback_sphere_model = Model{ 0 };
+    }
+    if (fallback_cube_model.meshCount > 0)
+    {
+        UnloadModel(fallback_cube_model);
+        fallback_cube_model = Model{ 0 };
+    }
+
+    spatial_grid.clear();
+    uid_to_index.clear();
+    sim_mob_indices.clear();
+    ai_scratch_pool.clear();
 }
 
 Model* MobManager::GetOrLoadModel(const std::string& path)
@@ -590,96 +605,50 @@ const MobType* MobManager::GetMobType(int typeId) const
 auto it = mob_types.find(typeId);
 return (it != mob_types.end()) ? &it->second : nullptr;
 }
-void MobManager::BuildPatrolGrid(MobInstance& mob, const MobType& type) const
+Vector3 MobManager::GenerateRandomPatrolPoint(const MobInstance& mob, const MobType& type) const
 {
-mob.patrol_sectors.clear();
-mob.current_sector_idx = -1;
-if (type.max_wander_radius <= 0.0f)
-return;
-constexpr float SECTOR_SIZE = 25.0f;
-int steps = (int)std::ceil(type.max_wander_radius / SECTOR_SIZE);
-if (type.env == MobEnvironment::PLANET && mob.planet_id >= 0 && mob.planet_id < (int)world_planets.size())
-{
-Vector3 up = mob.up;
-Vector3 ref = (std::fabs(up.y) < 0.9f) ? Vector3{ 0.0f, 1.0f, 0.0f } : Vector3{ 1.0f, 0.0f, 0.0f };
-Vector3 tangentX = Vector3Normalize(Vector3CrossProduct(up, ref));
-Vector3 tangentZ = Vector3Normalize(Vector3CrossProduct(tangentX, up));
-for (int ix = -steps; ix <= steps; ++ix)
-{
-for (int iz = -steps; iz <= steps; ++iz)
-{
-float ox = ix * SECTOR_SIZE;
-float oz = iz * SECTOR_SIZE;
-if (ox * ox + oz * oz > type.max_wander_radius * type.max_wander_radius)
-continue;
-Vector3 approxPos = Vector3Add(mob.spawn_pos,
-Vector3Add(Vector3Scale(tangentX, ox), Vector3Scale(tangentZ, oz)));
-Vector3 surfPos, surfNorm;
-SamplePlanetSurface(mob.planet_id, approxPos, surfPos, surfNorm);
-PatrolSector sec;
-sec.center = Vector3Add(surfPos, Vector3Scale(surfNorm, 1.2f));
-sec.time_since_visited = RandFloat(0.0f, 30.0f);
-mob.patrol_sectors.push_back(sec);
+    if (type.max_wander_radius <= 0.0f)
+        return mob.spawn_pos;
+
+    if (type.env == MobEnvironment::PLANET && mob.planet_id >= 0 && mob.planet_id < (int)world_planets.size())
+    {
+        Vector3 up = mob.up;
+        Vector3 ref = (std::fabs(up.y) < 0.9f) ? Vector3{ 0.0f, 1.0f, 0.0f } : Vector3{ 1.0f, 0.0f, 0.0f };
+        Vector3 tangentX = Vector3Normalize(Vector3CrossProduct(up, ref));
+        Vector3 tangentZ = Vector3Normalize(Vector3CrossProduct(tangentX, up));
+
+        float angle = RandFloat(0.0f, 2.0f * PI);
+        float r = type.max_wander_radius * std::sqrt(RandFloat(0.05f, 1.0f));
+        Vector3 approxPos = Vector3Add(mob.spawn_pos,
+            Vector3Add(Vector3Scale(tangentX, std::cos(angle) * r), Vector3Scale(tangentZ, std::sin(angle) * r)));
+
+        Vector3 surfPos, surfNorm;
+        SamplePlanetSurface(mob.planet_id, approxPos, surfPos, surfNorm);
+        return Vector3Add(surfPos, Vector3Scale(surfNorm, 1.2f));
+    }
+
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        Vector3 dir = { RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
+        if (Vector3LengthSqr(dir) < 0.0001f)
+            dir = { 1.0f, 0.0f, 0.0f };
+        dir = Vector3Normalize(dir);
+
+        float r = type.max_wander_radius * std::cbrt(RandFloat(0.05f, 1.0f));
+        Vector3 candidate = Vector3Add(mob.spawn_pos, Vector3Scale(dir, r));
+        if (!IsPointInsideAnyPlanet(candidate, 5.0f))
+            return candidate;
+    }
+
+    return mob.spawn_pos;
 }
-}
-}
-else
-{
-for (int ix = -steps; ix <= steps; ++ix)
-{
-for (int iy = -steps; iy <= steps; ++iy)
-{
-for (int iz = -steps; iz <= steps; ++iz)
-{
-Vector3 offset = { ix * SECTOR_SIZE, iy * SECTOR_SIZE, iz * SECTOR_SIZE };
-if (Vector3Length(offset) > type.max_wander_radius)
-continue;
-Vector3 candidate = Vector3Add(mob.spawn_pos, offset);
-if (IsPointInsideAnyPlanet(candidate, 5.0f))
-continue;
-PatrolSector sec;
-sec.center = candidate;
-sec.time_since_visited = RandFloat(0.0f, 30.0f);
-mob.patrol_sectors.push_back(sec);
-}
-}
-}
-}
-}
-int MobManager::SelectNextPatrolSector(const MobInstance& mob) const
-{
-if (mob.patrol_sectors.empty())
-return -1;
-int bestIdx = -1;
-float bestTime = -1.0f;
-float bestDistSq = 1e30f;
-for (int i = 0; i < (int)mob.patrol_sectors.size(); ++i)
-{
-const PatrolSector& sec = mob.patrol_sectors[i];
-float dSq = Vector3DistanceSqr(mob.pos, sec.center);
-if (sec.time_since_visited > bestTime + 0.001f)
-{
-bestTime = sec.time_since_visited;
-bestDistSq = dSq;
-bestIdx = i;
-}
-else if (std::fabs(sec.time_since_visited - bestTime) <= 0.001f)
-{
-if (dSq < bestDistSq)
-{
-bestDistSq = dSq;
-bestIdx = i;
-}
-}
-}
-return bestIdx;
-}
+
 uint64_t MobManager::SpawnMob(int typeId, Vector3 worldPos, uint64_t summonerUid, uint64_t forceUid)
 {
-const MobType* type = GetMobType(typeId);
-if (!type || typeId <= 0)
-return 0;
-MobInstance mob;
+    const MobType* type = GetMobType(typeId);
+    if (!type || typeId <= 0)
+        return 0;
+    MobInstance mob;
 if (forceUid > 0)
 {
 mob.uid = forceUid;
@@ -742,17 +711,32 @@ if (Vector3LengthSqr(randDir) < 0.001f)
 randDir = Vector3CrossProduct(mob.up, Vector3{ 0.0f, 0.0f, 1.0f });
 mob.forward = Vector3Normalize(randDir);
 mob.orientation = BasisToQuaternion(mob.forward, mob.up);
-mob.spawn_pos = mob.pos;
-mob.home_chunk = WorldToChunkCoord(mob.pos);
-BuildPatrolGrid(mob, *type);
-active_mobs.push_back(std::move(mob));
-return active_mobs.back().uid;
+    mob.spawn_pos = mob.pos;
+    mob.home_chunk = WorldToChunkCoord(mob.pos);
+    mob.has_patrol_target = false;
+    uid_to_index[mob.uid] = active_mobs.size();
+    active_mobs.push_back(std::move(mob));
+    return active_mobs.back().uid;
 }
+
 void MobManager::ClearAllMobs()
 {
-active_mobs.clear();
-projectiles.clear();
-floating_texts.clear();
+    active_mobs.clear();
+    projectiles.clear();
+    floating_texts.clear();
+    spatial_grid.clear();
+    uid_to_index.clear();
+    sim_mob_indices.clear();
+}
+
+void MobManager::RebuildUidIndex()
+{
+    uid_to_index.clear();
+    uid_to_index.reserve(active_mobs.size());
+    for (size_t i = 0; i < active_mobs.size(); ++i)
+    {
+        uid_to_index[active_mobs[i].uid] = i;
+    }
 }
 std::vector<MobInstance> MobManager::ExtractMobsInChunk(GridPos chunkCoord)
 {
@@ -763,8 +747,14 @@ std::vector<MobInstance> MobManager::ExtractMobsInChunk(GridPos chunkCoord)
         if (mobChunk == chunkCoord)
         {
             active_mobs[i].home_chunk = mobChunk;
+            uid_to_index.erase(active_mobs[i].uid);
             extracted.push_back(std::move(active_mobs[i]));
-            active_mobs.erase(active_mobs.begin() + (ptrdiff_t)i);
+            if (i + 1 < active_mobs.size())
+            {
+                active_mobs[i] = std::move(active_mobs.back());
+                uid_to_index[active_mobs[i].uid] = i;
+            }
+            active_mobs.pop_back();
         }
         else
         {
@@ -798,12 +788,13 @@ if (restored.uid == 0)
 restored.uid = next_mob_uid++;
 else if (restored.uid >= next_mob_uid)
 next_mob_uid = restored.uid + 1;
-restored.home_chunk = WorldToChunkCoord(restored.pos);
-restored.has_target = false;
-restored.state = (type->base_speed > 0.0f) ? MobAIState::PATROL : MobAIState::IDLE;
-if (restored.patrol_sectors.empty() && type->max_wander_radius > 0.0f)
-BuildPatrolGrid(restored, *type);
-active_mobs.push_back(std::move(restored));
+        restored.home_chunk = WorldToChunkCoord(restored.pos);
+        restored.has_target = false;
+        restored.has_patrol_target = false;
+        restored.state = (type->base_speed > 0.0f) ? MobAIState::PATROL : MobAIState::IDLE;
+        uid_to_index[restored.uid] = active_mobs.size();
+        active_mobs.push_back(std::move(restored));
+
 }
 }
 size_t MobManager::CountMobsInChunk(GridPos chunkCoord) const
@@ -836,22 +827,16 @@ void MobManager::TrySummonFromAttack(int summonMobId, Vector3 spawnPos, uint64_t
     if (summonerUid > 0 && maxPerSummoner > 0 && CountActiveMinionsOf(summonerUid) >= maxPerSummoner)
         return;
 
-    // Вычисляем радиус оболочки призывателя (с учётом временного визуального масштаба 5x),
-    // чтобы миньоны появлялись снаружи улья, а не внутри его сферы
+    // Вычисляем радиус оболочки призывателя за O(1) через uid_to_index
     float offsetDist = 8.0f;
-    for (const auto& m : active_mobs)
+    auto uIt = uid_to_index.find(summonerUid);
+    if (uIt != uid_to_index.end() && uIt->second < active_mobs.size() && active_mobs[uIt->second].uid == summonerUid)
     {
-        if (m.uid == summonerUid)
+        const MobType* sumType = GetMobType(active_mobs[uIt->second].type_id);
+        if (sumType)
         {
-            const MobType* sumType = GetMobType(m.type_id);
-            if (sumType)
-            {
-                float r = (sumType->hitbox_type == MobHitboxType::SPHERE)
-                    ? sumType->hitbox_radius
-                    : std::max({ sumType->hitbox_size.x, sumType->hitbox_size.y, sumType->hitbox_size.z }) * 0.5f;
-                offsetDist = r * 5.0f + 10.0f;
-            }
-            break;
+            float r = GetMobBoundingRadius(*sumType);
+            offsetDist = r * 5.0f + 10.0f;
         }
     }
 
@@ -965,16 +950,22 @@ floating_texts.push_back(ft);
 
 if (mob.hp <= 0)
 {
-if (outResult)
-{
-MobDeathEvent ev;
-ev.mob_uid = mob.uid;
-ev.type_id = mob.type_id;
-ev.pos = mob.pos;
-ev.chunk = WorldToChunkCoord(mob.pos);
-outResult->death_events.push_back(ev);
-}
-active_mobs.erase(active_mobs.begin() + (ptrdiff_t)i);
+    if (outResult)
+    {
+        MobDeathEvent ev;
+        ev.mob_uid = mob.uid;
+        ev.type_id = mob.type_id;
+        ev.pos = mob.pos;
+        ev.chunk = WorldToChunkCoord(mob.pos);
+        outResult->death_events.push_back(ev);
+    }
+    uid_to_index.erase(mob.uid);
+    if (i + 1 < active_mobs.size())
+    {
+        active_mobs[i] = std::move(active_mobs.back());
+        uid_to_index[active_mobs[i].uid] = i;
+    }
+    active_mobs.pop_back();
 }
 return true;
 }
@@ -1093,29 +1084,48 @@ Vector3 MobManager::ComputeSmartSteering(MobInstance& mob, const MobType& type, 
         steerDir = Vector3Normalize(steerDir);
     }
 
-    // 2. Мягкий облёт соседних мобов (Separation — не сталкиваются и не слипаются в 1 точку)
+    // 2. Мягкий облёт соседних мобов через Spatial Hash Grid (проверяем только 27 соседних ячеек 40x40x40м)
     Vector3 separation = { 0.0f, 0.0f, 0.0f };
-    for (const auto& other : active_mobs)
+    GridPos baseCell = WorldToMobSpatialCell(mob.pos);
+
+    for (int dx = -1; dx <= 1; ++dx)
     {
-        if (other.uid == mob.uid) continue;
-        const MobType* otherType = GetMobType(other.type_id);
-        float otherR = otherType ? GetMobBoundingRadius(*otherType) : 1.5f;
-
-        // Комфортная дистанция между мобами (радиусы + 4.5 м)
-        float comfortDist = myRadius + otherR + 4.5f;
-        Vector3 diff = Vector3Subtract(mob.pos, other.pos);
-        float distSq = Vector3DistanceSqr(mob.pos, other.pos);
-
-        if (distSq < comfortDist * comfortDist)
+        for (int dy = -1; dy <= 1; ++dy)
         {
-            float dist = std::sqrt(distSq);
-            Vector3 away = (dist > 0.01f)
-                ? Vector3Scale(diff, 1.0f / dist)
-                : Vector3{ RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
-            away = Vector3Normalize(away);
+            for (int dz = -1; dz <= 1; ++dz)
+            {
+                GridPos neighborCell = { baseCell.x + dx, baseCell.y + dy, baseCell.z + dz };
+                auto cellIt = spatial_grid.find(neighborCell);
+                if (cellIt == spatial_grid.end())
+                    continue;
 
-            float weight = (comfortDist - dist) / comfortDist;
-            separation = Vector3Add(separation, Vector3Scale(away, weight * 1.6f));
+                for (size_t otherIdx : cellIt->second)
+                {
+                    if (otherIdx >= active_mobs.size()) continue;
+                    const MobInstance& other = active_mobs[otherIdx];
+                    if (other.uid == mob.uid) continue;
+
+                    const MobType* otherType = GetMobType(other.type_id);
+                    float otherR = otherType ? GetMobBoundingRadius(*otherType) : 1.5f;
+
+                    // Комфортная дистанция между мобами (радиусы + 4.5 м)
+                    float comfortDist = myRadius + otherR + 4.5f;
+                    Vector3 diff = Vector3Subtract(mob.pos, other.pos);
+                    float distSq = Vector3DistanceSqr(mob.pos, other.pos);
+
+                    if (distSq < comfortDist * comfortDist)
+                    {
+                        float dist = std::sqrt(distSq);
+                        Vector3 away = (dist > 0.01f)
+                            ? Vector3Scale(diff, 1.0f / dist)
+                            : Vector3{ RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
+                        away = Vector3Normalize(away);
+
+                        float weight = (comfortDist - dist) / comfortDist;
+                        separation = Vector3Add(separation, Vector3Scale(away, weight * 1.6f));
+                    }
+                }
+            }
         }
     }
 
@@ -1187,21 +1197,31 @@ void MobManager::ResolveWorldObstaclesCollision(MobInstance& mob, const MobType&
     }
 }
 
-void MobManager::ExecuteAttack(MobInstance& mob, const MobType& type, int slotIdx, Vector3 aimTargetPos, const MobUpdateContext& ctx)
-
+void MobManager::ExecuteAttack(MobInstance& mob, const MobType& type, int slotIdx, Vector3 aimTargetPos, const MobUpdateContext& ctx, MobAIScratch* scratch)
 {
-if (slotIdx < 0 || slotIdx >= 3)
-return;
-const MobAttackConfig& slot = type.attacks[slotIdx];
-if (!slot.enabled)
-return;
-mob.attack_cooldowns[slotIdx] = slot.GetCooldownSeconds();
-PlayCachedSound(slot.shoot_sound_path);
-Vector3 baseDir = Vector3Subtract(aimTargetPos, mob.pos);
-if (Vector3LengthSqr(baseDir) < 0.0001f)
-baseDir = mob.forward;
-else
-baseDir = Vector3Normalize(baseDir);
+    if (slotIdx < 0 || slotIdx >= 3)
+        return;
+    const MobAttackConfig& slot = type.attacks[slotIdx];
+    if (!slot.enabled)
+        return;
+    mob.attack_cooldowns[slotIdx] = slot.GetCooldownSeconds();
+
+    if (scratch)
+    {
+        if (!slot.shoot_sound_path.empty() && slot.shoot_sound_path != "none" && slot.shoot_sound_path != "NONE")
+            scratch->sounds_to_play.push_back(slot.shoot_sound_path);
+    }
+    else
+    {
+        PlayCachedSound(slot.shoot_sound_path);
+    }
+
+    Vector3 baseDir = Vector3Subtract(aimTargetPos, mob.pos);
+    if (Vector3LengthSqr(baseDir) < 0.0001f)
+        baseDir = mob.forward;
+    else
+        baseDir
+= Vector3Normalize(baseDir);
 Vector3 f = baseDir;
 Vector3 u = mob.up;
 Vector3 r = Vector3CrossProduct(f, u);
@@ -1220,18 +1240,24 @@ Vector3 spawnPoint = Vector3Add(mob.pos, Vector3Scale(f, 1.2f));
 float rolledRange = std::max(0.0f, slot.max_range.Roll());
 if (slot.summon_mob_id > 0 && slot.summon_trigger == 1)
 {
+if (scratch)
+scratch->pending_summons.push_back({ slot.summon_mob_id, spawnPoint, mob.uid });
+else
 TrySummonFromAttack(slot.summon_mob_id, spawnPoint, mob.uid, ctx.max_active_mobs, ctx.max_summoned_per_mob);
 }
 if (rolledRange <= 0.0001f)
 {
 if (slot.summon_mob_id > 0 && slot.summon_trigger == 2)
 {
+if (scratch)
+scratch->pending_summons.push_back({ slot.summon_mob_id, spawnPoint, mob.uid });
+else
 TrySummonFromAttack(slot.summon_mob_id, spawnPoint, mob.uid, ctx.max_active_mobs, ctx.max_summoned_per_mob);
 }
 continue;
 }
 MobProjectile proj;
-proj.id = next_proj_uid++;
+proj.id = scratch ? 0 : next_proj_uid++;
 proj.owner_mob_uid = mob.uid;
 proj.owner_type_id = mob.type_id;
 proj.attack_slot = slotIdx + 1;
@@ -1244,6 +1270,9 @@ proj.max_distance = rolledRange;
 proj.traveled_distance = 0.0f;
 proj.summon_mob_id = slot.summon_mob_id;
 proj.summon_trigger = slot.summon_trigger;
+if (scratch)
+scratch->spawned_projectiles.push_back(proj);
+else
 projectiles.push_back(proj);
 }
 }
@@ -1492,6 +1521,18 @@ void MobManager::TriggerRaidAssault(uint64_t raidId, Vector3 alertPos)
 
 void MobManager::UpdateRaidsCoordination(float dt)
 {
+    bool hasAnyRaid = false;
+    for (const auto& m : active_mobs)
+    {
+        if (m.raid_id != 0)
+        {
+            hasAnyRaid = true;
+            break;
+        }
+    }
+    if (!hasAnyRaid)
+        return;
+
     // Группируем участников каждого активного рейда, определяем самого медленного (танка)
     std::unordered_map<uint64_t, std::vector<size_t>> raids;
     for (size_t i = 0; i < active_mobs.size(); ++i)
@@ -1554,18 +1595,18 @@ TriggerRaidAssault(rPair.first, tank.last_known_target_pos);
 }
 }
 }
-void MobManager::UpdateMobAI(MobInstance& mob, const MobType& type, const MobUpdateContext& ctx, MobUpdateResult& outResult)
+void MobManager::UpdateMobAI(size_t mobIndex, MobInstance& mob, const MobType& type, const MobUpdateContext& ctx, MobUpdateResult& outResult, MobAIScratch* scratch)
 {
-float dt = ctx.dt;
-if (mob.hit_flash_timer > 0.0f)
-mob.hit_flash_timer = std::max(0.0f, mob.hit_flash_timer - dt);
-for (int i = 0; i < 3; ++i)
-{
-if (mob.attack_cooldowns[i] > 0.0f)
-mob.attack_cooldowns[i] = std::max(0.0f, mob.attack_cooldowns[i] - dt);
-}
-    for (auto& sec : mob.patrol_sectors)
-        sec.time_since_visited += dt;
+    (void)outResult;
+    float dt = ctx.dt;
+    if (mob.hit_flash_timer > 0.0f)
+        mob.hit_flash_timer = std::max(0.0f, mob.hit_flash_timer - dt);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (mob.attack_cooldowns[i] > 0.0f)
+            mob.attack_cooldowns[i] = std::max(0.0f, mob.attack_cooldowns[i] - dt);
+    }
+
 
     mob.sense_timer -= dt;
     bool runFullSensorScan = (mob.sense_timer <= 0.0f);
@@ -1689,7 +1730,10 @@ mob.attack_cooldowns[i] = std::max(0.0f, mob.attack_cooldowns[i] - dt);
                 // Если в соло сил не хватает и моб подвижный — организуем рейд с сородичами
                 if (myPower < reqPower && (type.run_speed > 0.0f || type.base_speed > 0.0f) && mob.state != MobAIState::RAID_ASSAULT)
                 {
-                    FormOrJoinRaid(mob, type, reqPower);
+                    if (scratch)
+                        scratch->raid_requests.push_back({ mobIndex, reqPower });
+                    else
+                        FormOrJoinRaid(mob, type, reqPower);
                 }
                 else if (mob.raid_id == 0)
                 {
@@ -1699,7 +1743,7 @@ mob.attack_cooldowns[i] = std::max(0.0f, mob.attack_cooldowns[i] - dt);
         }
     }
 
-    // Между тиками сенсора (и при отсутствии новой цели) сопровождаем уже захваченную цель
+    // Между тиками сенсора сопровождаем уже захваченную цель (поиск моба по UID за O(1))
     if (mob.has_target)
     {
         if (mob.target_kind == MobTargetKind::PLAYER)
@@ -1709,14 +1753,11 @@ mob.attack_cooldowns[i] = std::max(0.0f, mob.attack_cooldowns[i] - dt);
         else if (mob.target_kind == MobTargetKind::MOB)
         {
             bool stillAlive = false;
-            for (const auto& other : active_mobs)
+            auto tIt = uid_to_index.find(mob.target_mob_uid);
+            if (tIt != uid_to_index.end() && tIt->second < active_mobs.size() && active_mobs[tIt->second].uid == mob.target_mob_uid)
             {
-                if (other.uid == mob.target_mob_uid)
-                {
-                    mob.last_known_target_pos = other.pos;
-                    stillAlive = true;
-                    break;
-                }
+                mob.last_known_target_pos = active_mobs[tIt->second].pos;
+                stillAlive = true;
             }
             if (!stillAlive)
                 mob.memory_timer = 0.0f;
@@ -1869,10 +1910,11 @@ if (mob.state == MobAIState::RETREAT_HIT_AND_RUN && mob.has_target)
         if (distToTarget >= slot.trigger_min_dist && distToTarget <= slot.trigger_max_dist)
         {
             inAnyAttackRange = true;
-            if (mob.attack_cooldowns[s] <= 0.0f)
-            {
-                ExecuteAttack(mob, type, s, mob.last_known_target_pos, ctx);
-            }
+                if (mob.attack_cooldowns[s] <= 0.0f)
+                {
+                    ExecuteAttack(mob, type, s, mob.last_known_target_pos, ctx, scratch);
+                }
+
         }
     }
         if (inAnyAttackRange)
@@ -1926,59 +1968,53 @@ mob.state = MobAIState::IDLE;
 mob.vel = { 0.0f, 0.0f, 0.0f };
 return;
 }
-if (type.max_wander_radius > 0.0f && !mob.patrol_sectors.empty())
-{
-mob.state = MobAIState::PATROL;
-if (mob.current_sector_idx < 0 || mob.current_sector_idx >= (int)mob.patrol_sectors.size())
-{
-mob.current_sector_idx = SelectNextPatrolSector(mob);
-if (mob.current_sector_idx >= 0)
-{
-float distToSec = Vector3Distance(mob.pos, mob.patrol_sectors[mob.current_sector_idx].center);
-mob.sector_travel_timer = 0.0f;
-float rawTime = std::round((distToSec / std::max(0.1f, type.base_speed)) * 1.2f);
-mob.sector_max_travel_time = std::max(2.0f, rawTime);
-mob.dwell_timer = 0.0f;
-}
-}
-if (mob.current_sector_idx >= 0)
-{
-PatrolSector& targetSec = mob.patrol_sectors[mob.current_sector_idx];
-float distToCenter = Vector3Distance(mob.pos, targetSec.center);
-if (distToCenter <= 3.5f)
-{
-mob.vel = { 0.0f, 0.0f, 0.0f };
-mob.dwell_timer += dt;
-if (mob.dwell_timer >= 1.0f)
-{
-targetSec.time_since_visited = 0.0f;
-mob.dwell_timer = 0.0f;
-mob.current_sector_idx = -1;
-}
-}
-else
-{
-mob.sector_travel_timer += dt;
-if (mob.sector_travel_timer > mob.sector_max_travel_time)
-{
-targetSec.time_since_visited = 0.0f;
-mob.sector_travel_timer = 0.0f;
-mob.current_sector_idx = -1;
-}
-                else
-                {
-                    Vector3 moveDir = Vector3Normalize(Vector3Subtract(targetSec.center, mob.pos));
-                    Vector3 smartDir = ComputeSmartSteering(mob, type, moveDir, distToCenter, false, dt);
-                    mob.vel = Vector3Scale(smartDir, type.base_speed);
-                    mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
-                    SnapMobToSurfaceOrSpace(mob, type);
-                    ResolveWorldObstaclesCollision(mob, type);
-                    UpdateOrientation(mob, smartDir, mob.up, dt);
-                }
+    if (type.max_wander_radius > 0.0f)
+    {
+        mob.state = MobAIState::PATROL;
+        if (!mob.has_patrol_target)
+        {
+            mob.current_patrol_target = GenerateRandomPatrolPoint(mob, type);
+            mob.has_patrol_target = true;
+            float distToTarget = Vector3Distance(mob.pos, mob.current_patrol_target);
+            mob.sector_travel_timer = 0.0f;
+            float rawTime = std::round((distToTarget / std::max(0.1f, type.base_speed)) * 1.2f);
+            mob.sector_max_travel_time = std::max(2.0f, rawTime);
+            mob.dwell_timer = 0.0f;
+        }
+
+        float distToCenter = Vector3Distance(mob.pos, mob.current_patrol_target);
+        if (distToCenter <= 3.5f)
+        {
+            mob.vel = { 0.0f, 0.0f, 0.0f };
+            mob.dwell_timer += dt;
+            if (mob.dwell_timer >= 1.0f)
+            {
+                mob.dwell_timer = 0.0f;
+                mob.has_patrol_target = false;
+            }
+        }
+        else
+        {
+            mob.sector_travel_timer += dt;
+            if (mob.sector_travel_timer > mob.sector_max_travel_time)
+            {
+                mob.sector_travel_timer = 0.0f;
+                mob.has_patrol_target = false;
+            }
+            else
+            {
+                Vector3 moveDir = Vector3Normalize(Vector3Subtract(mob.current_patrol_target, mob.pos));
+                Vector3 smartDir = ComputeSmartSteering(mob, type, moveDir, distToCenter, false, dt);
+                mob.vel = Vector3Scale(smartDir, type.base_speed);
+                mob.pos = Vector3Add(mob.pos, Vector3Scale(mob.vel, dt));
+                SnapMobToSurfaceOrSpace(mob, type);
+                ResolveWorldObstaclesCollision(mob, type);
+                UpdateOrientation(mob, smartDir, mob.up, dt);
             }
         }
         return;
     }
+
     mob.state = MobAIState::PATROL;
     mob.dwell_timer -= dt;
     if (mob.dwell_timer <= 0.0f)
@@ -2181,10 +2217,35 @@ break;
     float maxD = std::max(minD + 20.0f, std::min(ctx.auto_spawn_max_dist, simLimit * 0.85f));
     float dist = RandFloat(minD, maxD);
 
-Vector3 randDir = { RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
-if (Vector3LengthSqr(randDir) < 0.001f) randDir = { 1.0f, 0.0f, 0.0f };
-randDir = Vector3Normalize(randDir);
-Vector3 groupCenter = Vector3Add(ctx.player_pos, Vector3Scale(randDir, dist));
+    // Определяем вектор курса игрока (в первую очередь по его скорости полёта, иначе по направлению камеры)
+    Vector3 forwardHint = { 0.0f, 0.0f, 0.0f };
+    static Vector3 prevPlayerPos = ctx.player_pos;
+    static bool hasPrevPlayerPos = false;
+    if (hasPrevPlayerPos)
+    {
+        Vector3 moveDelta = Vector3Subtract(ctx.player_pos, prevPlayerPos);
+        if (Vector3LengthSqr(moveDelta) > 0.01f)
+            forwardHint = Vector3Normalize(moveDelta);
+    }
+    prevPlayerPos = ctx.player_pos;
+    hasPrevPlayerPos = true;
+
+    Vector3 randDir = { RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f), RandFloat(-1.0f, 1.0f) };
+    if (Vector3LengthSqr(randDir) < 0.001f) randDir = { 1.0f, 0.0f, 0.0f };
+    randDir = Vector3Normalize(randDir);
+
+    // 80% спавна направляем в переднюю полусферу (конус ~75° по курсу полёта игрока), 20% — вокруг игрока
+    if (Vector3LengthSqr(forwardHint) > 0.001f && RandFloat(0.0f, 1.0f) < 0.80f)
+    {
+        if (Vector3DotProduct(randDir, forwardHint) < 0.0f)
+            randDir = Vector3Scale(randDir, -1.0f);
+
+        // Смещаем ближе к курсу движения, чтобы мобы регулярно попадались на пути
+        randDir = Vector3Normalize(Vector3Add(Vector3Scale(forwardHint, 1.35f), randDir));
+    }
+
+    Vector3 groupCenter = Vector3Add(ctx.player_pos, Vector3Scale(randDir, dist));
+
 int groupCount = std::clamp(chosenType->spawn_config.spawn_group_size.Roll(), 1, 5);
 for (int g = 0; g < groupCount; ++g)
 {
@@ -2208,45 +2269,133 @@ return result;
     float simDist = std::max(100.0f, ctx.mob_simulation_dist);
     float simDistSq = simDist * simDist;
 
-    // Если чанковый стриминг выключен — удаляем мобов за пределами дистанции симуляции / деспавна
+    // Если чанковый стриминг выключен — удаляем мобов за пределами дистанции симуляции / деспавна.
+    // При use_chunk_streaming == true выгрузкой и сохранением в saved_chunk_mobs управляет менеджер чанков.
     if (!ctx.use_chunk_streaming)
     {
         float effectiveDespawn = std::max(ctx.despawn_radius, simDist * 1.25f);
+        float effectiveDespawnSq = effectiveDespawn * effectiveDespawn;
         for (size_t i = 0; i < active_mobs.size(); )
         {
-            if (Vector3Distance(active_mobs[i].pos, ctx.player_pos) > effectiveDespawn)
-                active_mobs.erase(active_mobs.begin() + (ptrdiff_t)i);
+            if (Vector3DistanceSqr(active_mobs[i].pos, ctx.player_pos) > effectiveDespawnSq)
+            {
+                if (i + 1 < active_mobs.size())
+                    active_mobs[i] = std::move(active_mobs.back());
+                active_mobs.pop_back();
+            }
             else
+            {
                 ++i;
+            }
         }
+    }
+
+    // Перестраиваем Spatial Hash Grid (40x40x40 м), uid_to_index и sim_mob_indices за один линейный проход O(N)
+    for (auto& kv : spatial_grid)
+        kv.second.clear();
+    uid_to_index.clear();
+    uid_to_index.reserve(active_mobs.size());
+
+    sim_mob_indices.clear();
+    if (sim_mob_indices.capacity() < active_mobs.size())
+        sim_mob_indices.reserve(active_mobs.size());
+
+    for (size_t i = 0; i < active_mobs.size(); ++i)
+    {
+        uid_to_index[active_mobs[i].uid] = i;
+        spatial_grid[WorldToMobSpatialCell(active_mobs[i].pos)].push_back(i);
+
+        if (Vector3DistanceSqr(active_mobs[i].pos, ctx.player_pos) <= simDistSq)
+            sim_mob_indices.push_back(i);
     }
 
     // Координация групповых рейдов (определение танка авангарда, скорости группы и сигнала к штурму)
     UpdateRaidsCoordination(ctx.dt);
 
-    // Обновление ИИ только для мобов внутри дистанции симуляции (дальние замораживаются до приближения)
-    for (size_t i = 0; i < active_mobs.size(); ++i)
+    // Обновление ИИ мобов внутри дистанции симуляции (параллельно через g_jobSystem при >= 16 мобах)
+    if (sim_mob_indices.size() >= 16)
     {
-        if (Vector3DistanceSqr(active_mobs[i].pos, ctx.player_pos) > simDistSq)
-            continue;
+        size_t workerCount = std::max<size_t>(1, g_jobSystem.GetWorkerCount());
+        if (ai_scratch_pool.size() < workerCount + 1)
+            ai_scratch_pool.resize(workerCount + 1);
 
-        const MobType* type = GetMobType(active_mobs[i].type_id);
-        if (!type) continue;
-        UpdateMobAI(active_mobs[i], *type, ctx, result);
+        g_jobSystem.ParallelFor(sim_mob_indices.size(), [&](uint64_t startIdx, uint64_t endIdx)
+        {
+            size_t slot = std::hash<std::thread::id>{}(std::this_thread::get_id()) % ai_scratch_pool.size();
+            MobAIScratch& scratch = ai_scratch_pool[slot];
+
+            for (uint64_t k = startIdx; k < endIdx; ++k)
+            {
+                size_t mobIdx = sim_mob_indices[(size_t)k];
+                const MobType* type = GetMobType(active_mobs[mobIdx].type_id);
+                if (!type) continue;
+                UpdateMobAI(mobIdx, active_mobs[mobIdx], *type, ctx, result, &scratch);
+            }
+        });
+
+        // Сливаем отложенные звуки, проджектайлы, спавны миньонов и запросы рейдов в главном потоке
+        for (auto& scratch : ai_scratch_pool)
+        {
+            for (const auto& snd : scratch.sounds_to_play)
+                PlayCachedSound(snd);
+
+            for (auto& proj : scratch.spawned_projectiles)
+            {
+                proj.id = next_proj_uid++;
+                projectiles.push_back(std::move(proj));
+            }
+
+            for (const auto& sum : scratch.pending_summons)
+                TrySummonFromAttack(sum.summon_mob_id, sum.spawn_pos, sum.summoner_uid, ctx.max_active_mobs, ctx.max_summoned_per_mob);
+
+            for (const auto& req : scratch.raid_requests)
+            {
+                if (req.mob_index < active_mobs.size())
+                {
+                    const MobType* lType = GetMobType(active_mobs[req.mob_index].type_id);
+                    if (lType)
+                        FormOrJoinRaid(active_mobs[req.mob_index], *lType, req.required_power);
+                }
+            }
+            scratch.Clear();
+        }
+    }
+    else
+    {
+        for (size_t mobIdx : sim_mob_indices)
+        {
+            const MobType* type = GetMobType(active_mobs[mobIdx].type_id);
+            if (!type) continue;
+            UpdateMobAI(mobIdx, active_mobs[mobIdx], *type, ctx, result, nullptr);
+        }
     }
 
-// Обновление снарядов
-UpdateProjectiles(ctx, result);
-// Обновление всплывающих индикаторов урона/лечения
-for (size_t i = 0; i < floating_texts.size(); )
-{
-floating_texts[i].timer += ctx.dt;
-floating_texts[i].pos.y += ctx.dt * 1.6f;
-if (floating_texts[i].timer >= floating_texts[i].max_time)
-floating_texts.erase(floating_texts.begin() + (ptrdiff_t)i);
-else
-++i;
-}
+    // Обновление снарядов (только если в мире есть активные проджектайлы)
+    if (!projectiles.empty())
+    {
+        UpdateProjectiles(ctx, result);
+    }
+
+    // Обновление всплывающих индикаторов урона/лечения (только если список не пуст)
+    if (!floating_texts.empty())
+    {
+        for (size_t i = 0; i < floating_texts.size(); )
+        {
+            floating_texts[i].timer += ctx.dt;
+            floating_texts[i].pos.y += ctx.dt * 1.6f;
+            if (floating_texts[i].timer >= floating_texts[i].max_time)
+            {
+                if (i + 1 < floating_texts.size())
+                    floating_texts[i] = std::move(floating_texts.back());
+                floating_texts.pop_back();
+            }
+            else
+            {
+                ++i;
+            }
+        }
+    }
+
 // Автоспавн вокруг игрока (если не переопределено внешним чанковым спавнером)
 UpdateAutoSpawn(ctx);
 return result;
@@ -2279,32 +2428,56 @@ void MobManager::Draw3D(const Camera3D& cam, float enemyRenderDist) const
 
         if (mdl)
         {
-            Vector3 axis = { 0.0f, 1.0f, 0.0f };
-            float angle = 0.0f;
-            QuaternionToAxisAngle(mob.orientation, &axis, &angle);
-            DrawModelEx(*mdl, mob.pos, axis, angle * RAD2DEG, Vector3{ TEMP_VISUAL_SCALE, TEMP_VISUAL_SCALE, TEMP_VISUAL_SCALE }, tint);
-        }
-        else
-        {
-            Color bodyColor = (type->max_hp == 0) ? PURPLE : ((type->env == MobEnvironment::PLANET) ? ORANGE : MAROON);
-            if (mob.hit_flash_timer > 0.0f && type->max_hp > 0)
-                bodyColor = WHITE;
-
-            if (type->hitbox_type == MobHitboxType::SPHERE)
+            if (mob.hit_flash_timer <= 0.0f || type->max_hp == 0)
             {
-                DrawSphere(mob.pos, type->hitbox_radius * TEMP_VISUAL_SCALE, bodyColor);
-                DrawSphereWires(mob.pos, type->hitbox_radius * TEMP_VISUAL_SCALE, 8, 8, BLACK);
+                Matrix matScale = MatrixScale(TEMP_VISUAL_SCALE, TEMP_VISUAL_SCALE, TEMP_VISUAL_SCALE);
+                Matrix matRot = QuaternionToMatrix(mob.orientation);
+                Matrix matTrans = MatrixTranslate(mob.pos.x, mob.pos.y, mob.pos.z);
+                Matrix fullMat = MatrixMultiply(MatrixMultiply(matScale, matRot), matTrans);
+                g_instancedBatcher.Submit(mdl, fullMat, mob.pos, boundingRadius, cam);
             }
             else
             {
-                Vector3 scaledSize = Vector3Scale(type->hitbox_size, TEMP_VISUAL_SCALE);
-                DrawCubeV(mob.pos, scaledSize, bodyColor);
-                DrawCubeWiresV(mob.pos, scaledSize, BLACK);
+                Vector3 axis = { 0.0f, 1.0f, 0.0f };
+                float angle = 0.0f;
+                QuaternionToAxisAngle(mob.orientation, &axis, &angle);
+                DrawModelEx(*mdl, mob.pos, axis, angle * RAD2DEG, Vector3{ TEMP_VISUAL_SCALE, TEMP_VISUAL_SCALE, TEMP_VISUAL_SCALE }, tint);
+            }
+        }
+        else
+        {
+            if (fallback_sphere_model.meshCount == 0)
+            {
+                fallback_sphere_model = LoadModelFromMesh(GenMeshSphere(1.0f, 10, 10));
+            }
+            if (fallback_cube_model.meshCount == 0)
+            {
+                fallback_cube_model = LoadModelFromMesh(GenMeshCube(1.0f, 1.0f, 1.0f));
             }
 
-            Vector3 nose = Vector3Add(mob.pos, Vector3Scale(mob.forward, 2.2f * TEMP_VISUAL_SCALE));
-            DrawLine3D(mob.pos, nose, YELLOW);
+            if (type->hitbox_type == MobHitboxType::SPHERE && fallback_sphere_model.meshCount > 0)
+            {
+                float r = type->hitbox_radius * TEMP_VISUAL_SCALE;
+                Matrix matScale = MatrixScale(r, r, r);
+                Matrix matTrans = MatrixTranslate(mob.pos.x, mob.pos.y, mob.pos.z);
+                Matrix fullMat = MatrixMultiply(matScale, matTrans);
+                g_instancedBatcher.Submit(&fallback_sphere_model, fullMat, mob.pos, boundingRadius, cam);
+            }
+            else if (fallback_cube_model.meshCount > 0)
+            {
+                Vector3 scaledSize = Vector3Scale(type->hitbox_size, TEMP_VISUAL_SCALE);
+                Matrix matScale = MatrixScale(scaledSize.x, scaledSize.y, scaledSize.z);
+                Matrix matRot = QuaternionToMatrix(mob.orientation);
+                Matrix matTrans = MatrixTranslate(mob.pos.x, mob.pos.y, mob.pos.z);
+                Matrix fullMat = MatrixMultiply(MatrixMultiply(matScale, matRot), matTrans);
+                g_instancedBatcher.Submit(&fallback_cube_model, fullMat, mob.pos, boundingRadius, cam);
+            }
         }
+    }
+
+    if (!projectiles.empty() && fallback_sphere_model.meshCount == 0)
+    {
+        fallback_sphere_model = LoadModelFromMesh(GenMeshSphere(1.0f, 10, 10));
     }
 
     for (const auto& proj : projectiles)
@@ -2316,8 +2489,13 @@ void MobManager::Draw3D(const Camera3D& cam, float enemyRenderDist) const
         if (Vector3DistanceSqr(cam.position, proj.pos) > renderLimitSq)
             continue;
 
-        Color pCol = (proj.damage < 0) ? LIME : RED;
-        DrawSphere(proj.pos, projVisualRadius, pCol);
+        if (fallback_sphere_model.meshCount > 0)
+        {
+            Matrix matScale = MatrixScale(projVisualRadius, projVisualRadius, projVisualRadius);
+            Matrix matTrans = MatrixTranslate(proj.pos.x, proj.pos.y, proj.pos.z);
+            Matrix fullMat = MatrixMultiply(matScale, matTrans);
+            g_instancedBatcher.Submit(&fallback_sphere_model, fullMat, proj.pos, projVisualRadius, cam);
+        }
     }
 
 }
@@ -2340,10 +2518,22 @@ Vector3 headWorld = Vector3Add(mob.pos, Vector3Scale(mob.up, topOffset));
 Vector2 screenPos = GetWorldToScreen(headWorld, cam);
 if (screenPos.x < -100 || screenPos.x > screenW + 100 || screenPos.y < -100 || screenPos.y > screenH + 100)
 continue;
-int fontSize = 16;
-int textW = MeasureText(type->name.c_str(), fontSize);
-int drawX = (int)screenPos.x - textW / 2;
-int drawY = (int)screenPos.y - 26;
+        int fontSize = 16;
+        static std::unordered_map<int, int> nameWidthCache;
+        int textW = 0;
+        auto wIt = nameWidthCache.find(type->id);
+        if (wIt != nameWidthCache.end())
+        {
+            textW = wIt->second;
+        }
+        else
+        {
+            textW = MeasureText(type->name.c_str(), fontSize);
+            nameWidthCache[type->id] = textW;
+        }
+        int drawX = (int)screenPos.x - textW / 2;
+        int drawY = (int)screenPos.y - 26;
+
 DrawTextRu(type->name.c_str(), drawX, drawY, fontSize, RAYWHITE);
 if (type->max_hp > 0)
 {

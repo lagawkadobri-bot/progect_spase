@@ -42,6 +42,7 @@ std::vector<Texture2D> item_textures;
 std::vector<Texture2D> drop_textures;
 int world_seed = 0;
 std::unordered_set<GridPos, GridPosHash> visited_chunks;
+std::unordered_set<GridPos, GridPosHash> mob_populated_chunks;
 std::unordered_map<GridPos, KnownMeteor, GridPosHash> modified_meteors;
 std::unordered_map<GridPos, std::vector<MobInstance>, GridPosHash> saved_chunk_mobs;
 std::vector<MapMarker> map_markers;
@@ -295,7 +296,13 @@ void LoadDropTextures()
                         drop_textures.resize(id + 1, { 0 });
                     }
                     drop_textures[id] = LoadTexture(entry.path().string().c_str());
+                    if (drop_textures[id].id != 0)
+                    {
+                        GenTextureMipmaps(&drop_textures[id]);
+                        SetTextureFilter(drop_textures[id], TEXTURE_FILTER_BILINEAR);
+                    }
                 }
+
             }
             catch (...) {}
         }
@@ -392,7 +399,13 @@ void LoadItemsData()
                     {
                         item_textures[id] = LoadTextureFromImage(img);
                         UnloadImage(img);
+                        if (item_textures[id].id != 0)
+                        {
+                            GenTextureMipmaps(&item_textures[id]);
+                            SetTextureFilter(item_textures[id], TEXTURE_FILTER_BILINEAR);
+                        }
                     }
+
                 }
             }
         }
@@ -567,12 +580,12 @@ void ResetWorldForNewGame(gg& player)
     for (int s = 0; s < NUM_SHARDS; s++)
     {
         shards[s].chunks.clear();
-        shards[s].meteors.clear();
         shards[s].transforms3D.clear();
         shards[s].transforms2D.clear();
         shards[s].dirty = true;
     }
     visited_chunks.clear();
+    mob_populated_chunks.clear();
     modified_meteors.clear();
     saved_chunk_mobs.clear();
     map_markers.clear();
@@ -969,6 +982,108 @@ void DrawSpaceMap3D(const gg& player)
         long long side = (long long)halfExtent * 2 + 1;
         long long cubeVolume = side * side * side;
 
+        auto appendChunkMeteorsToMap = [&](GridPos chCoord) {
+            if (ore_types.empty()) return;
+
+            const int sectorSize = 50;
+            int startX = chCoord.x * CHUNK_SIZE_GRID;
+            int startY = chCoord.y * CHUNK_SIZE_GRID;
+            int startZ = chCoord.z * CHUNK_SIZE_GRID;
+            int endX = startX + CHUNK_SIZE_GRID;
+            int endY = startY + CHUNK_SIZE_GRID;
+            int endZ = startZ + CHUNK_SIZE_GRID;
+
+            for (int gx = startX; gx < endX; gx += sectorSize)
+            {
+                for (int gy = startY; gy < endY; gy += sectorSize)
+                {
+                    for (int gz = startZ; gz < endZ; gz += sectorSize)
+                    {
+                        int oreTypeIdx = -1;
+                        Vector3 cellWorld = { gx * 10.0f, gy * 10.0f, gz * 10.0f };
+                        int bIdx = GetBiomeAtWorldPos(cellWorld);
+
+                        float noiseVal = Clamp(Perlin3D(gx * 0.03f, gy * 0.03f, gz * 0.03f, world_seed), -1.0f, 1.0f);
+                        int hRoll = Hash3D(gx, gy, gz, world_seed + 555);
+
+                        if (bIdx >= 0 && bIdx < (int)biome_types.size() && !biome_types[bIdx].meteors.empty())
+                        {
+                            int bioRoll = (int)std::round(((noiseVal + 1.0) * 0.5) * 700.0) + (std::abs(hRoll) % 301);
+                            bioRoll = (int)Clamp((float)bioRoll, 0.0f, 1000.0f);
+
+                            for (const auto& rule : biome_types[bIdx].meteors)
+                            {
+                                if (bioRoll >= rule.chance_min && bioRoll <= rule.chance_max && rule.ore_idx < ore_types.size())
+                                {
+                                    oreTypeIdx = (int)rule.ore_idx;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (oreTypeIdx == -1)
+                        {
+                            int spawnRoll = 1 + (int)((((noiseVal + 1.0) * 0.5) * 70000.0 + (std::abs(hRoll) % 30000))) % 100000;
+                            oreTypeIdx = FindOreTypeByRoll(spawnRoll);
+                        }
+
+                        if (oreTypeIdx != -1 && (std::abs(Hash3D(gx, gy, gz, world_seed + 777)) % 300 != 0))
+                        {
+                            oreTypeIdx = -1;
+                        }
+
+                        if (gx == 0 && gy == 0 && gz == 0 && !ore_types.empty())
+                        {
+                            oreTypeIdx = 0;
+                        }
+
+                        if (oreTypeIdx != -1)
+                        {
+                            GridPos candidate = {
+                                gx + (Hash3D(gx, gy, gz, world_seed + 11) % 10),
+                                gy + (Hash3D(gx, gy, gz, world_seed + 22) % 10),
+                                gz + (Hash3D(gx, gy, gz, world_seed + 33) % 10)
+                            };
+                            if (gx == 0 && gy == 0 && gz == 0) candidate = { 0, 1, 20 };
+
+                            unsigned baseDiam = 2 + (unsigned)(std::abs(Hash3D(gx, gy, gz, world_seed + 99)) % 9);
+                            const OreType& info = ore_types[(size_t)oreTypeIdx];
+                            uint32_t mHp = (uint32_t)(baseDiam * info.hp_mult);
+                            uint16_t mRad = (uint16_t)(baseDiam * info.radius_mult);
+                            bool mScanned = false;
+
+                            Vector3 mWorldPos = candidate.toWorld();
+                            float mWorldRad = (float)mRad * radius_m;
+                            bool insidePlanet = false;
+                            for (size_t p = 0; p < world_planets.size(); p++)
+                            {
+                                float limit = world_planets[p].gravity_radius + mWorldRad;
+                                if (Vector3DistanceSqr(mWorldPos, world_planets[p].center) <= limit * limit)
+                                {
+                                    insidePlanet = true;
+                                    break;
+                                }
+                            }
+                            if (insidePlanet) continue;
+
+                            auto modIt = modified_meteors.find(candidate);
+                            if (modIt != modified_meteors.end())
+                            {
+                                if (modIt->second.hp == 0) continue;
+                                mHp = modIt->second.hp;
+                                mScanned = modIt->second.scanned;
+                            }
+
+                            if (mHp > 0)
+                            {
+                                allMapMeteors.push_back({ candidate, mHp, mRad, (uint16_t)oreTypeIdx, mScanned });
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
         if (cubeVolume <= (long long)visited_chunks.size())
         {
             for (int dx = -halfExtent; dx <= halfExtent; dx++)
@@ -979,13 +1094,7 @@ void DrawSpaceMap3D(const gg& player)
                     {
                         GridPos chCoord = { mapCamChunk.x + dx, mapCamChunk.y + dy, mapCamChunk.z + dz };
                         if (visited_chunks.find(chCoord) == visited_chunks.end()) continue;
-
-                        std::vector<meteor> chMeteors = GenerateChunkMeteors(chCoord);
-                        for (const auto& m : chMeteors)
-                        {
-                            if (m.hp == 0) continue;
-                            allMapMeteors.push_back({ m.spawn_grid, m.hp, m.radius, m.ore_idx, m.scanned });
-                        }
+                        appendChunkMeteorsToMap(chCoord);
                     }
                 }
             }
@@ -1000,13 +1109,7 @@ void DrawSpaceMap3D(const gg& player)
                 {
                     continue;
                 }
-
-                std::vector<meteor> chMeteors = GenerateChunkMeteors(chCoord);
-                for (const auto& m : chMeteors)
-                {
-                    if (m.hp == 0) continue;
-                    allMapMeteors.push_back({ m.spawn_grid, m.hp, m.radius, m.ore_idx, m.scanned });
-                }
+                appendChunkMeteorsToMap(chCoord);
             }
         }
         cachedZoomStep = -1;
@@ -1519,9 +1622,20 @@ void UpdateWorld(gg& player)
                             if (b.out2_slot.id != 0 && b.out2_slot.predmet > 0) b.out2_slot = player.inv.add(b.out2_slot);
                             if (rec)
                             {
-                                if (rec->in1.id != 0 && b.in1 > 0) b.in1 = (uint8_t)player.inv.add(slot((uint32_t)rec->in1.id, b.in1)).predmet;
-                                if (rec->in2.id != 0 && b.in2 > 0) b.in2 = (uint8_t)player.inv.add(slot((uint32_t)rec->in2.id, b.in2)).predmet;
-                                if (rec->in3.id != 0 && b.in3 > 0) b.in3 = (uint8_t)player.inv.add(slot((uint32_t)rec->in3.id, b.in3)).predmet;
+                                auto takeAllFactoryInput = [&](uint16_t itemId, uint16_t& bufCount) {
+                                    if (itemId == 0) return;
+                                    while (bufCount > 0)
+                                    {
+                                        uint8_t chunk = (bufCount > 100) ? 100 : (uint8_t)bufCount;
+                                        slot rem = player.inv.add(slot((uint32_t)itemId, chunk));
+                                        uint8_t taken = chunk - (uint8_t)rem.predmet;
+                                        if (taken == 0) break;
+                                        bufCount = (uint16_t)(bufCount - taken);
+                                    }
+                                };
+                                takeAllFactoryInput(rec->in1.id, b.in1);
+                                takeAllFactoryInput(rec->in2.id, b.in2);
+                                takeAllFactoryInput(rec->in3.id, b.in3);
                             }
                         }
                     }
@@ -1860,7 +1974,8 @@ qFeedTickTimer = 0.0f;
 float frameDt = GetFrameTime();
 const float blockViewDistSq = game_settings.max_render_dist * game_settings.max_render_dist;
 
-std::vector<BuildGrid*> activeGrids;
+static std::vector<BuildGrid*> activeGrids;
+activeGrids.clear();
 activeGrids.reserve(world_grids.size());
 for (auto& gPair : world_grids)
 {
@@ -1879,7 +1994,16 @@ for (auto& gPair : world_grids)
     activeGrids.push_back(&g);
 }
 
-if (!activeGrids.empty())
+if (activeGrids.size() == 1)
+{
+    BuildGrid& g = *activeGrids[0];
+    SimulateSingleGridTick(g, frameDt, SIZE_MAX);
+    SimulateGridMiningPowerLab(g, frameDt, SIZE_MAX);
+
+    FlushGridSimulationEvents();
+    FlushMiningPowerLabEvents();
+}
+else if (activeGrids.size() >= 2)
 {
     g_jobSystem.ParallelFor(activeGrids.size(), [&](size_t i, size_t workerId) {
         BuildGrid& g = *activeGrids[i];
@@ -1903,6 +2027,8 @@ mobCtx.player_max_hp = std::max(1, player.max_hp);
 mobCtx.current_biome_id = (current_biome_idx >= 0 && current_biome_idx < (int)biome_types.size())
     ? (int)biome_types[current_biome_idx].id
     : -1;
+mobCtx.enable_auto_spawn = false;
+mobCtx.max_active_mobs = 10000;
 mobCtx.mob_simulation_dist = game_settings.mob_simulation_dist;
 mobCtx.enemy_render_dist = game_settings.enemy_render_dist;
 mobCtx.max_render_dist = game_settings.max_render_dist;
@@ -1923,27 +2049,37 @@ hovered_tooltip_item_id = 0;
 
 player.draw_damage_hud();
 
-int loadedItemsCount = 0;
-for (size_t i = 1; i < item_names.size(); i++)
+static std::string cachedStatsHudLine;
+static float statsHudTimer = 0.5f;
+statsHudTimer += GetFrameTime();
+if (statsHudTimer >= 0.5f || cachedStatsHudLine.empty())
 {
-    if (!item_names[i].empty()) loadedItemsCount++;
+    statsHudTimer = 0.0f;
+    int loadedItemsCount = 0;
+    for (size_t i = 1; i < item_names.size(); i++)
+    {
+        if (!item_names[i].empty()) loadedItemsCount++;
+    }
+
+    cachedStatsHudLine = TextFormat("Ores: %d | Biomes: %d | Planets: %d | Mobs: %d | MobTypes: %d | Turrets: %d | Items: %d | Blocks: %d | Found: %d | Conv: %d | Drills: %d | Labs: %d | Power: %d | Tech: %d",
+        (int)ore_types.size(),
+        (int)biome_types.size(),
+        (int)world_planets.size(),
+        (int)mob_manager.GetActiveMobs().size(),
+        (int)mob_manager.GetLoadedMobTypesCount(),
+        (int)turret_manager.GetLoadedTurretTypesCount(),
+        loadedItemsCount,
+        (int)blocks_id.size(),
+        (int)foundation_types.size(),
+        (int)conv_types.size(),
+        (int)drill_types.size(),
+        (int)lab_types.size(),
+        (int)power_types.size(),
+        (int)tech_tree.size());
 }
 
-DrawTextRu(TextFormat("Ores: %d | Biomes: %d | Planets: %d | Mobs: %d | MobTypes: %d | Turrets: %d | Items: %d | Blocks: %d | Found: %d | Conv: %d | Drills: %d | Labs: %d | Power: %d | Tech: %d",
-    (int)ore_types.size(),
-    (int)biome_types.size(),
-    (int)world_planets.size(),
-    (int)mob_manager.GetActiveMobs().size(),
-    (int)mob_manager.GetLoadedMobTypesCount(),
-    (int)turret_manager.GetLoadedTurretTypesCount(),
-    loadedItemsCount,
-    (int)blocks_id.size(),
-    (int)foundation_types.size(),
-    (int)conv_types.size(),
-    (int)drill_types.size(),
-    (int)lab_types.size(),
-    (int)power_types.size(),
-    (int)tech_tree.size()), 14, 56, 14, WHITE);
+DrawTextRu(cachedStatsHudLine.c_str(), 14, 56, 14, WHITE);
+
 DrawTextRu(TextFormat("XYZ: %.0f / %.0f / %.0f", player.data.xyz.x, player.data.xyz.y, player.data.xyz.z), 14, 12, 16, Fade(LIGHTGRAY, 0.85f));
 int fps = GetFPS();
 Color fpsColor = (fps >= 55) ? GREEN : ((fps >= 30) ? ORANGE : RED);
@@ -2140,7 +2276,6 @@ void InitGame()
     InitAudioDevice();
     LoadSettings();
     SetExitKey(KEY_NULL);
-    SetTargetFPS(500);
     DisableCursor();
     LoadGameFont();
     rlSetClipPlanes(1.0, 150000000.0);
@@ -2170,7 +2305,7 @@ void DrawMeteorsInstanced(const Camera3D& camera)
     static float last3d = -1.0f, last2d = -1.0f;
     static Vector3 lastLodCamPos = { 999999.0f, 999999.0f, 999999.0f };
     if (last3d != game_settings.lod_3d_dist || last2d != game_settings.lod_2d_dist ||
-        Vector3DistanceSqr(camera.position, lastLodCamPos) > 100.0f * 100.0f)
+        Vector3DistanceSqr(camera.position, lastLodCamPos) > 800.0f * 800.0f)
     {
         last3d = game_settings.lod_3d_dist;
         last2d = game_settings.lod_2d_dist;
@@ -2221,6 +2356,7 @@ void DrawMeteorsInstanced(const Camera3D& camera)
     // 1. Сначала рисуем ближний 3D-слой (заполняет буфер глубины Early-Z для перекрытия фона)
     if (meteor3d.meshCount > 0)
     {
+        rlEnableBackfaceCulling();
         SetShaderValue(instancingShader, locCamPos3D, &camera.position, SHADER_UNIFORM_VEC3);
         SetShaderValue(instancingShader, locCamDir3D, &camDir, SHADER_UNIFORM_VEC3);
 
@@ -2609,6 +2745,99 @@ void SpawnMeteors(const Vector3& playerPos, bool forceUpdate)
 
     GridPos curChunk = WorldToChunkCoord(playerPos);
 
+    float maxMobChunkDist = game_settings.mob_simulation_dist + CHUNK_SIZE_METERS;
+    float maxMobChunkDistSq = maxMobChunkDist * maxMobChunkDist;
+
+    auto isChunkInMobSimRange = [&](GridPos c) -> bool {
+        Vector3 chCenter = ChunkCoordToCenterWorld(c);
+        return Vector3DistanceSqr(chCenter, playerPos) <= maxMobChunkDistSq;
+    };
+
+    // Стриминг мобов по таймеру раз в 0.35 сек или при смене текущего чанка (один линейный проход вместо O(Chunks * Mobs))
+    static float mobStreamTimer = 0.35f;
+    static GridPos lastMobStreamChunk = { 999999, 999999, 999999 };
+    mobStreamTimer += GetFrameTime();
+
+    if (forceUpdate || !(curChunk == lastMobStreamChunk) || mobStreamTimer >= 0.35f)
+    {
+        mobStreamTimer = 0.0f;
+        lastMobStreamChunk = curChunk;
+
+        // 1. Один проход по активным мобам: выгружаем тех, чей чанк вышел за пределы mob_simulation_dist + CHUNK_SIZE_METERS
+        auto& activeMobs = mob_manager.GetActiveMobsMutable();
+        bool unloadedAnyMobs = false;
+        for (size_t i = 0; i < activeMobs.size(); )
+        {
+            GridPos mobChunk = WorldToChunkCoord(activeMobs[i].pos);
+            if (!isChunkInMobSimRange(mobChunk))
+            {
+                saved_chunk_mobs[mobChunk].push_back(std::move(activeMobs[i]));
+                activeMobs[i] = std::move(activeMobs.back());
+                activeMobs.pop_back();
+                unloadedAnyMobs = true;
+            }
+            else
+            {
+                ++i;
+            }
+        }
+        if (unloadedAnyMobs)
+        {
+            mob_manager.RebuildUidIndex();
+        }
+
+        // 2. Восстанавливаем мобов для близких чанков и чистим из saved_chunk_mobs слишком далёкие записи без баз
+        float pruneDist = game_settings.max_render_dist + CHUNK_SIZE_METERS * 2.0f;
+        float pruneDistSq = pruneDist * pruneDist;
+
+        for (auto it = saved_chunk_mobs.begin(); it != saved_chunk_mobs.end(); )
+        {
+            GridPos coord = it->first;
+            if (isChunkInMobSimRange(coord))
+            {
+                mob_manager.RestoreMobs(it->second);
+                it = saved_chunk_mobs.erase(it);
+            }
+            else
+            {
+                Vector3 chCenter = ChunkCoordToCenterWorld(coord);
+                if (Vector3DistanceSqr(chCenter, playerPos) > pruneDistSq)
+                {
+                    bool hasBaseNearby = false;
+                    for (const auto& gPair : world_grids)
+                    {
+                        if (gPair.second.is_empty()) continue;
+                        GridPos bc = WorldToChunkCoord(gPair.second.origin);
+                        if (std::abs(bc.x - coord.x) <= 1 && std::abs(bc.y - coord.y) <= 1 && std::abs(bc.z - coord.z) <= 1)
+                        {
+                            hasBaseNearby = true;
+                            break;
+                        }
+                    }
+                    if (!hasBaseNearby)
+                    {
+                        it = saved_chunk_mobs.erase(it);
+                        continue;
+                    }
+                }
+                ++it;
+            }
+        }
+
+        // 3. Первично заселяем загруженные чанки в радиусе симуляции, если они ещё не заселялись
+        for (int s = 0; s < NUM_SHARDS; s++)
+        {
+            for (const auto& cPair : shards[s].chunks)
+            {
+                GridPos coord = cPair.first;
+                if (isChunkInMobSimRange(coord) && mob_populated_chunks.insert(coord).second)
+                {
+                    SpawnInitialMobsForChunk(coord);
+                }
+            }
+        }
+    }
+
     int settingRad = (int)Clamp((float)game_settings.chunk_render_radius, 1.0f, 15.0f);
     int minDx = -(settingRad - 1), maxDx = (settingRad - 1);
     int minDy = -(settingRad - 1), maxDy = (settingRad - 1);
@@ -2699,7 +2928,7 @@ void SpawnMeteors(const Vector3& playerPos, bool forceUpdate)
     lastBounds[4] = minDz; lastBounds[5] = maxDz;
     lastBasesHash = basesHash;
 
-    // 2. Собираем полный набор необходимых чанков: окно вокруг игрока + 27 чанков (3x3x3) вокруг каждой активной базы
+    // 2. Собираем полный набор необходимых чанков: сфера вокруг игрока в пределах max_render_dist + 27 чанков (3x3x3) вокруг каждой активной базы
     std::unordered_set<GridPos, GridPosHash> requiredChunks;
     for (int dx = minDx; dx <= maxDx; dx++)
     {
@@ -2707,7 +2936,11 @@ void SpawnMeteors(const Vector3& playerPos, bool forceUpdate)
         {
             for (int dz = minDz; dz <= maxDz; dz++)
             {
-                requiredChunks.insert({ curChunk.x + dx, curChunk.y + dy, curChunk.z + dz });
+                GridPos cand = { curChunk.x + dx, curChunk.y + dy, curChunk.z + dz };
+                if (isChunkVisibleForPlayer(cand))
+                {
+                    requiredChunks.insert(cand);
+                }
             }
         }
     }
@@ -2769,30 +3002,57 @@ void SpawnMeteors(const Vector3& playerPos, bool forceUpdate)
     std::vector<GridPos> chunksToGen;
     for (const GridPos& target : requiredChunks)
     {
-        bool vis = isChunkVisibleForPlayer(target);
-        bool isFirstVisit = vis ? visited_chunks.insert(target).second : false;
-
         int sIdx = GetShardIndexForChunk(target);
         if (shards[sIdx].chunks.find(target) == shards[sIdx].chunks.end())
         {
             chunksToGen.push_back(target);
-            if (vis)
-            {
-                auto savedIt = saved_chunk_mobs.find(target);
-                if (savedIt != saved_chunk_mobs.end())
-                {
-                    mob_manager.RestoreMobs(savedIt->second);
-                    saved_chunk_mobs.erase(savedIt);
-                }
-                else if (isFirstVisit)
-                {
-                    SpawnInitialMobsForChunk(target);
-                }
-            }
         }
     }
 
     if (chunksToGen.empty()) return;
+
+    // Ограничиваем размер пачки до 64 ближайших чанков за один батч, чтобы избежать фризов
+    constexpr size_t MAX_CHUNKS_PER_BATCH = 64;
+    if (chunksToGen.size() > MAX_CHUNKS_PER_BATCH)
+    {
+        std::nth_element(chunksToGen.begin(), chunksToGen.begin() + MAX_CHUNKS_PER_BATCH, chunksToGen.end(),
+            [&](const GridPos& a, const GridPos& b) {
+                long long dax = (long long)a.x - curChunk.x;
+                long long day = (long long)a.y - curChunk.y;
+                long long daz = (long long)a.z - curChunk.z;
+                long long dbx = (long long)b.x - curChunk.x;
+                long long dby = (long long)b.y - curChunk.y;
+                long long dbz = (long long)b.z - curChunk.z;
+                return (dax * dax + day * day + daz * daz) < (dbx * dbx + dby * dby + dbz * dbz);
+            });
+        chunksToGen.resize(MAX_CHUNKS_PER_BATCH);
+
+        // Сбрасываем кэш позиции, чтобы следующий батч из оставшихся чанков подхватился сразу после завершения текущего
+        lastChunk = { 999999, 999999, 999999 };
+    }
+
+    // Регистрируем посещение и спавним/восстанавливаем мобов для всех новых чанков в пределах mob_simulation_dist + CHUNK_SIZE_METERS
+    for (const GridPos& target : chunksToGen)
+    {
+        if (isChunkVisibleForPlayer(target))
+        {
+            visited_chunks.insert(target);
+        }
+
+        if (isChunkInMobSimRange(target))
+        {
+            auto savedIt = saved_chunk_mobs.find(target);
+            if (savedIt != saved_chunk_mobs.end())
+            {
+                mob_manager.RestoreMobs(savedIt->second);
+                saved_chunk_mobs.erase(savedIt);
+            }
+            else if (mob_populated_chunks.insert(target).second)
+            {
+                SpawnInitialMobsForChunk(target);
+            }
+        }
+    }
 
     isGeneratingSector = true;
     sectorGenFuture = std::async(std::launch::async, [chunksToGen = std::move(chunksToGen)]() {
@@ -2965,6 +3225,7 @@ int main()
     }
     turret_manager.Unload();
     mob_manager.Unload();
+    UnloadPlayerVisuals();
     if (IsAudioDeviceReady()) CloseAudioDevice();
     CloseWindow();
     return 0;

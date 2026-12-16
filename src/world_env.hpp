@@ -44,12 +44,8 @@ struct BiomeType
 {
     unsigned id = 0;
     std::string name;
-    float radius = 1000.0f;
-    float noise_freq = 0.001f;
     float noise_min = -1.0f;
     float noise_max = 1.0f;
-    float spawn_threshold = 0.0f;
-    int priority = 0;
     std::string skybox_path;
     std::string music_paths[3] = { "none", "none", "none" };
     Texture2D skybox_tex = { 0 };
@@ -75,10 +71,9 @@ int FindOreTypeByRoll(int roll);
 
 struct meteor
 {
-    Model* model = nullptr;
     GridPos spawn_grid;
-    uint32_t hp : 16;
-    uint32_t radius : 16;
+    uint32_t hp = 0;
+    uint16_t radius = 0;
     uint16_t ore_idx = 0;
     bool scanned = false;
 
@@ -97,7 +92,6 @@ struct MeteorChunk
 struct MeteorShard
 {
     std::unordered_map<GridPos, MeteorChunk, GridPosHash> chunks;
-    std::vector<meteor> meteors;
     std::vector<std::vector<Matrix>> transforms3D;
     std::vector<std::vector<Matrix>> transforms2D;
     bool dirty = true;

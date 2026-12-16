@@ -109,6 +109,11 @@ void UnloadBiomeMusic()
 void UnloadAllBiomesAndOres()
 {
     UnloadBiomeMusic();
+    if (skySphereModel.meshCount > 0)
+    {
+        UnloadModel(skySphereModel);
+        skySphereModel = { 0 };
+    }
     for (size_t i = 0; i < biome_types.size(); i++)
     {
         if (biome_types[i].skybox_tex.id != 0)
@@ -226,10 +231,21 @@ void UpdateBiomeStreamingAndSkybox(const Vector3& playerPos)
                     {
                         ot.tex3d = LoadTextureFromImage(op.img3d);
                         UnloadImage(op.img3d);
+                        if (ot.tex3d.id != 0)
+                        {
+                            GenTextureMipmaps(&ot.tex3d);
+                            SetTextureFilter(ot.tex3d, TEXTURE_FILTER_TRILINEAR);
+                        }
+
                         if (op.img2d.data != nullptr)
                         {
                             ot.tex2d = LoadTextureFromImage(op.img2d);
                             UnloadImage(op.img2d);
+                            if (ot.tex2d.id != 0)
+                            {
+                                GenTextureMipmaps(&ot.tex2d);
+                                SetTextureFilter(ot.tex2d, TEXTURE_FILTER_TRILINEAR);
+                            }
                         }
                         else
                         {
@@ -241,6 +257,8 @@ void UpdateBiomeStreamingAndSkybox(const Vector3& playerPos)
                         if (op.ore_idx < farMeteorMaterials.size())
                             farMeteorMaterials[op.ore_idx].maps[MATERIAL_MAP_DIFFUSE].texture = ot.tex2d;
                     }
+
+
                     ot.tex_loaded = true;
                     ot.tex_loading = false;
                 }
@@ -269,7 +287,7 @@ void UpdateBiomeStreamingAndSkybox(const Vector3& playerPos)
         }
     }
 
-    // Предзагрузка соседних биомов при приближении к границам (не чаще раза в 0.5 сек или при смещении > 200 м)
+    // Предзагрузка соседних биомов и выгрузка далёких скайбоксов (не чаще раза в 0.5 сек или при смещении > 200 м)
     static float neighborBiomeCheckTimer = 0.0f;
     static Vector3 lastNeighborCheckPos = { 999999.0f, 999999.0f, 999999.0f };
     neighborBiomeCheckTimer += GetFrameTime();
@@ -283,10 +301,40 @@ void UpdateBiomeStreamingAndSkybox(const Vector3& playerPos)
         static const Vector3 offsets[6] = {
             { probe, 0, 0 }, { -probe, 0, 0 }, { 0, probe, 0 }, { 0, -probe, 0 }, { 0, 0, probe }, { 0, 0, -probe }
         };
+
+        std::array<int, 6> nearBiomes = { -1, -1, -1, -1, -1, -1 };
         for (int i = 0; i < 6; i++)
         {
             int nearB = GetBiomeAtWorldPos(Vector3Add(playerPos, offsets[i]));
+            nearBiomes[i] = nearB;
             if (nearB != -1) RequestBiomeAssetsAsync(nearB);
+        }
+
+        // Выгружаем текстуры скайбоксов всех биомов, которые не являются текущим, предыдущим (в переходе) или соседними
+        for (int i = 0; i < (int)biome_types.size(); i++)
+        {
+            if (i == current_biome_idx || i == prev_biome_idx) continue;
+
+            bool isNeighbor = false;
+            for (int k = 0; k < 6; k++)
+            {
+                if (nearBiomes[k] == i)
+                {
+                    isNeighbor = true;
+                    break;
+                }
+            }
+            if (isNeighbor) continue;
+
+            if (biome_types[i].is_loaded && !biome_types[i].is_loading)
+            {
+                if (biome_types[i].skybox_tex.id != 0)
+                {
+                    UnloadTexture(biome_types[i].skybox_tex);
+                    biome_types[i].skybox_tex = { 0 };
+                }
+                biome_types[i].is_loaded = false;
+            }
         }
     }
 
@@ -307,7 +355,7 @@ void DrawBiomeSkybox(const Camera3D& cam)
 {
     if (skySphereModel.meshCount == 0)
     {
-        Mesh sphere = GenMeshSphere(1.0f, 32, 32);
+        Mesh sphere = GenMeshSphere(1.0f, 16, 16);
         skySphereModel = LoadModelFromMesh(sphere);
     }
 
@@ -317,8 +365,10 @@ void DrawBiomeSkybox(const Camera3D& cam)
     rlDisableDepthMask();  // Скайбокс не перекрывает буфер глубины
     rlDisableBackfaceCulling(); // Рисуем внутреннюю сторону сферы
 
-    // 1. Старый биом (плавно затухает от 1.0 до 0.0)
-    if (prev_biome_idx >= 0 && prev_biome_idx < (int)biome_types.size() && skybox_blend < 1.0f)
+    bool isTransitioning = (skybox_blend < 1.0f && prev_biome_idx >= 0 && prev_biome_idx < (int)biome_types.size());
+
+    // 1. Старый биом рисуется ТОЛЬКО во время плавного перехода (skybox_blend < 1.0f)
+    if (isTransitioning)
     {
         Texture2D oldTex = biome_types[prev_biome_idx].skybox_tex;
         if (oldTex.id != 0)
@@ -329,14 +379,14 @@ void DrawBiomeSkybox(const Camera3D& cam)
         }
     }
 
-    // 2. Новый/текущий биом (плавно проявляется от 0.0 до 1.0)
+    // 2. Текущий биом (при skybox_blend >= 1.0f рисуется строго одна эта сфера)
     if (current_biome_idx >= 0 && current_biome_idx < (int)biome_types.size())
     {
         Texture2D curTex = biome_types[current_biome_idx].skybox_tex;
         if (curTex.id != 0)
         {
             skySphereModel.materials[0].maps[MATERIAL_MAP_DIFFUSE].texture = curTex;
-            unsigned char alpha = (unsigned char)(skybox_blend * 255.0f);
+            unsigned char alpha = isTransitioning ? (unsigned char)(skybox_blend * 255.0f) : 255;
             DrawModel(skySphereModel, cam.position, skyRadius, Color{ 255, 255, 255, alpha });
         }
     }

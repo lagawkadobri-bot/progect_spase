@@ -29,7 +29,7 @@ struct out_data
 {
     unsigned recipe_id = 0;
     float time = 0.0f;
-    int8_t count = 0;
+    uint16_t count = 0;
     slot out1;
     slot out2;
 };

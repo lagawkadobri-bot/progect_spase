@@ -251,13 +251,13 @@ int inventori::update_drag_and_drop(Vector3 dropPos)
                                 const crawt* rec = b.get_recipe();
                                 if (rec)
                                 {
-                                    auto moveToInput = [&](unsigned reqId, uint8_t& inStorage) {
+                                    auto moveToInput = [&](unsigned reqId, uint16_t& inStorage) {
                                         if (reqId != 0 && (unsigned)bacpac[i].id == reqId && inStorage < 100 && bacpac[i].predmet > 0)
                                         {
                                             unsigned space = 100 - inStorage;
                                             unsigned moveCnt = ((unsigned)bacpac[i].predmet < space) ? (unsigned)bacpac[i].predmet : space;
-                                            inStorage += (uint8_t)moveCnt;
-                                            bacpac[i].predmet -= (uint8_t)moveCnt;
+                                            inStorage += (uint16_t)moveCnt;
+                                            bacpac[i].predmet -= (uint16_t)moveCnt;
                                             if (bacpac[i].predmet == 0) bacpac[i].id = 0;
                                         }
                                     };

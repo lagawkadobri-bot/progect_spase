@@ -317,6 +317,8 @@ void ApplyWindowModeSettings()
 {
     if (!IsWindowReady()) return;
 
+    SetTargetFPS(std::max(0, game_settings.target_fps));
+
     if (game_settings.fullscreen)
     {
         if (IsWindowState(FLAG_FULLSCREEN_MODE))
@@ -378,6 +380,7 @@ void ResetDefaultSettings()
     game_settings.max_render_dist = 5000.0f;
     game_settings.chunk_render_radius = 2;
     game_settings.map_render_radius = 3;
+    game_settings.target_fps = 240;
     game_settings.mob_simulation_dist = 1200.0f;
     game_settings.enemy_render_dist = 800.0f;
     game_settings.logistics_detail_dist = 45.0f;
@@ -428,14 +431,23 @@ void SaveSettings()
     std::ofstream out("settings.txt");
     if (!out.is_open()) return;
 
-    float mMin = std::clamp(game_settings.music_delay_min, 0.0f, 300.0f);
-    float mMax = std::clamp(game_settings.music_delay_max, mMin, 300.0f);
+    game_settings.lod_3d_dist = std::max(10.0f, game_settings.lod_3d_dist);
+    game_settings.lod_2d_dist = std::max(game_settings.lod_3d_dist, game_settings.lod_2d_dist);
+    game_settings.chunk_render_radius = std::max(1, game_settings.chunk_render_radius);
+    game_settings.max_render_dist = (float)game_settings.chunk_render_radius * CHUNK_SIZE_METERS;
+    game_settings.map_render_radius = std::max(1, game_settings.map_render_radius);
+    game_settings.target_fps = std::max(0, game_settings.target_fps);
+    game_settings.mob_simulation_dist = std::max(50.0f, game_settings.mob_simulation_dist);
+    game_settings.enemy_render_dist = std::max(50.0f, game_settings.enemy_render_dist);
+    game_settings.logistics_detail_dist = std::max(0.0f, game_settings.logistics_detail_dist);
+
+    float mMin = std::max(0.0f, game_settings.music_delay_min);
+    float mMax = std::max(mMin, game_settings.music_delay_max);
     game_settings.music_delay_min = mMin;
     game_settings.music_delay_max = mMax;
 
-    game_settings.master_volume = std::clamp(game_settings.master_volume, 0.0f, 1.0f);
-    game_settings.music_volume = std::clamp(game_settings.music_volume, 0.0f, 1.0f);
-    game_settings.logistics_detail_dist = std::clamp(game_settings.logistics_detail_dist, 10.0f, 200.0f);
+    game_settings.master_volume = std::max(0.0f, game_settings.master_volume);
+    game_settings.music_volume = std::max(0.0f, game_settings.music_volume);
 
     out << game_settings.lod_3d_dist << " " << game_settings.lod_2d_dist << " "
         << game_settings.max_render_dist << " " << game_settings.chunk_render_radius << "\n";
@@ -444,7 +456,7 @@ void SaveSettings()
         << game_settings.mob_simulation_dist << " " << game_settings.enemy_render_dist << " "
         << mMin << " " << mMax << " "
         << game_settings.master_volume << " " << game_settings.music_volume << " "
-        << game_settings.logistics_detail_dist << "\n";
+        << game_settings.logistics_detail_dist << " " << game_settings.target_fps << "\n";
 
     for (int i = 0; i < ACT_COUNT; i++)
     {
@@ -460,6 +472,7 @@ void LoadSettings()
     std::ifstream in("settings.txt");
     if (!in.is_open())
     {
+        game_settings.max_render_dist = (float)game_settings.chunk_render_radius * CHUNK_SIZE_METERS;
         ApplyWindowModeSettings();
         return;
     }
@@ -467,18 +480,19 @@ void LoadSettings()
     int invX = 0, invY = 0;
     if (!(in >> game_settings.lod_3d_dist >> game_settings.lod_2d_dist >> game_settings.max_render_dist >> game_settings.chunk_render_radius >> invX >> invY))
     {
+        game_settings.max_render_dist = (float)game_settings.chunk_render_radius * CHUNK_SIZE_METERS;
         ApplyWindowModeSettings();
         return;
     }
 
-    game_settings.lod_3d_dist = std::clamp(game_settings.lod_3d_dist, 100.0f, 10000.0f);
-    game_settings.lod_2d_dist = std::clamp(game_settings.lod_2d_dist, 100.0f, 10000.0f);
-    game_settings.max_render_dist = std::clamp(game_settings.max_render_dist, 100.0f, 10000.0f);
-    game_settings.chunk_render_radius = std::clamp(game_settings.chunk_render_radius, 1, 15);
+    game_settings.lod_3d_dist = std::max(10.0f, game_settings.lod_3d_dist);
+    game_settings.lod_2d_dist = std::max(game_settings.lod_3d_dist, game_settings.lod_2d_dist);
+    game_settings.chunk_render_radius = std::max(1, game_settings.chunk_render_radius);
+    game_settings.max_render_dist = (float)game_settings.chunk_render_radius * CHUNK_SIZE_METERS;
     game_settings.invert_x = (invX != 0);
     game_settings.invert_y = (invY != 0);
 
-    // Обратная совместимость со старыми версиями settings.txt (где в этой строке было от 2 до 10 чисел)
+    // Обратная совместимость со старыми версиями settings.txt (где в этой строке было от 2 до 12 чисел)
     std::string restOfLine;
     std::getline(in, restOfLine);
     std::istringstream lineIss(restOfLine);
@@ -491,34 +505,39 @@ void LoadSettings()
     float mastVol = 1.0f;
     float musVol = 0.7f;
     float logDist = 45.0f;
+    int savedFps = 240;
     if (lineIss >> fsFlag)
     {
         game_settings.fullscreen = (fsFlag != 0);
         if (lineIss >> mapRad)
         {
-            game_settings.map_render_radius = std::clamp(mapRad, 1, 25);
+            game_settings.map_render_radius = std::max(1, mapRad);
             if (lineIss >> mobSimDist)
             {
-                game_settings.mob_simulation_dist = std::clamp(mobSimDist, 200.0f, 4000.0f);
+                game_settings.mob_simulation_dist = std::max(50.0f, mobSimDist);
                 if (lineIss >> enemyRendDist)
                 {
-                    game_settings.enemy_render_dist = std::clamp(enemyRendDist, 150.0f, 4000.0f);
+                    game_settings.enemy_render_dist = std::max(50.0f, enemyRendDist);
                     if (lineIss >> musMin)
                     {
-                        musMin = std::clamp(musMin, 0.0f, 300.0f);
+                        musMin = std::max(0.0f, musMin);
                         game_settings.music_delay_min = musMin;
                         if (lineIss >> musMax)
                         {
-                            game_settings.music_delay_max = std::clamp(musMax, musMin, 300.0f);
+                            game_settings.music_delay_max = std::max(musMin, musMax);
                             if (lineIss >> mastVol)
                             {
-                                game_settings.master_volume = std::clamp(mastVol, 0.0f, 1.0f);
+                                game_settings.master_volume = std::max(0.0f, mastVol);
                                 if (lineIss >> musVol)
                                 {
-                                    game_settings.music_volume = std::clamp(musVol, 0.0f, 1.0f);
+                                    game_settings.music_volume = std::max(0.0f, musVol);
                                     if (lineIss >> logDist)
                                     {
-                                        game_settings.logistics_detail_dist = std::clamp(logDist, 10.0f, 200.0f);
+                                        game_settings.logistics_detail_dist = std::max(0.0f, logDist);
+                                        if (lineIss >> savedFps)
+                                        {
+                                            game_settings.target_fps = std::max(0, savedFps);
+                                        }
                                     }
                                 }
                             }
@@ -545,7 +564,7 @@ void LoadSettings()
     in.close();
     if (IsAudioDeviceReady())
     {
-        SetMasterVolume(game_settings.master_volume);
+        SetMasterVolume(std::clamp(game_settings.master_volume, 0.0f, 1.0f));
     }
     ApplyWindowModeSettings();
 }
@@ -640,11 +659,242 @@ static void DrawSettingsSlider(Rectangle barRect, const char* label, float& valu
     }
 }
 
+struct NumericInputState
+{
+    int active_id = -1;
+    std::string text;
+    bool allow_decimal = false;
+    float min_allowed = 0.0f;
+    float* target_float = nullptr;
+    int* target_int = nullptr;
+    bool just_activated = false;
+};
 
-static void DrawSettingsCheckbox(Rectangle boxRect, const char* label, bool& flag)
+static NumericInputState num_input_state;
+
+static void CommitNumericInput()
+{
+    if (num_input_state.active_id == -1) return;
+
+    if (!num_input_state.text.empty() && num_input_state.text != ".")
+    {
+        try
+        {
+            if (num_input_state.target_float != nullptr)
+            {
+                float val = std::stof(num_input_state.text);
+                if (!std::isnan(val) && !std::isinf(val))
+                {
+                    *num_input_state.target_float = std::max(num_input_state.min_allowed, val);
+                }
+            }
+            else if (num_input_state.target_int != nullptr)
+            {
+                long long val = std::stoll(num_input_state.text);
+                int minI = (int)std::round(num_input_state.min_allowed);
+                int clampedI = (val > 1000000000LL) ? 1000000000 : (int)std::max((long long)minI, val);
+                *num_input_state.target_int = clampedI;
+            }
+        }
+        catch (...) {}
+    }
+
+    num_input_state.active_id = -1;
+    num_input_state.text.clear();
+    num_input_state.target_float = nullptr;
+    num_input_state.target_int = nullptr;
+    num_input_state.just_activated = false;
+}
+
+static void CancelNumericInput()
+{
+    num_input_state.active_id = -1;
+    num_input_state.text.clear();
+    num_input_state.target_float = nullptr;
+    num_input_state.target_int = nullptr;
+    num_input_state.just_activated = false;
+}
+
+static void ProcessActiveNumericInputKeyboard()
+{
+    if (num_input_state.active_id == -1) return;
+
+    if (num_input_state.just_activated)
+    {
+        num_input_state.just_activated = false;
+    }
+    else if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))
+    {
+        // Клик вне текущего активного поля подтверждает ввод (если кликнули по другому полю — оно само перехватит фокус ниже)
+        CommitNumericInput();
+        return;
+    }
+
+    int ch = GetCharPressed();
+    while (ch > 0)
+    {
+        if (ch >= '0' && ch <= '9')
+        {
+            if (num_input_state.text.size() < 12)
+            {
+                num_input_state.text.push_back((char)ch);
+            }
+        }
+        else if (ch == '.' && num_input_state.allow_decimal)
+        {
+            if (num_input_state.text.find('.') == std::string::npos && num_input_state.text.size() < 11)
+            {
+                if (num_input_state.text.empty()) num_input_state.text = "0.";
+                else num_input_state.text.push_back('.');
+            }
+        }
+        ch = GetCharPressed();
+    }
+
+    if (IsKeyPressed(KEY_BACKSPACE) && !num_input_state.text.empty())
+    {
+        num_input_state.text.pop_back();
+    }
+
+    if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))
+    {
+        CommitNumericInput();
+    }
+}
+
+static bool DrawClickableNumberBox(int fieldId, Rectangle boxRect, const char* displayText, const std::string& rawInitStr,
+                                   bool allowDecimal, float minAllowed, float* outFloat, int* outInt, bool blockInput)
 {
     Vector2 mouse = GetMousePosition();
-    bool hover = CheckCollisionPointRec(mouse, boxRect);
+    bool isEditing = (num_input_state.active_id == fieldId);
+    bool hover = !blockInput && CheckCollisionPointRec(mouse, boxRect);
+
+    if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !isEditing)
+    {
+        CommitNumericInput();
+        num_input_state.active_id = fieldId;
+        num_input_state.text = rawInitStr;
+        num_input_state.allow_decimal = allowDecimal;
+        num_input_state.min_allowed = minAllowed;
+        num_input_state.target_float = outFloat;
+        num_input_state.target_int = outInt;
+        num_input_state.just_activated = true;
+        isEditing = true;
+    }
+
+    Color bg = isEditing ? Color{ 38, 52, 78, 255 } : (hover ? Color{ 28, 38, 58, 255 } : Color{ 18, 22, 32, 245 });
+    Color brd = isEditing ? GOLD : (hover ? SKYBLUE : DARKGRAY);
+
+    DrawRectangleRec(boxRect, bg);
+    DrawRectangleLinesEx(boxRect, isEditing ? 2.0f : 1.2f, brd);
+
+    std::string shown = isEditing ? (num_input_state.text + "_") : std::string(displayText);
+    DrawTextRu(shown.c_str(), (int)boxRect.x + 8, (int)boxRect.y + 4, 16, isEditing ? GOLD : WHITE);
+
+    return isEditing;
+}
+
+static void DrawSettingsSliderWithInput(int fieldId, Rectangle rowBarRect, const char* label, const char* unitSuffix,
+                                        float& value, float sliderMin, float sliderMax, float step,
+                                        float minAllowed, bool allowDecimal, bool blockInput)
+{
+    Vector2 mouse = GetMousePosition();
+    float inputW = 128.0f;
+    Rectangle barRect = { rowBarRect.x, rowBarRect.y, rowBarRect.width - inputW - 14.0f, rowBarRect.height };
+    Rectangle numRect = { barRect.x + barRect.width + 14.0f, rowBarRect.y - 8.0f, inputW, 26.0f };
+
+    DrawTextRu(label, (int)barRect.x, (int)barRect.y - 21, 17, WHITE);
+
+    DrawRectangleRec(barRect, Color{ 22, 26, 36, 255 });
+    DrawRectangleLinesEx(barRect, 1.5f, SKYBLUE);
+
+    float span = sliderMax - sliderMin;
+    float ratio = (span > 0.0f) ? std::clamp((value - sliderMin) / span, 0.0f, 1.0f) : 0.0f;
+    DrawRectangle((int)barRect.x, (int)barRect.y, (int)(barRect.width * ratio), (int)barRect.height, Fade(SKYBLUE, 0.45f));
+
+    float knobX = barRect.x + barRect.width * ratio;
+    DrawRectangle((int)(knobX - 6), (int)(barRect.y - 4), 12, (int)(barRect.height + 8), GOLD);
+
+    Rectangle hitArea = { barRect.x - 8, barRect.y - 8, barRect.width + 16, barRect.height + 16 };
+    if (!blockInput && num_input_state.active_id != fieldId && CheckCollisionPointRec(mouse, hitArea) && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+    {
+        float newRatio = std::clamp((mouse.x - barRect.x) / barRect.width, 0.0f, 1.0f);
+        float raw = sliderMin + newRatio * span;
+        value = std::max(minAllowed, std::round(raw / step) * step);
+    }
+
+    char dispBuf[64];
+    char rawBuf[64];
+    if (allowDecimal && std::fabs(value - std::round(value)) > 0.01f)
+
+    {
+        std::snprintf(dispBuf, sizeof(dispBuf), "%.1f%s", value, unitSuffix);
+        std::snprintf(rawBuf, sizeof(rawBuf), "%.1f", value);
+    }
+    else
+    {
+        std::snprintf(dispBuf, sizeof(dispBuf), "%.0f%s", value, unitSuffix);
+        std::snprintf(rawBuf, sizeof(rawBuf), "%.0f", value);
+    }
+
+    DrawClickableNumberBox(fieldId, numRect, dispBuf, rawBuf, allowDecimal, minAllowed, &value, nullptr, blockInput);
+}
+
+static void DrawSettingsIntSliderWithInput(int fieldId, Rectangle rowBarRect, const char* label, const char* extraDesc, const char* zeroSpecialLabel,
+                                           int& value, int sliderMin, int sliderMax, int step, int minAllowed, bool blockInput)
+{
+    Vector2 mouse = GetMousePosition();
+    float inputW = 128.0f;
+    Rectangle barRect = { rowBarRect.x, rowBarRect.y, rowBarRect.width - inputW - 14.0f, rowBarRect.height };
+    Rectangle numRect = { barRect.x + barRect.width + 14.0f, rowBarRect.y - 8.0f, inputW, 26.0f };
+
+    if (extraDesc && extraDesc[0] != '\0')
+    {
+        DrawTextRu(TextFormat("%s %s", label, extraDesc), (int)barRect.x, (int)barRect.y - 21, 17, WHITE);
+    }
+    else
+    {
+        DrawTextRu(label, (int)barRect.x, (int)barRect.y - 21, 17, WHITE);
+    }
+
+    DrawRectangleRec(barRect, Color{ 22, 26, 36, 255 });
+    DrawRectangleLinesEx(barRect, 1.5f, SKYBLUE);
+
+    float span = (float)(sliderMax - sliderMin);
+    float ratio = (span > 0.0f) ? std::clamp((float)(value - sliderMin) / span, 0.0f, 1.0f) : 0.0f;
+    DrawRectangle((int)barRect.x, (int)barRect.y, (int)(barRect.width * ratio), (int)barRect.height, Fade(SKYBLUE, 0.45f));
+
+    float knobX = barRect.x + barRect.width * ratio;
+    DrawRectangle((int)(knobX - 6), (int)(barRect.y - 4), 12, (int)(barRect.height + 8), GOLD);
+
+    Rectangle hitArea = { barRect.x - 8, barRect.y - 8, barRect.width + 16, barRect.height + 16 };
+    if (!blockInput && num_input_state.active_id != fieldId && CheckCollisionPointRec(mouse, hitArea) && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+    {
+        float newRatio = std::clamp((mouse.x - barRect.x) / barRect.width, 0.0f, 1.0f);
+        float raw = (float)sliderMin + newRatio * span;
+        int snapped = (int)std::round(raw / (float)step) * step;
+        value = std::max(minAllowed, snapped);
+    }
+
+    char dispBuf[64];
+    char rawBuf[64];
+    if (value == 0 && zeroSpecialLabel != nullptr && zeroSpecialLabel[0] != '\0')
+    {
+        std::snprintf(dispBuf, sizeof(dispBuf), "%s", zeroSpecialLabel);
+    }
+    else
+    {
+        std::snprintf(dispBuf, sizeof(dispBuf), "%d", value);
+    }
+    std::snprintf(rawBuf, sizeof(rawBuf), "%d", value);
+
+    DrawClickableNumberBox(fieldId, numRect, dispBuf, rawBuf, false, (float)minAllowed, nullptr, &value, blockInput);
+}
+
+static void DrawSettingsCheckbox(Rectangle boxRect, const char* label, bool& flag, bool blockInput = false)
+{
+    Vector2 mouse = GetMousePosition();
+    bool hover = !blockInput && CheckCollisionPointRec(mouse, boxRect);
 
     DrawRectangleRec(boxRect, flag ? Fade(GREEN, 0.35f) : Color{ 22, 26, 36, 255 });
     DrawRectangleLinesEx(boxRect, 1.5f, hover ? GOLD : (flag ? GREEN : SKYBLUE));
@@ -661,409 +911,384 @@ static void DrawSettingsCheckbox(Rectangle boxRect, const char* label, bool& fla
     }
 }
 
-static void DrawSettingsRangeSlider(Rectangle barRect, const char* label, float& minValRef, float& maxValRef, float rangeMin, float rangeMax, float step, bool blockInput)
+static void DrawSettingsRangeSlider(int minFieldId, int maxFieldId, Rectangle rowBarRect, const char* label,
+                                    float& minValRef, float& maxValRef, float rangeMin, float rangeMax, float step, bool blockInput)
 {
     static int draggingHandle = 0; // 0 = нет, 1 = левый (min), 2 = правый (max)
-
-    if (blockInput || !IsMouseButtonDown(MOUSE_BUTTON_LEFT))
-    {
-        draggingHandle = 0;
-    }
-
-    minValRef = std::clamp(minValRef, rangeMin, rangeMax);
-    maxValRef = std::clamp(maxValRef, minValRef, rangeMax);
-
-    Vector2 mouse = GetMousePosition();
-    DrawTextRu(TextFormat("%s: %.0f - %.0f сек", label, minValRef, maxValRef), (int)barRect.x, (int)barRect.y - 24, 18, WHITE);
-
-    DrawRectangleRec(barRect, Color{ 22, 26, 36, 255 });
-    DrawRectangleLinesEx(barRect, 1.5f, SKYBLUE);
-
-    float span = rangeMax - rangeMin;
-    float ratioMin = (span > 0.0f) ? std::clamp((minValRef - rangeMin) / span, 0.0f, 1.0f) : 0.0f;
-    float ratioMax = (span > 0.0f) ? std::clamp((maxValRef - rangeMin) / span, 0.0f, 1.0f) : 1.0f;
-
-    float knobMinX = barRect.x + barRect.width * ratioMin;
-    float knobMaxX = barRect.x + barRect.width * ratioMax;
-
-    // Подсветка активного отрезка между левым и правым ползунками
-    int activeX = (int)knobMinX;
-    int activeW = std::max(2, (int)(knobMaxX - knobMinX));
-    DrawRectangle(activeX, (int)barRect.y, activeW, (int)barRect.height, Fade(SKYBLUE, 0.55f));
-
-    Rectangle hitArea = { barRect.x - 12, barRect.y - 10, barRect.width + 24, barRect.height + 20 };
-    if (!blockInput && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, hitArea))
-    {
-        float distToMin = std::fabs(mouse.x - knobMinX);
-        float distToMax = std::fabs(mouse.x - knobMaxX);
-        if (std::fabs(distToMin - distToMax) < 1.0f)
-        {
-            draggingHandle = (mouse.x <= knobMinX) ? 1 : 2;
-        }
-        else
-        {
-            draggingHandle = (distToMin < distToMax) ? 1 : 2;
-        }
-    }
-
-    if (!blockInput && draggingHandle != 0 && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
-    {
-        float newRatio = std::clamp((mouse.x - barRect.x) / barRect.width, 0.0f, 1.0f);
-        float raw = rangeMin + newRatio * span;
-        float snapped = std::clamp(std::round(raw / step) * step, rangeMin, rangeMax);
-
-        if (draggingHandle == 1)
-        {
-            minValRef = std::min(snapped, maxValRef);
-        }
-        else if (draggingHandle == 2)
-        {
-            maxValRef = std::max(snapped, minValRef);
-        }
-
-        ratioMin = (span > 0.0f) ? std::clamp((minValRef - rangeMin) / span, 0.0f, 1.0f) : 0.0f;
-        ratioMax = (span > 0.0f) ? std::clamp((maxValRef - rangeMin) / span, 0.0f, 1.0f) : 1.0f;
-        knobMinX = barRect.x + barRect.width * ratioMin;
-        knobMaxX = barRect.x + barRect.width * ratioMax;
-    }
-
-    // Левый (min) и правый (max) бегунки
-    Color minCol = (draggingHandle == 1) ? WHITE : GOLD;
-    Color maxCol = (draggingHandle == 2) ? WHITE : ORANGE;
-
-    DrawRectangle((int)(knobMinX - 6), (int)(barRect.y - 5), 12, (int)(barRect.height + 10), minCol);
-    DrawRectangleLines((int)(knobMinX - 6), (int)(barRect.y - 5), 12, (int)(barRect.height + 10), BLACK);
-
+if (blockInput || !IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+{
+draggingHandle = 0;
+}
+minValRef = std::max(rangeMin, minValRef);
+if (maxValRef < minValRef) maxValRef = minValRef;
+float boxW = 92.0f;
+float gap = 8.0f;
+float rightControlsW = boxW * 2.0f + gap + 18.0f;
+Rectangle barRect = { rowBarRect.x, rowBarRect.y, rowBarRect.width - rightControlsW, rowBarRect.height };
+Rectangle minBoxRect = { barRect.x + barRect.width + 12.0f, rowBarRect.y - 7.0f, boxW, 26.0f };
+Rectangle maxBoxRect = { minBoxRect.x + boxW + gap, rowBarRect.y - 7.0f, boxW, 26.0f };
+Vector2 mouse = GetMousePosition();
+DrawTextRu(TextFormat("%s (сек):", label), (int)barRect.x, (int)barRect.y - 23, 18, WHITE);
+DrawRectangleRec(barRect, Color{ 22, 26, 36, 255 });
+DrawRectangleLinesEx(barRect, 1.5f, SKYBLUE);
+float span = rangeMax - rangeMin;
+float ratioMin = (span > 0.0f) ? std::clamp((minValRef - rangeMin) / span, 0.0f, 1.0f) : 0.0f;
+float ratioMax = (span > 0.0f) ? std::clamp((maxValRef - rangeMin) / span, 0.0f, 1.0f) : 1.0f;
+float knobMinX = barRect.x + barRect.width * ratioMin;
+float knobMaxX = barRect.x + barRect.width * ratioMax;
+int activeX = (int)knobMinX;
+int activeW = std::max(2, (int)(knobMaxX - knobMinX));
+DrawRectangle(activeX, (int)barRect.y, activeW, (int)barRect.height, Fade(SKYBLUE, 0.55f));
+bool editingEither = (num_input_state.active_id == minFieldId || num_input_state.active_id == maxFieldId);
+Rectangle hitArea = { barRect.x - 12, barRect.y - 10, barRect.width + 24, barRect.height + 20 };
+if (!blockInput && !editingEither && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, hitArea))
+{
+float distToMin = std::fabs(mouse.x - knobMinX);
+float distToMax = std::fabs(mouse.x - knobMaxX);
+if (std::fabs(distToMin - distToMax) < 1.0f)
+{
+draggingHandle = (mouse.x <= knobMinX) ? 1 : 2;
+}
+else
+{
+draggingHandle = (distToMin < distToMax) ? 1 : 2;
+}
+}
+if (!blockInput && !editingEither && draggingHandle != 0 && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+{
+float newRatio = std::clamp((mouse.x - barRect.x) / barRect.width, 0.0f, 1.0f);
+float raw = rangeMin + newRatio * span;
+float snapped = std::max(rangeMin, std::round(raw / step) * step);
+if (draggingHandle == 1)
+{
+minValRef = std::min(snapped, maxValRef);
+}
+else if (draggingHandle == 2)
+{
+maxValRef = std::max(snapped, minValRef);
+}
+ratioMin = (span > 0.0f) ? std::clamp((minValRef - rangeMin) / span, 0.0f, 1.0f) : 0.0f;
+ratioMax = (span > 0.0f) ? std::clamp((maxValRef - rangeMin) / span, 0.0f, 1.0f) : 1.0f;
+knobMinX = barRect.x + barRect.width * ratioMin;
+knobMaxX = barRect.x + barRect.width * ratioMax;
+}
+Color minCol = (draggingHandle == 1) ? WHITE : GOLD;
+Color maxCol = (draggingHandle == 2) ? WHITE : ORANGE;
+DrawRectangle((int)(knobMinX - 6), (int)(barRect.y - 5), 12, (int)(barRect.height + 10), minCol);
+DrawRectangleLines((int)(knobMinX - 6), (int)(barRect.y - 5), 12, (int)(barRect.height + 10), BLACK);
     DrawRectangle((int)(knobMaxX - 6), (int)(barRect.y - 5), 12, (int)(barRect.height + 10), maxCol);
     DrawRectangleLines((int)(knobMaxX - 6), (int)(barRect.y - 5), 12, (int)(barRect.height + 10), BLACK);
+
+    char minDisp[64], minRaw[64], maxDisp[64], maxRaw[64];
+    std::snprintf(minDisp, sizeof(minDisp), "%.0f с", minValRef);
+
+std::snprintf(minRaw, sizeof(minRaw), "%.0f", minValRef);
+std::snprintf(maxDisp, sizeof(maxDisp), "%.0f с", maxValRef);
+std::snprintf(maxRaw, sizeof(maxRaw), "%.0f", maxValRef);DrawClickableNumberBox(minFieldId, minBoxRect, minDisp, minRaw, true, rangeMin, &minValRef, nullptr, blockInput);
+DrawClickableNumberBox(maxFieldId, maxBoxRect, maxDisp, maxRaw, true, minValRef, &maxValRef, nullptr, blockInput);
 }
-
 void DrawSettingsOverlay(bool& isOpen)
-
 {
-    if (!isOpen)
-    {
-        settings_wait_mouse_release = false;
-        return;
-    }
-
-    if (settings_wait_mouse_release)
-    {
-        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT))
-        {
-            settings_wait_mouse_release = false;
-        }
-    }
-    bool blockMouseActions = settings_wait_mouse_release;
-
-    static int activeTab = 0; // 0 = Графика, 1 = Управление, 2 = Игра
-    static int bindAct = -1;
-    static int bindSlot = -1;
-    static bool justStartedBind = false;
-    static int controlsScroll = 0;
-
-    int screenW = GetScreenWidth();
-    int screenH = GetScreenHeight();
-    Vector2 mouse = GetMousePosition();
-
-    DrawRectangle(0, 0, screenW, screenH, Fade(BLACK, 0.82f));
-
-
-    float pw = 760.0f;
-    float ph = 580.0f;
-    float px = (screenW - pw) * 0.5f;
-    float py = (screenH - ph) * 0.5f;
-
-    DrawRectangleRec({ px, py, pw, ph }, Color{ 14, 18, 28, 250 });
-    DrawRectangleLinesEx({ px, py, pw, ph }, 2.0f, SKYBLUE);
-
-    // 1. Ожидание нажатия клавиши / кнопки мыши / скролла при переназначении (даже ESC!)
-        // 1. Ожидание нажатия клавиши / кнопки мыши / скролла при переназначении (даже ESC!)
-    if (bindAct != -1 && bindSlot != -1)
-    {
-        if (justStartedBind)
-        {
-            // Пропускаем тот самый кадр, в котором кликнули ЛКМ по слоту
-            justStartedBind = false;
-        }
-        else
-        {
-            bool captured = false;
-
-            int key = GetKeyPressed();
-            if (key != 0)
-            {
-                game_settings.binds[bindAct][bindSlot] = { key, false };
-                captured = true;
-            }
-
-            if (!captured)
-            {
-                for (int mb = 0; mb <= 6; mb++)
-                {
-                    if (IsMouseButtonPressed(mb))
-                    {
-                        game_settings.binds[bindAct][bindSlot] = { mb, true };
-                        captured = true;
-                        break;
-                    }
-                }
-            }
-
-            if (!captured)
-            {
-                float wh = GetMouseWheelMove();
-                if (wh > 0.0f)
-                {
-                    game_settings.binds[bindAct][bindSlot] = { MOUSE_WHEEL_UP_CODE, true };
-                    captured = true;
-                }
-                else if (wh < 0.0f)
-                {
-                    game_settings.binds[bindAct][bindSlot] = { MOUSE_WHEEL_DOWN_CODE, true };
-                    captured = true;
-                }
-            }
-
-            if (captured)
-            {
-                bindAct = -1;
-                bindSlot = -1;
-            }
-        }
-    }
-
-    else if (IsKeyPressed(KEY_ESCAPE))
-    {
-        SaveSettings();
-        isOpen = false;
-        return;
-    }
-
-    // 2. Верхняя полоса вкладок: Графика | Управление | Игра
-    static const char* tabNames[3] = { "Графика", "Управление", "Игра" };
-    float tabW = (pw - 40.0f) / 3.0f;
-    for (int t = 0; t < 3; t++)
-    {
-        Rectangle tRect = { px + 20.0f + t * tabW, py + 16.0f, tabW - 6.0f, 42.0f };
-        bool isCur = (activeTab == t);
-        bool hover = !blockMouseActions && (bindAct == -1) && CheckCollisionPointRec(mouse, tRect);
-
-        DrawRectangleRec(tRect, isCur ? Color{ 32, 52, 82, 255 } : (hover ? Color{ 18, 22, 32, 255 } : Color{ 22, 28, 40, 255 }));
-        DrawRectangleLinesEx(tRect, isCur ? 2.5f : 1.5f, isCur ? GOLD : (hover ? SKYBLUE : DARKGRAY));
-        DrawTextRu(tabNames[t], (int)(tRect.x + 24), (int)(tRect.y + 10), 20, isCur ? GOLD : WHITE);
-
-        if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-        {
-            activeTab = t;
-        }
-    }
-
-    float contentY = py + 78.0f;
-
-    // 3. Содержимое вкладок
-    if (activeTab == 0)
-    {
-        // ВКЛАДКА "ГРАФИКА"
-        float prevLod3d = game_settings.lod_3d_dist;
-        DrawSettingsSlider({ px + 35, contentY + 20, pw - 70, 12 }, "Дальность 3D-моделей", game_settings.lod_3d_dist, 100.0f, 10000.0f, 100.0f);
-        if (blockMouseActions) game_settings.lod_3d_dist = prevLod3d;
-        if (game_settings.lod_2d_dist < game_settings.lod_3d_dist) game_settings.lod_2d_dist = game_settings.lod_3d_dist;
-
-        float prevLod2d = game_settings.lod_2d_dist;
-        DrawSettingsSlider({ px + 35, contentY + 72, pw - 70, 12 }, "Порог 2D-моделей", game_settings.lod_2d_dist, 100.0f, 10000.0f, 100.0f);
-        if (blockMouseActions) game_settings.lod_2d_dist = prevLod2d;
-
-        // Ползунок дальности прорисовки в чанках (1 .. 15)
-        Rectangle chBar = { px + 35, contentY + 124, pw - 70, 12 };
-        int crVal = game_settings.chunk_render_radius;
-        int gridSide = (crVal == 1) ? 1 : ((crVal - 1) * 2 + 1);
-        const char* chDesc = (crVal == 1)
-            ? "Дальность прорисовки (чанков): 1 (только текущий + соседний вблизи)"
-            : TextFormat("Дальность прорисовки (чанков): %d (куб %dx%dx%d)", crVal, gridSide, gridSide, gridSide);
-
-        DrawTextRu(chDesc, (int)chBar.x, (int)chBar.y - 21, 17, WHITE);
-        DrawRectangleRec(chBar, Color{ 22, 26, 36, 255 });
-        DrawRectangleLinesEx(chBar, 1.5f, SKYBLUE);
-
-        float chRatio = std::clamp((float)(crVal - 1) / 14.0f, 0.0f, 1.0f);
-        DrawRectangle((int)chBar.x, (int)chBar.y, (int)(chBar.width * chRatio), (int)chBar.height, Fade(SKYBLUE, 0.45f));
-        float chKnobX = chBar.x + chBar.width * chRatio;
-        DrawRectangle((int)(chKnobX - 6), (int)(chBar.y - 4), 12, (int)(chBar.height + 8), GOLD);
-
-        Rectangle chHit = { chBar.x - 8, chBar.y - 8, chBar.width + 16, chBar.height + 16 };
-        if (!blockMouseActions && CheckCollisionPointRec(mouse, chHit) && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
-        {
-            float nr = std::clamp((mouse.x - chBar.x) / chBar.width, 0.0f, 1.0f);
-            game_settings.chunk_render_radius = 1 + (int)std::round(nr * 14.0f);
-            game_settings.max_render_dist = (float)game_settings.chunk_render_radius * CHUNK_SIZE_METERS;
-        }
-
-        // Ползунок радиуса прорисовки чанков 3D-карты (1 .. 25)
-        Rectangle mapBar = { px + 35, contentY + 176, pw - 70, 12 };
-        int mrVal = std::clamp(game_settings.map_render_radius, 1, 25);
-        game_settings.map_render_radius = mrVal;
-        int mapGridSide = (mrVal - 1) * 2 + 1;
-        const char* mapDesc = TextFormat("Дальность прорисовки карты (чанков): %d (куб %dx%dx%d)", mrVal, mapGridSide, mapGridSide, mapGridSide);
-
-        DrawTextRu(mapDesc, (int)mapBar.x, (int)mapBar.y - 21, 17, WHITE);
-        DrawRectangleRec(mapBar, Color{ 22, 26, 36, 255 });
-        DrawRectangleLinesEx(mapBar, 1.5f, SKYBLUE);
-
-        float mapRatio = std::clamp((float)(mrVal - 1) / 24.0f, 0.0f, 1.0f);
-        DrawRectangle((int)mapBar.x, (int)mapBar.y, (int)(mapBar.width * mapRatio), (int)mapBar.height, Fade(SKYBLUE, 0.45f));
-        float mapKnobX = mapBar.x + mapBar.width * mapRatio;
-        DrawRectangle((int)(mapKnobX - 6), (int)(mapBar.y - 4), 12, (int)(mapBar.height + 8), GOLD);
-
-        Rectangle mapHit = { mapBar.x - 8, mapBar.y - 8, mapBar.width + 16, mapBar.height + 16 };
-        if (!blockMouseActions && CheckCollisionPointRec(mouse, mapHit) && IsMouseButtonDown(MOUSE_BUTTON_LEFT))
-        {
-            float nr = std::clamp((mouse.x - mapBar.x) / mapBar.width, 0.0f, 1.0f);
-            game_settings.map_render_radius = 1 + (int)std::round(nr * 24.0f);
-        }
-
-        // Ползунок дистанции симуляции мобов (200 .. 4000 м)
-        float prevMobSim = game_settings.mob_simulation_dist;
-        DrawSettingsSlider({ px + 35, contentY + 228, pw - 70, 12 }, "Дистанция симуляции мобов", game_settings.mob_simulation_dist, 200.0f, 4000.0f, 50.0f);
-        if (blockMouseActions) game_settings.mob_simulation_dist = prevMobSim;
-
-        // Ползунок дистанции отрисовки мобов (150 .. 4000 м)
-        float prevEnemyRend = game_settings.enemy_render_dist;
-        DrawSettingsSlider({ px + 35, contentY + 280, pw - 70, 12 }, "Дистанция отрисовки мобов", game_settings.enemy_render_dist, 150.0f, 4000.0f, 50.0f);
-        if (blockMouseActions) game_settings.enemy_render_dist = prevEnemyRend;
-
-        // Ползунок детализации конвейеров и манипуляторов (10 .. 200 м)
-        float prevLogDist = game_settings.logistics_detail_dist;
-        DrawSettingsSlider({ px + 35, contentY + 332, pw - 70, 12 }, "Детализация конвейеров и манипуляторов", game_settings.logistics_detail_dist, 10.0f, 200.0f, 5.0f);
-        if (blockMouseActions) game_settings.logistics_detail_dist = prevLogDist;
-
-        bool prevFullscreen = game_settings.fullscreen;
-        DrawSettingsCheckbox({ px + 35, contentY + 372, 26, 26 }, "Полноэкранный режим", game_settings.fullscreen);
-        if (blockMouseActions)
-        {
-            game_settings.fullscreen = prevFullscreen;
-        }
-        else if (prevFullscreen != game_settings.fullscreen)
-        {
-            ApplyWindowModeSettings();
-            SaveSettings();
-        }
-    }
-
-    else if (activeTab == 1)
-
-    {
-        // ВКЛАДКА "УПРАВЛЕНИЕ"
-        DrawSettingsCheckbox({ px + 30, contentY, 28, 28 }, "Инверсия мыши по X", game_settings.invert_x);
-        DrawSettingsCheckbox({ px + 360, contentY, 28, 28 }, "Инверсия мыши по Y", game_settings.invert_y);
-
-        DrawTextRu("ЛКМ по слоту — назначить (клавиша/мышь/скролл) | ПКМ — очистить", (int)px + 30, (int)contentY + 38, 15, LIGHTGRAY);
-
-        static const char* actionNames[ACT_COUNT] = {
-            "Полёт вперёд", "Полёт назад", "Полёт влево", "Полёт вправо", "Ускорение (Спринт)",
-            "Добыча лазером", "Стрельба", "Сканирование", "Строительство",
-            "Взаимодействие / Взять лут", "Положить / Выбросить предмет", "Снос постройки",
-            "Поворот направления", "Крен постройки", "Инвентарь", "Древо технологий",
-            "3D-карта космоса", "Хотбар: предыдущий", "Хотбар: следующий", "Горизонт планеты",
-            "Карта: вверх", "Карта: вниз"
-        };
-
-
-        int visibleRows = 9;
-        int maxScroll = ACT_COUNT - visibleRows;
-        if (bindAct == -1 && mouse.y > contentY + 60 && mouse.y < py + ph - 70)
-        {
-            float wh = GetMouseWheelMove();
-            if (wh != 0.0f)
-            {
-                controlsScroll -= (int)wh;
-                controlsScroll = (int)Clamp((float)controlsScroll, 0.0f, (float)maxScroll);
-            }
-        }
-
-        for (int r = 0; r < visibleRows; r++)
-        {
-            int actIdx = controlsScroll + r;
-            if (actIdx >= ACT_COUNT) break;
-
-            float ry = contentY + 66.0f + r * 42.0f;
-            DrawRectangle((int)px + 25, (int)ry, (int)pw - 50, 36, Fade(DARKGRAY, 0.25f));
-            DrawTextRu(actionNames[actIdx], (int)px + 35, (int)ry + 8, 17, WHITE);
-
-            for (int s = 0; s < 2; s++)
-            {
-                Rectangle slotRect = { px + pw - 360.0f + s * 165.0f, ry + 2.0f, 155.0f, 32.0f };
-                bool isWaiting = (bindAct == actIdx && bindSlot == s);
-                bool hover = (bindAct == -1) && CheckCollisionPointRec(mouse, slotRect);
-
-                Color bg = isWaiting ? Fade(GOLD, 0.35f) : (hover ? Color{ 16, 20, 30, 255 } : Color{ 28, 36, 52, 240 });
-                Color brd = isWaiting ? GOLD : (hover ? SKYBLUE : GRAY);
-
-                DrawRectangleRec(slotRect, bg);
-                DrawRectangleLinesEx(slotRect, 1.5f, brd);
-
-                const char* txt = isWaiting ? "Нажмите..." : GetBindLabel(game_settings.binds[actIdx][s]);
-                DrawTextRu(txt, (int)slotRect.x + 10, (int)slotRect.y + 7, 15, isWaiting ? GOLD : WHITE);
-
-                if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
-                {
-                    bindAct = actIdx;
-                    bindSlot = s;
-                    justStartedBind = true;
-                }
-                else if (hover && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))
-                {
-                    game_settings.binds[actIdx][s] = { -1, false };
-                }
-            }
-        }
-    }
-    else
-    {
-        // ВКЛАДКА "ИГРА" (Звук и игровой процесс)
-        DrawTextRu("АУДИО И АТМОСФЕРА", (int)px + 35, (int)contentY + 10, 20, GOLD);
-
-        // Общая громкость (0% .. 100%)
-        float masterPct = std::round(game_settings.master_volume * 100.0f);
-        float prevMasterPct = masterPct;
-        DrawSettingsSlider({ px + 35, contentY + 68, pw - 70, 16 }, "Общая громкость (%)", masterPct, 0.0f, 100.0f, 5.0f);
-        if (blockMouseActions) masterPct = prevMasterPct;
-        game_settings.master_volume = std::clamp(masterPct / 100.0f, 0.0f, 1.0f);
-        if (IsAudioDeviceReady())
-        {
-            SetMasterVolume(game_settings.master_volume);
-        }
-
-        // Громкость фоновой музыки (0% .. 100%)
-        float musicPct = std::round(game_settings.music_volume * 100.0f);
-        float prevMusicPct = musicPct;
-        DrawSettingsSlider({ px + 35, contentY + 132, pw - 70, 16 }, "Громкость музыки (%)", musicPct, 0.0f, 100.0f, 5.0f);
-        if (blockMouseActions) musicPct = prevMusicPct;
-        game_settings.music_volume = std::clamp(musicPct / 100.0f, 0.0f, 1.0f);
-
-        // Пауза между треками биома (0 .. 300 сек)
-        DrawSettingsRangeSlider(
-            { px + 35, contentY + 198, pw - 70, 18 },
-            "Пауза между музыкой",
-            game_settings.music_delay_min,
-            game_settings.music_delay_max,
-            0.0f,
-            300.0f,
-            5.0f,
-            blockMouseActions || (bindAct != -1)
-        );
-    }
-
-    // 4. Нижние кнопки: Сброс и Готово
-    if (DrawMenuButton({ px + 25, py + ph - 58, 220, 42 }, "По умолчанию", !blockMouseActions && bindAct == -1))
-    {
-        ResetDefaultSettings();
-        ApplyWindowModeSettings();
-    }
-
-    if (DrawMenuButton({ px + pw - 205, py + ph - 58, 180, 42 }, "Готово", !blockMouseActions && bindAct == -1))
-    {
-        SaveSettings();
-        isOpen = false;
-    }
+static bool was_open = false;
+static GameSettings draft_settings;
+if (!isOpen)
+{
+settings_wait_mouse_release = false;
+was_open = false;
+CancelNumericInput();
+return;
+}
+if (!was_open)
+{
+draft_settings = game_settings;
+CancelNumericInput();
+was_open = true;
+}
+if (settings_wait_mouse_release)
+{
+if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+{
+settings_wait_mouse_release = false;
+}
+}
+bool blockMouseActions = settings_wait_mouse_release;
+static int activeTab = 0; // 0 = Графика, 1 = Управление, 2 = Игра
+static int bindAct = -1;
+static int bindSlot = -1;
+static bool justStartedBind = false;
+static int controlsScroll = 0;
+int screenW = GetScreenWidth();
+int screenH = GetScreenHeight();
+Vector2 mouse = GetMousePosition();
+DrawRectangle(0, 0, screenW, screenH, Fade(BLACK, 0.82f));
+float pw = 780.0f;
+float ph = 640.0f;
+float px = (screenW - pw) * 0.5f;
+float py = (screenH - ph) * 0.5f;
+DrawRectangleRec({ px, py, pw, ph }, Color{ 14, 18, 28, 250 });
+DrawRectangleLinesEx({ px, py, pw, ph }, 2.0f, SKYBLUE);
+// Обработка ввода с клавиатуры, если активно числовое поле
+if (num_input_state.active_id != -1)
+{
+if (IsKeyPressed(KEY_ESCAPE))
+{
+CancelNumericInput();
+return;
+}
+ProcessActiveNumericInputKeyboard();
+}
+// 1. Ожидание нажатия клавиши / кнопки мыши / скролла при переназначении (даже ESC!)
+if (bindAct != -1 && bindSlot != -1)
+{
+if (justStartedBind)
+{
+justStartedBind = false;
+}
+else
+{
+bool captured = false;
+int key = GetKeyPressed();
+if (key != 0)
+{
+draft_settings.binds[bindAct][bindSlot] = { key, false };
+captured = true;
+}
+if (!captured)
+{
+for (int mb = 0; mb <= 6; mb++)
+{
+if (IsMouseButtonPressed(mb))
+{
+draft_settings.binds[bindAct][bindSlot] = { mb, true };
+captured = true;
+break;
+}
+}
+}
+if (!captured)
+{
+float wh = GetMouseWheelMove();
+if (wh > 0.0f)
+{
+draft_settings.binds[bindAct][bindSlot] = { MOUSE_WHEEL_UP_CODE, true };
+captured = true;
+}
+else if (wh < 0.0f)
+{
+draft_settings.binds[bindAct][bindSlot] = { MOUSE_WHEEL_DOWN_CODE, true };
+captured = true;
+}
+}
+if (captured)
+{
+bindAct = -1;
+bindSlot = -1;
+}
+}
+}
+else if (IsKeyPressed(KEY_ESCAPE))
+{
+// Выход по ESC сбрасывает несохранённый черновик без применения
+was_open = false;
+CancelNumericInput();
+isOpen = false;
+return;
+}
+// 2. Верхняя полоса вкладок: Графика | Управление | Игра
+static const char* tabNames[3] = { "Графика", "Управление", "Игра" };
+float tabW = (pw - 40.0f) / 3.0f;
+for (int t = 0; t < 3; t++)
+{
+Rectangle tRect = { px + 20.0f + t * tabW, py + 16.0f, tabW - 6.0f, 42.0f };
+bool isCur = (activeTab == t);
+bool hover = !blockMouseActions && (bindAct == -1) && CheckCollisionPointRec(mouse, tRect);
+DrawRectangleRec(tRect, isCur ? Color{ 32, 52, 82, 255 } : (hover ? Color{ 18, 22, 32, 255 } : Color{ 22, 28, 40, 255 }));
+DrawRectangleLinesEx(tRect, isCur ? 2.5f : 1.5f, isCur ? GOLD : (hover ? SKYBLUE : DARKGRAY));
+DrawTextRu(tabNames[t], (int)(tRect.x + 24), (int)(tRect.y + 10), 20, isCur ? GOLD : WHITE);
+if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+{
+CommitNumericInput();
+activeTab = t;
+}
+}
+float contentY = py + 76.0f;
+bool uiBlocked = blockMouseActions || (bindAct != -1);
+// 3. Содержимое вкладок (всё меняет только draft_settings!)
+if (activeTab == 0)
+{
+// ВКЛАДКА "ГРАФИКА"
+DrawSettingsSliderWithInput(1, { px + 35, contentY + 20, pw - 70, 12 }, "Дальность 3D-моделей", " м",
+draft_settings.lod_3d_dist, 100.0f, 10000.0f, 100.0f, 10.0f, false, uiBlocked);
+if (num_input_state.active_id != 2 && draft_settings.lod_2d_dist < draft_settings.lod_3d_dist)
+{
+draft_settings.lod_2d_dist = draft_settings.lod_3d_dist;
+}
+DrawSettingsSliderWithInput(2, { px + 35, contentY + 70, pw - 70, 12 }, "Порог 2D-моделей", " м",
+draft_settings.lod_2d_dist, 100.0f, 10000.0f, 100.0f, 10.0f, false, uiBlocked);
+int crVal = std::max(1, draft_settings.chunk_render_radius);
+int gridSide = (crVal == 1) ? 1 : ((crVal - 1) * 2 + 1);
+const char* chExtra = (crVal == 1)
+? "(текущий + соседний)"
+: TextFormat("(куб %dx%dx%d)", gridSide, gridSide, gridSide);
+DrawSettingsIntSliderWithInput(3, { px + 35, contentY + 120, pw - 70, 12 }, "Дальность прорисовки (чанков):", chExtra, nullptr,
+draft_settings.chunk_render_radius, 1, 15, 1, 1, uiBlocked);
+draft_settings.chunk_render_radius = std::max(1, draft_settings.chunk_render_radius);
+draft_settings.max_render_dist = (float)draft_settings.chunk_render_radius * CHUNK_SIZE_METERS;
+int mrVal = std::max(1, draft_settings.map_render_radius);
+int mapGridSide = (mrVal - 1) * 2 + 1;
+const char* mapExtra = TextFormat("(куб %dx%dx%d)", mapGridSide, mapGridSide, mapGridSide);
+DrawSettingsIntSliderWithInput(4, { px + 35, contentY + 170, pw - 70, 12 }, "Дальность карты (чанков):", mapExtra, nullptr,
+draft_settings.map_render_radius, 1, 25, 1, 1, uiBlocked);
+draft_settings.map_render_radius = std::max(1, draft_settings.map_render_radius);
+DrawSettingsSliderWithInput(5, { px + 35, contentY + 220, pw - 70, 12 }, "Дистанция симуляции мобов", " м",
+draft_settings.mob_simulation_dist, 200.0f, 4000.0f, 50.0f, 50.0f, false, uiBlocked);
+DrawSettingsSliderWithInput(6, { px + 35, contentY + 270, pw - 70, 12 }, "Дистанция отрисовки мобов", " м",
+draft_settings.enemy_render_dist, 150.0f, 4000.0f, 50.0f, 50.0f, false, uiBlocked);
+DrawSettingsSliderWithInput(7, { px + 35, contentY + 320, pw - 70, 12 }, "Детализация конвейеров и манипуляторов", " м",
+draft_settings.logistics_detail_dist, 10.0f, 200.0f, 5.0f, 0.0f, false, uiBlocked);
+DrawSettingsIntSliderWithInput(8, { px + 35, contentY + 370, pw - 70, 12 }, "Лимит FPS (0 = без лимита):", nullptr, "Без лимита",
+draft_settings.target_fps, 0, 500, 10, 0, uiBlocked);
+draft_settings.target_fps = std::max(0, draft_settings.target_fps);
+DrawSettingsCheckbox({ px + 35, contentY + 408, 26, 26 }, "Полноэкранный режим", draft_settings.fullscreen, uiBlocked);
+}
+else if (activeTab == 1)
+{
+// ВКЛАДКА "УПРАВЛЕНИЕ"
+DrawSettingsCheckbox({ px + 30, contentY, 28, 28 }, "Инверсия мыши по X", draft_settings.invert_x, uiBlocked);
+DrawSettingsCheckbox({ px + 360, contentY, 28, 28 }, "Инверсия мыши по Y", draft_settings.invert_y, uiBlocked);
+DrawTextRu("ЛКМ по слоту — назначить (клавиша/мышь/скролл) | ПКМ — очистить", (int)px + 30, (int)contentY + 38, 15, LIGHTGRAY);
+static const char* actionNames[ACT_COUNT] = {
+"Полёт вперёд", "Полёт назад", "Полёт влево", "Полёт вправо", "Ускорение (Спринт)",
+"Добыча лазером", "Стрельба", "Сканирование", "Строительство",
+"Взаимодействие / Взять лут", "Положить / Выбросить предмет", "Снос постройки",
+"Поворот направления", "Крен постройки", "Инвентарь", "Древо технологий",
+"3D-карта космоса", "Хотбар: предыдущий", "Хотбар: следующий", "Горизонт планеты",
+"Карта: вверх", "Карта: вниз"
+};
+int visibleRows = 9;
+int maxScroll = ACT_COUNT - visibleRows;
+if (bindAct == -1 && mouse.y > contentY + 60 && mouse.y < py + ph - 110)
+{
+float wh = GetMouseWheelMove();
+if (wh != 0.0f)
+{
+controlsScroll -= (int)wh;
+controlsScroll = (int)Clamp((float)controlsScroll, 0.0f, (float)maxScroll);
+}
+}
+for (int r = 0; r < visibleRows; r++)
+{
+int actIdx = controlsScroll + r;
+if (actIdx >= ACT_COUNT) break;
+float ry = contentY + 66.0f + r * 42.0f;
+DrawRectangle((int)px + 25, (int)ry, (int)pw - 50, 36, Fade(DARKGRAY, 0.25f));
+DrawTextRu(actionNames[actIdx], (int)px + 35, (int)ry + 8, 17, WHITE);
+for (int s = 0; s < 2; s++)
+{
+Rectangle slotRect = { px + pw - 360.0f + s * 165.0f, ry + 2.0f, 155.0f, 32.0f };
+bool isWaiting = (bindAct == actIdx && bindSlot == s);
+bool hover = (bindAct == -1) && CheckCollisionPointRec(mouse, slotRect);
+Color bg = isWaiting ? Fade(GOLD, 0.35f) : (hover ? Color{ 16, 20, 30, 255 } : Color{ 28, 36, 52, 240 });
+Color brd = isWaiting ? GOLD : (hover ? SKYBLUE : GRAY);
+DrawRectangleRec(slotRect, bg);
+DrawRectangleLinesEx(slotRect, 1.5f, brd);
+const char* txt = isWaiting ? "Нажмите..." : GetBindLabel(draft_settings.binds[actIdx][s]);
+DrawTextRu(txt, (int)slotRect.x + 10, (int)slotRect.y + 7, 15, isWaiting ? GOLD : WHITE);
+if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+{
+bindAct = actIdx;
+bindSlot = s;
+justStartedBind = true;
+}
+else if (hover && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))
+{
+draft_settings.binds[actIdx][s] = { -1, false };
+}
+}
+}
+}
+else
+{
+// ВКЛАДКА "ИГРА" (Звук и игровой процесс)
+DrawTextRu("АУДИО И АТМОСФЕРА", (int)px + 35, (int)contentY + 10, 20, GOLD);
+float masterPct = std::round(draft_settings.master_volume * 100.0f);
+DrawSettingsSliderWithInput(10, { px + 35, contentY + 68, pw - 70, 16 }, "Общая громкость", "%",
+masterPct, 0.0f, 100.0f, 5.0f, 0.0f, false, uiBlocked);
+draft_settings.master_volume = std::max(0.0f, masterPct / 100.0f);
+float musicPct = std::round(draft_settings.music_volume * 100.0f);
+DrawSettingsSliderWithInput(11, { px + 35, contentY + 132, pw - 70, 16 }, "Громкость музыки", "%",
+musicPct, 0.0f, 100.0f, 5.0f, 0.0f, false, uiBlocked);
+draft_settings.music_volume = std::max(0.0f, musicPct / 100.0f);
+DrawSettingsRangeSlider(
+12,
+13,
+{ px + 35, contentY + 198, pw - 70, 18 },
+"Пауза между музыкой",
+draft_settings.music_delay_min,
+draft_settings.music_delay_max,
+0.0f,
+300.0f,
+5.0f,
+uiBlocked
+);
+}
+// 4. Предупреждение об экстремально высоких значениях в черновике
+bool hasExtremeValues = (draft_settings.chunk_render_radius > 10) ||
+(draft_settings.map_render_radius > 15) ||
+(draft_settings.lod_3d_dist > 8000.0f) ||
+(draft_settings.lod_2d_dist > 15000.0f) ||
+(draft_settings.mob_simulation_dist > 3000.0f) ||
+(draft_settings.enemy_render_dist > 3000.0f);
+if (hasExtremeValues)
+{
+Rectangle warnRect = { px + 25, py + ph - 104, pw - 50, 36 };
+DrawRectangleRec(warnRect, Color{ 95, 22, 24, 235 });
+DrawRectangleLinesEx(warnRect, 1.5f, GOLD);
+DrawTextRu("ВНИМАНИЕ: Слишком высокие значения могут привести к нехватке памяти, 1 FPS или вылету игры!",
+(int)warnRect.x + 12, (int)warnRect.y + 9, 15, YELLOW);
+}
+// 5. Нижние кнопки: По умолчанию | Отмена | Применить
+if (DrawMenuButton({ px + 25, py + ph - 56, 210, 40 }, "По умолчанию", !uiBlocked))
+{
+CancelNumericInput();
+GameSettings prevSaved = game_settings;
+ResetDefaultSettings();
+draft_settings = game_settings;
+game_settings = prevSaved;
+}
+if (DrawMenuButton({ px + pw - 395, py + ph - 56, 175, 40 }, "Отмена", !uiBlocked))
+{
+CancelNumericInput();
+was_open = false;
+isOpen = false;
+return;
+}
+if (DrawMenuButton({ px + pw - 205, py + ph - 56, 180, 40 }, "Применить", !uiBlocked))
+{
+CommitNumericInput();
+if (draft_settings.lod_2d_dist < draft_settings.lod_3d_dist)
+{
+draft_settings.lod_2d_dist = draft_settings.lod_3d_dist;
+}
+if (draft_settings.music_delay_max < draft_settings.music_delay_min)
+{
+draft_settings.music_delay_max = draft_settings.music_delay_min;
+}
+draft_settings.max_render_dist = (float)std::max(1, draft_settings.chunk_render_radius) * CHUNK_SIZE_METERS;
+bool prevFullscreen = game_settings.fullscreen;
+game_settings = draft_settings;
+if (IsAudioDeviceReady())
+{
+SetMasterVolume(std::clamp(game_settings.master_volume, 0.0f, 1.0f));
+}
+SetTargetFPS(std::max(0, game_settings.target_fps));
+if (prevFullscreen != game_settings.fullscreen)
+{
+ApplyWindowModeSettings();
+}
+SaveSettings();
+was_open = false;
+isOpen = false;
+return;
+}
 }

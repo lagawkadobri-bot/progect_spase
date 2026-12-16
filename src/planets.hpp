@@ -4,6 +4,22 @@
 #include <mutex>
 #include <memory>
 
+// Побитовая упаковка глобального ID треугольника: верхние 12 бит — индекс макро-чанка, нижние 20 бит — индекс ячейки (до 1 048 576 ячеек на чанк)
+inline uint32_t PackPlanetTriId(uint32_t macroIdx, uint32_t cellIdx)
+{
+    return (macroIdx << 20) | (cellIdx & 0xFFFFFu);
+}
+
+inline uint32_t UnpackPlanetMacroIdx(uint32_t globalTriId)
+{
+    return globalTriId >> 20;
+}
+
+inline uint32_t UnpackPlanetCellIdx(uint32_t globalTriId)
+{
+    return globalTriId & 0xFFFFFu;
+}
+
 struct PlanetCellCoord
 {
     uint32_t tri_id = 0;

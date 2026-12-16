@@ -93,22 +93,37 @@ bool can_place_foundation(unsigned item_id)
     return false;
 }
 
-// Проверка отсутствия метеоритов в радиусе 40 метров перед созданием новой платформы в космосе
+// Проверка отсутствия метеоритов в радиусе clearanceRadius метров перед созданием новой платформы в космосе (только по задетым чанкам)
 bool is_sphere_clear_of_meteors(Vector3 worldCenter, float clearanceRadius)
 {
-    for (int s = 0; s < NUM_SHARDS; s++)
-    {
-        const auto& mList = shards[s].meteors;
-        for (size_t i = 0; i < mList.size(); i++)
-        {
-            if (mList[i].hp == 0 || mList[i].radius == 0) continue;
-            Vector3 mPos = mList[i].spawn_grid.toWorld();
-            float mRad = (float)mList[i].radius * (float)radius_m;
-            float limit = clearanceRadius + mRad;
+    float searchRad = clearanceRadius + 200.0f;
+    GridPos minChunk = WorldToChunkCoord({ worldCenter.x - searchRad, worldCenter.y - searchRad, worldCenter.z - searchRad });
+    GridPos maxChunk = WorldToChunkCoord({ worldCenter.x + searchRad, worldCenter.y + searchRad, worldCenter.z + searchRad });
 
-            if (Vector3DistanceSqr(worldCenter, mPos) <= (limit * limit))
+    for (int cx = minChunk.x; cx <= maxChunk.x; cx++)
+    {
+        for (int cy = minChunk.y; cy <= maxChunk.y; cy++)
+        {
+            for (int cz = minChunk.z; cz <= maxChunk.z; cz++)
             {
-                return false;
+                GridPos chCoord = { cx, cy, cz };
+                int sIdx = GetShardIndexForChunk(chCoord);
+                auto chIt = shards[sIdx].chunks.find(chCoord);
+                if (chIt == shards[sIdx].chunks.end()) continue;
+
+                const auto& mList = chIt->second.meteors;
+                for (size_t i = 0; i < mList.size(); i++)
+                {
+                    if (mList[i].hp == 0 || mList[i].radius == 0) continue;
+                    Vector3 mPos = mList[i].spawn_grid.toWorld();
+                    float mRad = (float)mList[i].radius * (float)radius_m;
+                    float limit = clearanceRadius + mRad;
+
+                    if (Vector3DistanceSqr(worldCenter, mPos) <= (limit * limit))
+                    {
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -155,6 +170,41 @@ void BuildGrid::rebuild_solid_cells_cache() const
     }
 
     solid_cells_dirty = false;
+    bounds_dirty = true;
+}
+
+void BuildGrid::get_local_bounds(GridPos& outMin, GridPos& outMax) const
+{
+    if (solid_cells_dirty)
+    {
+        rebuild_solid_cells_cache();
+    }
+    if (bounds_dirty)
+    {
+        if (solid_cells.empty())
+        {
+            bounds_min = { 0, 0, 0 };
+            bounds_max = { 0, 0, 0 };
+        }
+        else
+        {
+            auto it = solid_cells.begin();
+            bounds_min = *it;
+            bounds_max = *it;
+            for (++it; it != solid_cells.end(); ++it)
+            {
+                if (it->x < bounds_min.x) bounds_min.x = it->x;
+                if (it->y < bounds_min.y) bounds_min.y = it->y;
+                if (it->z < bounds_min.z) bounds_min.z = it->z;
+                if (it->x > bounds_max.x) bounds_max.x = it->x;
+                if (it->y > bounds_max.y) bounds_max.y = it->y;
+                if (it->z > bounds_max.z) bounds_max.z = it->z;
+            }
+        }
+        bounds_dirty = false;
+    }
+    outMin = bounds_min;
+    outMax = bounds_max;
 }
 
 bool BuildGrid::is_cell_solid_cached(GridPos cell) const
@@ -253,8 +303,34 @@ bool find_snap_grid(Vector3 aimWorldPos, float maxSnapDist, uint32_t& outGridId,
     for (const auto& gPair : world_grids)
     {
         const BuildGrid& g = gPair.second;
-        // Проверяем, что точка прицела хотя бы приблизительно рядом с платформой (или её якорем)
+
+        GridPos bMin, bMax;
+        g.get_local_bounds(bMin, bMax);
+
+        // Грубый отсев далёких платформ по мировой сфере до дорогого QuaternionInvert
+        Vector3 localBoundsCenter = {
+            (bMin.x + bMax.x) * 5.0f,
+            (bMin.y + bMax.y) * 5.0f,
+            (bMin.z + bMax.z) * 5.0f
+        };
+        Vector3 worldBoundsCenter = Vector3Add(g.origin, Vector3RotateByQuaternion(localBoundsCenter, g.rotation));
+        float spanX = (float)(bMax.x - bMin.x + 1) * 10.0f;
+        float spanY = (float)(bMax.y - bMin.y + 1) * 10.0f;
+        float spanZ = (float)(bMax.z - bMin.z + 1) * 10.0f;
+        float broadSphereRad = std::sqrt(spanX * spanX + spanY * spanY + spanZ * spanZ) * 0.5f + maxSnapDist + 100.0f;
+
+        if (Vector3DistanceSqr(aimWorldPos, worldBoundsCenter) > broadSphereRad * broadSphereRad) continue;
+
         GridPos candLocal = g.worldToGrid(aimWorldPos);
+
+        // Мгновенный отсев по кэшированному локальному AABB с отступом 10 клеток
+        if (candLocal.x < bMin.x - 10 || candLocal.x > bMax.x + 10 ||
+            candLocal.y < bMin.y - 10 || candLocal.y > bMax.y + 10 ||
+            candLocal.z < bMin.z - 10 || candLocal.z > bMax.z + 10)
+        {
+            continue;
+        }
+
         Vector3 snappedWorld = g.gridToWorld(candLocal);
         float dSq = Vector3DistanceSqr(aimWorldPos, snappedWorld);
 

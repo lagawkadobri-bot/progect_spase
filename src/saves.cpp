@@ -272,7 +272,7 @@ bool SaveGameToFile(const gg& player, const std::string& customName)
             out << p.first.x << " " << p.first.y << " " << p.first.z << " "
                 << h.type_id << " " << h.dir << " " << h.roll << " " << h.connected << " "
                 << pl.s1 << " " << pl.s2 << " " << pl.s3 << " " << pl.s4 << " "
-                << pl.timer_lane1 << " " << pl.timer_lane2 << "\n";
+                << pl.timer_lane1 << " " << pl.timer_lane2 << " " << pl.hp << "\n";
         }
 
         out << "# INSERTERS " << g.inserters.size() << "\n";
@@ -472,10 +472,10 @@ visited_chunks.clear();
 modified_meteors.clear();
 for (int s = 0; s < NUM_SHARDS; s++)
 {
-    shards[s].chunks.clear();
-    shards[s].meteors.clear();
-    shards[s].dirty = true;
+shards[s].chunks.clear();
+shards[s].dirty = true;
 }
+
 size_t idx = 1; // Пропускаем строку заголовка
 world_seed = std::stoi(lines[idx++]);
 {
@@ -602,7 +602,7 @@ out_data od;
 int cnt = 1;
 if (iss >> od.recipe_id >> od.time >> cnt && od.recipe_id < cr.size())
 {
-od.count = (int8_t)cnt;
+od.count = (uint16_t)std::max(0, cnt);
 od.out1 = cr[od.recipe_id].out1;
 od.out2 = cr[od.recipe_id].out2;
 potok_cr.push_back(od);
@@ -677,11 +677,11 @@ if (tid < blocks_id.size())
 bloks b(tid);
 b.set_grid_id(curGrid.id);
 b.dir = (uint8_t)(bDir & 0x03);
-b.in1 = (uint8_t)i1;
-b.in2 = (uint8_t)i2;
-b.in3 = (uint8_t)i3;
-b.out1_slot = slot(o1id, (uint8_t)o1c);
-b.out2_slot = slot(o2id, (uint8_t)o2c);
+b.in1 = (uint16_t)std::clamp(i1, 0, 65535);
+b.in2 = (uint16_t)std::clamp(i2, 0, 65535);
+b.in3 = (uint16_t)std::clamp(i3, 0, 65535);
+b.out1_slot = slot(o1id, (uint16_t)std::min(o1c, 65535u));
+b.out2_slot = slot(o2id, (uint16_t)std::min(o2c, 65535u));
 b.restore_craft_state(tLeft, act != 0);
 curGrid.blocks.emplace(gp, b);
 }
@@ -694,6 +694,11 @@ uint32_t tid = 0, dir = 0, roll = 0, conn = 0;
 conv_payload pl{};
 if (iss >> gp.x >> gp.y >> gp.z >> tid >> dir >> roll >> conn >> pl.s1 >> pl.s2 >> pl.s3 >> pl.s4 >> pl.timer_lane1 >> pl.timer_lane2)
 {
+unsigned savedHp = 0;
+if (iss >> savedHp)
+{
+pl.hp = (uint16_t)std::min(savedHp, 65535u);
+}
 if (tid < conv_types.size())
 {
 conv_handle h;

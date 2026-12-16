@@ -69,11 +69,10 @@ inline void DrawTextRu(const char* text, int posX, int posY, int fontSize, Color
 
 struct slot
 {
-    uint32_t id : 24;
-    uint32_t predmet : 8;
+    uint32_t id : 16;
+    uint32_t predmet : 16;
     slot(unsigned a = 0, unsigned b = 0) : id(a), predmet(b) {}
 };
-
 struct out_2slot
 {
     slot i1;

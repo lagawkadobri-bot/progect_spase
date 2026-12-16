@@ -121,3 +121,4 @@ void UpdateAndDrawCraftSparks();
 void SpawnImpactDebris(Vector3 hitPoint, Vector3 hitNormal, Texture2D tex, Color tint, float impactSpeed);
 void UpdateAndDrawImpactDebris(const Camera3D& camera);
 bool AddItemPreferHotbar(unsigned itemId, unsigned count);
+void UnloadPlayerVisuals();

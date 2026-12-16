@@ -18,6 +18,14 @@ void LoadInsertersData()
     std::ifstream file = OpenModConfig("inserters.txt");
     if (!file.is_open()) return;
 
+    struct CachedInserterModel
+    {
+        Model model{ 0 };
+        ModelAnimation* anims = nullptr;
+        int anim_count = 0;
+    };
+    std::unordered_map<std::string, CachedInserterModel> loadedModelsCache;
+
     std::string line;
     while (std::getline(file, line))
     {
@@ -42,8 +50,24 @@ void LoadInsertersData()
 
         if (model_path != "none" && std::filesystem::exists(model_path))
         {
-            info.model = LoadModel(model_path.c_str());
-            info.anims = LoadModelAnimations(model_path.c_str(), &info.anim_count);
+            auto cacheIt = loadedModelsCache.find(model_path);
+            if (cacheIt != loadedModelsCache.end())
+            {
+                info.model = cacheIt->second.model;
+                info.anims = cacheIt->second.anims;
+                info.anim_count = cacheIt->second.anim_count;
+            }
+            else
+            {
+                CachedInserterModel entry;
+                entry.model = LoadModel(model_path.c_str());
+                entry.anims = LoadModelAnimations(model_path.c_str(), &entry.anim_count);
+                loadedModelsCache.emplace(model_path, entry);
+
+                info.model = entry.model;
+                info.anims = entry.anims;
+                info.anim_count = entry.anim_count;
+            }
         }
 
         int mHp = 60;
@@ -58,17 +82,29 @@ void LoadInsertersData()
 
 void UnloadInsertersModels()
 {
+    std::vector<ModelAnimation*> freedAnims;
+    std::vector<unsigned int> freedVaos;
+
     for (size_t i = 0; i < inserter_types.size(); i++)
     {
         if (inserter_types[i].anims != nullptr)
         {
-            UnloadModelAnimations(inserter_types[i].anims, inserter_types[i].anim_count);
+            if (std::find(freedAnims.begin(), freedAnims.end(), inserter_types[i].anims) == freedAnims.end())
+            {
+                UnloadModelAnimations(inserter_types[i].anims, inserter_types[i].anim_count);
+                freedAnims.push_back(inserter_types[i].anims);
+            }
             inserter_types[i].anims = nullptr;
             inserter_types[i].anim_count = 0;
         }
         if (inserter_types[i].model.meshCount > 0)
         {
-            UnloadModel(inserter_types[i].model);
+            unsigned int vao = (inserter_types[i].model.meshes != nullptr) ? inserter_types[i].model.meshes[0].vaoId : 0;
+            if (vao == 0 || std::find(freedVaos.begin(), freedVaos.end(), vao) == freedVaos.end())
+            {
+                if (vao != 0) freedVaos.push_back(vao);
+                UnloadModel(inserter_types[i].model);
+            }
             inserter_types[i].model = { 0 };
         }
     }

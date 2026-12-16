@@ -192,7 +192,7 @@ bool gg::crawter(unsigned id, unsigned count)
     out_data task;
     task.recipe_id = id;
     task.time = (float)r.time;
-    task.count = (int8_t)count;
+    task.count = (uint16_t)count;
     task.out1 = r.out1;
     task.out2 = r.out2;
     potok_cr.push_back(task);
@@ -214,14 +214,14 @@ out_2slot tik_crawt(float speed_mult)
         unsigned finishedRecipeId = cur.recipe_id;
         res.i1 = cur.out1;
         res.i2 = cur.out2;
-        cur.count -= 1;
+        if (cur.count > 0) cur.count -= 1;
 
         if (finishedRecipeId < cr.size())
         {
             PlayCraftSound(cr[finishedRecipeId].craft_sound_path);
         }
 
-        if (cur.count <= 0)
+        if (cur.count == 0)
         {
             potok_cr.erase(potok_cr.begin());
         }

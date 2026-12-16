@@ -5,6 +5,7 @@
 std::vector<PlanetData> world_planets;
 
 static Model fallbackPlanetSphere = { 0 };
+static Model fallbackPrismModel = { 0 };
 static Texture2D fallbackGrayTex = { 0 };
 
 static inline bool IsChunkCellSolid(const PlanetMacroChunk& mc, size_t cIdx, int layer)
@@ -37,8 +38,8 @@ static inline bool IsChunkCellSolid(const PlanetMacroChunk& mc, size_t cIdx, int
 static inline bool IsCellSolid(const PlanetData& pd, uint32_t globalTriId, int layer, int surfLayer)
 {
     (void)surfLayer;
-    uint32_t mIdx = globalTriId / 100000;
-    uint32_t cIdx = globalTriId % 100000;
+    uint32_t mIdx = UnpackPlanetMacroIdx(globalTriId);
+    uint32_t cIdx = UnpackPlanetCellIdx(globalTriId);
     if (mIdx >= pd.macro_chunks.size()) return false;
     return IsChunkCellSolid(pd.macro_chunks[mIdx], (size_t)cIdx, layer);
 }
@@ -129,7 +130,7 @@ static void UpdateSingleCellLayerExposure(PlanetData& pd, int mIdx, int cIdx, in
 
 
     
-    uint32_t gid = (uint32_t)(mIdx * 100000 + cIdx);
+    uint32_t gid = PackPlanetTriId((uint32_t)mIdx, (uint32_t)cIdx);
     if (!IsCellSolid(pd, gid, layer, surf))
     {
         SetLayerExposed(cell, layer, false);
@@ -149,7 +150,7 @@ static void UpdateSingleCellLayerExposure(PlanetData& pd, int mIdx, int cIdx, in
             sideOpen = true;
             break;
         }
-        uint32_t nGid = (uint32_t)(nMacro * 100000 + nIdx);
+        uint32_t nGid = PackPlanetTriId((uint32_t)nMacro, (uint32_t)nIdx);
         int nSurf = pd.macro_chunks[nMacro].cells[nIdx].surface_layer;
         if (!IsCellSolid(pd, nGid, layer, nSurf))
         {
@@ -211,7 +212,7 @@ static void EnsurePlanetFallbacks()
     }
     if (fallbackPlanetSphere.meshCount == 0)
     {
-        Mesh sphere = GenMeshSphere(1.0f, 24, 24);
+        Mesh sphere = GenMeshSphere(1.0f, 16, 16);
         fallbackPlanetSphere = LoadModelFromMesh(sphere);
         fallbackPlanetSphere.materials[0].maps[MATERIAL_MAP_DIFFUSE].texture = fallbackGrayTex;
         fallbackPlanetSphere.materials[0].maps[MATERIAL_MAP_DIFFUSE].color = GRAY;
@@ -273,6 +274,24 @@ const PlanetOreType* GetPlanetOreTypeById(unsigned id)
 
 void UnloadAllPlanets()
 {
+    {
+        std::lock_guard<std::mutex> lock(async_planet_mutex);
+        for (auto& p : ready_planet_assets)
+        {
+            if (p.far_img.data != nullptr)
+            {
+                UnloadImage(p.far_img);
+                p.far_img = { 0 };
+            }
+            if (p.block_img.data != nullptr)
+            {
+                UnloadImage(p.block_img);
+                p.block_img = { 0 };
+            }
+        }
+        ready_planet_assets.clear();
+    }
+
     for (size_t i = 0; i < world_planets.size(); i++)
     {
         if (world_planets[i].far_2d_tex.id != 0 && world_planets[i].far_2d_tex.id != fallbackGrayTex.id)
@@ -321,6 +340,11 @@ void UnloadAllPlanets()
     }
     planet_ore_types.clear();
 
+    if (fallbackPrismModel.meshCount > 0)
+    {
+        UnloadModel(fallbackPrismModel);
+        fallbackPrismModel = { 0 };
+    }
     if (fallbackPlanetSphere.meshCount > 0)
     {
         UnloadModel(fallbackPlanetSphere);
@@ -372,6 +396,11 @@ void LoadPlanetBlocksData()
         if (bt.tex_path != "none" && std::filesystem::exists(bt.tex_path))
         {
             bt.tex = LoadTexture(bt.tex_path.c_str());
+            if (bt.tex.id != 0)
+            {
+                GenTextureMipmaps(&bt.tex);
+                SetTextureFilter(bt.tex, TEXTURE_FILTER_TRILINEAR);
+            }
         }
         else
         {
@@ -462,6 +491,11 @@ void LoadPlanetOresData()
         if (ot.tex_path != "none" && std::filesystem::exists(ot.tex_path))
         {
             ot.tex = LoadTexture(ot.tex_path.c_str());
+            if (ot.tex.id != 0)
+            {
+                GenTextureMipmaps(&ot.tex);
+                SetTextureFilter(ot.tex, TEXTURE_FILTER_TRILINEAR);
+            }
         }
         else
         {
@@ -597,6 +631,8 @@ static void RequestPlanetAssetsAsync(int planetIdx)
     }).detach();
 }
 
+static int current_dig_planet = -1;
+
 static void BuildPlanetIcosphere(PlanetData& pd);
 static void BuildPlanetOres(PlanetData& pd);
 static void RebuildMacroChunkTransformsWorker(PlanetData& pd, size_t mIdx);
@@ -617,6 +653,11 @@ void UpdatePlanetsStreaming(const Vector3& playerPos)
                 if (p.far_img.data != nullptr)
                 {
                     pd.far_2d_tex = LoadTextureFromImage(p.far_img);
+                    if (pd.far_2d_tex.id != 0)
+                    {
+                        GenTextureMipmaps(&pd.far_2d_tex);
+                        SetTextureFilter(pd.far_2d_tex, TEXTURE_FILTER_TRILINEAR);
+                    }
                     pd.map_avg_color = p.avg_color;
                     UnloadImage(p.far_img);
                     p.far_img = { 0 };
@@ -651,18 +692,45 @@ void UpdatePlanetsStreaming(const Vector3& playerPos)
         ready_planet_assets.clear();
     }
 
-    // 2. Запрашиваем подгрузку ассетов и фоновую генерацию геометрии/руд в g_jobSystem
+    // 2. Стриминг ассетов и генерация/выгрузка геометрии планет в зависимости от дистанции
     for (int i = 0; i < (int)world_planets.size(); i++)
     {
         PlanetData& pd = world_planets[i];
         float dist = Vector3Distance(playerPos, pd.center);
-        if (dist <= pd.gravity_radius * 3.0f + 5000.0f)
+
+        float assetLoadDist = pd.gravity_radius * 3.0f + 5000.0f;
+        float assetUnloadDist = pd.gravity_radius * 5.0f + 15000.0f;
+
+        if (dist <= assetLoadDist)
         {
             RequestPlanetAssetsAsync(i);
         }
+        else if (dist > assetUnloadDist && pd.assets_loaded && !pd.assets_loading)
+        {
+            if (pd.far_2d_tex.id != 0 && pd.far_2d_tex.id != fallbackGrayTex.id)
+            {
+                UnloadTexture(pd.far_2d_tex);
+            }
+            if (pd.mid_3d_model.meshCount > 0)
+            {
+                UnloadModel(pd.mid_3d_model);
+            }
+            if (pd.block_model.meshCount > 0)
+            {
+                UnloadModel(pd.block_model);
+            }
 
-        // Фоновая генерация икосферы и рудных жил при приближении к зоне влияния планеты
+            pd.far_2d_tex = { 0 };
+            pd.mid_3d_model = { 0 };
+            pd.block_model = { 0 };
+            pd.assets_loaded = false;
+        }
+
+        // Фоновая генерация и полная выгрузка икосферы и рудных жил
+        float detailExitDist = pd.gravity_radius + std::max(200.0f, pd.sea_level_radius * 0.05f);
         float genTriggerDist = pd.gravity_radius + std::max(1200.0f, pd.sea_level_radius * 0.25f);
+        float fullUnloadDist = genTriggerDist * 1.5f;
+
         if (dist <= genTriggerDist)
         {
             bool needStartGen = false;
@@ -732,14 +800,104 @@ void UpdatePlanetsStreaming(const Vector3& playerPos)
                 }
             }
         }
+        else if (dist > fullUnloadDist)
+        {
+            // Полная выгрузка воксельной геометрии и руд в дальнем космосе с сохранением RLE-раскопок
+            std::lock_guard<std::mutex> lock(*pd.data_mutex);
+            if (pd.surface_built && !pd.surface_building)
+            {
+                bool anyChunkRebuilding = false;
+                for (size_t m = 0; m < pd.macro_chunks.size(); m++)
+                {
+                    std::lock_guard<std::mutex> tLock(*pd.macro_chunks[m].transforms_mutex);
+                    if (pd.macro_chunks[m].rebuilding)
+                    {
+                        anyChunkRebuilding = true;
+                        break;
+                    }
+                }
+
+                if (!anyChunkRebuilding)
+                {
+                    // 1. Сохраняем все выкопанные игроком тоннели обратно в pd.pending_rle_mods
+                    for (size_t m = 0; m < pd.macro_chunks.size(); m++)
+                    {
+                        PlanetMacroChunk& mc = pd.macro_chunks[m];
+                        if (!mc.has_modifications) continue;
+
+                        for (size_t c = 0; c < mc.min_dug_layers.size(); c++)
+                        {
+                            if (mc.min_dug_layers[c] >= 0)
+                            {
+                                uint32_t gid = PackPlanetTriId((uint32_t)m, (uint32_t)c);
+                                pd.pending_rle_mods[gid] = { mc.min_dug_layers[c], std::move(mc.rle_columns[c]) };
+                            }
+                        }
+                    }
+
+                    // 2. Полностью освобождаем память чанков и рудных узлов
+                    pd.macro_chunks.clear();
+                    pd.macro_chunks.shrink_to_fit();
+
+                    pd.spawned_ores.clear();
+                    pd.spawned_ores.shrink_to_fit();
+
+                    pd.surface_built = false;
+                    pd.ores_built = false;
+
+                    if (current_dig_planet == i)
+                    {
+                        ResetPlanetDigTarget();
+                    }
+                }
+            }
+        }
+        else if (dist > detailExitDist + 500.0f)
+        {
+            // Промежуточная зона: освобождаем только буферы матриц инстансинга, оставляя геометрию для быстрой пересборки
+            bool isBuilt = false;
+            {
+                std::lock_guard<std::mutex> lock(*pd.data_mutex);
+                isBuilt = pd.surface_built;
+            }
+
+            if (isBuilt)
+            {
+                for (size_t m = 0; m < pd.macro_chunks.size(); m++)
+                {
+                    PlanetMacroChunk& mc = pd.macro_chunks[m];
+                    std::lock_guard<std::mutex> lock(*mc.transforms_mutex);
+                    if (mc.rebuilding) continue;
+
+                    bool hadMatrices = false;
+                    for (int k = 0; k < 5; k++)
+                    {
+                        if (mc.front_transforms[k].capacity() > 0)
+                        {
+                            mc.front_transforms[k].clear();
+                            mc.front_transforms[k].shrink_to_fit();
+                            hadMatrices = true;
+                        }
+                        if (mc.back_transforms[k].capacity() > 0)
+                        {
+                            mc.back_transforms[k].clear();
+                            mc.back_transforms[k].shrink_to_fit();
+                            hadMatrices = true;
+                        }
+                    }
+                    if (hadMatrices)
+                    {
+                        mc.dirty = true;
+                    }
+                }
+            }
+        }
     }
 }
 extern float Perlin3D(float x, float y, float z, int seed);
 extern Shader instancingShader;
 
-static Model fallbackPrismModel = { 0 };
 static PlanetCellCoord current_dig_target = { 0xFFFFFFFF, 0xFFFF };
-static int current_dig_planet = -1;
 
 static void EnsurePrismFallback()
 {
@@ -1000,8 +1158,9 @@ static void BuildPlanetIcosphere(PlanetData& pd)
     }
     for (auto& kv : pd.pending_rle_mods)
     {
-        uint32_t mIdx = kv.first / 100000;
-        uint32_t cIdx = kv.first % 100000;
+     uint32_t mIdx = UnpackPlanetMacroIdx(kv.first);
+     uint32_t cIdx = UnpackPlanetCellIdx(kv.first);
+
         if (mIdx < pd.macro_chunks.size() && cIdx < pd.macro_chunks[mIdx].cells.size())
         {
             PlanetMacroChunk& mc = pd.macro_chunks[mIdx];
@@ -1385,6 +1544,8 @@ void DrawPlanetsFarAndMid(const Camera3D& cam)
 
             float effectiveRenderDist = std::min((float)game_settings.chunk_render_radius * CHUNK_SIZE_METERS, 1500.0f);
 
+            rlEnableBackfaceCulling();
+
             for (size_t m = 0; m < pd.macro_chunks.size(); m++)
             {
                 PlanetMacroChunk& mc = pd.macro_chunks[m];
@@ -1626,8 +1787,7 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
         }
         if (bestCell < 0) continue;
 
-        uint32_t baseOffset = (uint32_t)(bestMacro * 100000);
-        uint32_t gid = baseOffset + (uint32_t)bestCell;
+        uint32_t gid = PackPlanetTriId((uint32_t)bestMacro, (uint32_t)bestCell);
         const PlanetTriFace& cell = mc.cells[bestCell];
         int surf = cell.surface_layer;
 
@@ -1695,7 +1855,6 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
         for (int mIdx : macrosToCheck)
         {
             const PlanetMacroChunk& checkMc = pd.macro_chunks[mIdx];
-            uint32_t mBase = (uint32_t)(mIdx * 100000);
 
             for (size_t cIdx = 0; cIdx < checkMc.cells.size(); cIdx++)
             {
@@ -1705,8 +1864,9 @@ void ResolvePlanetsCollision(Vector3& playerPos, Vector3& playerVel, int& player
                 Vector3 nApproxPos = Vector3Add(pd.center, Vector3Scale(nCell.normal, dist));
                 if (Vector3DistanceSqr(playerPos, nApproxPos) > searchHorizSq) continue;
 
-                uint32_t nGid = mBase + (uint32_t)cIdx;
+                uint32_t nGid = PackPlanetTriId((uint32_t)mIdx, (uint32_t)cIdx);
                 int nSurf = nCell.surface_layer;
+
 
                 int hitWallLayer = -1;
                 for (int checkL = curLayer - 1; checkL <= curLayer + 1; checkL++)
@@ -1830,17 +1990,17 @@ static bool RaycastPlanetSurface(const Camera3D& cam, float maxDist, int& outPla
         return false;
     };
 
-    for (int m : targetMacros)
-    {
-        const PlanetMacroChunk& mc = pd.macro_chunks[m];
-        uint32_t baseOffset = (uint32_t)(m * 100000);
+ for (int m : targetMacros)
+ {
+     const PlanetMacroChunk& mc = pd.macro_chunks[m];
 
-        for (size_t c = 0; c < mc.cells.size(); c++)
-        {
-            const PlanetTriFace& cell = mc.cells[c];
-            if (cell.exposed_layers.empty()) continue;
+     for (size_t c = 0; c < mc.cells.size(); c++)
+     {
+         const PlanetTriFace& cell = mc.cells[c];
+         if (cell.exposed_layers.empty()) continue;
 
-            uint32_t gid = baseOffset + (uint32_t)c;
+         uint32_t gid = PackPlanetTriId((uint32_t)m, (uint32_t)c);
+
             int surf = cell.surface_layer;
 
             float midColumnR = pd.bedrock_radius + (float)(surf + 1) * 0.5f * pd.layer_height;
@@ -2083,7 +2243,7 @@ bool TryMinePlanetBlock(const Camera3D& cam, data_gg& pData, inventori& inv)
         current_dig_planet = pIdx;
         current_dig_target = hitCell;
 
-        uint32_t localIdx = gid % 100000;
+        uint32_t localIdx = UnpackPlanetCellIdx(gid);
         const PlanetTriFace& cell = pd.macro_chunks.at(mIdx).cells.at(localIdx);
         float topR = pd.bedrock_radius + (float)(layer + 1) * pd.layer_height;
         Vector3 topPos = Vector3Add(pd.center, Vector3Scale(cell.normal, topR));
@@ -2167,8 +2327,8 @@ void DrawPlanetMiningHud(const Camera3D& cam, const data_gg& pData)
         return;
     }
 
-    uint32_t mIdx = current_dig_target.tri_id / 100000;
-    uint32_t localIdx = current_dig_target.tri_id % 100000;
+    uint32_t mIdx = UnpackPlanetMacroIdx(current_dig_target.tri_id);
+    uint32_t localIdx = UnpackPlanetCellIdx(current_dig_target.tri_id);
     if (mIdx >= pd.macro_chunks.size() || localIdx >= pd.macro_chunks[mIdx].cells.size()) return;
 
     const PlanetTriFace& cell = pd.macro_chunks.at(mIdx).cells.at(localIdx);
@@ -2290,7 +2450,7 @@ bool GetPlanetSurfaceDistanceBelow(int planetIdx, Vector3 worldPoint, float maxD
     }
     if (bestCell < 0) return false;
 
-    uint32_t gid = (uint32_t)(bestMacro * 100000 + bestCell);
+    uint32_t gid = PackPlanetTriId((uint32_t)bestMacro, (uint32_t)bestCell);
     int surf = mc.cells[bestCell].surface_layer;
 
     // Ищем первый твёрдый слой ниже или на уровне точки worldPoint, чтобы мобы не спавнились под землёй
@@ -2369,7 +2529,7 @@ void SavePlanetTerrainMods(const PlanetData& pd, std::ostream& out)
         {
             if (mc.min_dug_layers[c] >= 0)
             {
-                writeEntry((uint32_t)(m * 100000 + c), mc.min_dug_layers[c], mc.rle_columns[c]);
+                writeEntry(PackPlanetTriId((uint32_t)m, (uint32_t)c), mc.min_dug_layers[c], mc.rle_columns[c]);
             }
         }
     }
@@ -2396,8 +2556,8 @@ void LoadPlanetTerrainMods(PlanetData& pd, std::istream& in)
             in.read(reinterpret_cast<char*>(runs.data()), runCnt * sizeof(PlanetColumnRleRun));
         }
 
-        uint32_t mIdx = gid / 100000;
-        uint32_t cIdx = gid % 100000;
+        uint32_t mIdx = UnpackPlanetMacroIdx(gid);
+        uint32_t cIdx = UnpackPlanetCellIdx(gid);
         if (pd.surface_built && mIdx < pd.macro_chunks.size() && cIdx < pd.macro_chunks[mIdx].cells.size())
         {
             PlanetMacroChunk& mc = pd.macro_chunks[mIdx];
