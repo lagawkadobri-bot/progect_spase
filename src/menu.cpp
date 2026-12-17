@@ -1,4 +1,5 @@
 #include "structurs.hpp"
+#include "equipment.hpp"
 
 // Возвращает: 0 = продолжаем в меню, 1 = новая игра, 2 = продолжить/загрузить, 3 = выход
 static std::filesystem::path selected_save_to_load;
@@ -421,9 +422,12 @@ void ResetDefaultSettings()
     game_settings.binds[ACT_SPACE_MAP][0]      = { KEY_M, false };
     game_settings.binds[ACT_HOTBAR_PREV][0]    = { MOUSE_WHEEL_UP_CODE, true };
     game_settings.binds[ACT_HOTBAR_NEXT][0]    = { MOUSE_WHEEL_DOWN_CODE, true };
-    game_settings.binds[ACT_ALIGN_HORIZON][0]  = { KEY_C, false };
-    game_settings.binds[ACT_MAP_UP][0]         = { KEY_SPACE, false };
-    game_settings.binds[ACT_MAP_DOWN][0]       = { KEY_LEFT_CONTROL, false };
+    game_settings.binds[ACT_ALIGN_HORIZON][0]   = { KEY_C, false };
+    game_settings.binds[ACT_MAP_UP][0]          = { KEY_SPACE, false };
+    game_settings.binds[ACT_MAP_DOWN][0]        = { KEY_LEFT_CONTROL, false };
+    game_settings.binds[ACT_TOGGLE_FULLSCREEN][0] = { KEY_F11, false };
+    game_settings.binds[ACT_CYCLE_VIEW_MODE][0]   = { KEY_F5, false };
+    game_settings.binds[ACT_CAMERA_ORBIT][0]      = { KEY_LEFT_ALT, false };
 }
 
 void SaveSettings()
@@ -562,6 +566,7 @@ void LoadSettings()
         }
     }
     in.close();
+    ApplyGameRulesLocksToSettings();
     if (IsAudioDeviceReady())
     {
         SetMasterVolume(std::clamp(game_settings.master_volume, 0.0f, 1.0f));
@@ -628,6 +633,7 @@ static const char* GetBindLabel(const KeyBindSlot& b)
         case KEY_LEFT:          return "Стрелка Влево";
         case KEY_RIGHT:         return "Стрелка Вправо";
         default:
+            if (b.code >= KEY_F1 && b.code <= KEY_F12) return TextFormat("F%d", (b.code - KEY_F1) + 1);
             if (b.code >= 32 && b.code <= 126) return TextFormat("%c", (char)b.code);
             return TextFormat("Key #%d", b.code);
     }
@@ -1117,39 +1123,70 @@ bool uiBlocked = blockMouseActions || (bindAct != -1);
 if (activeTab == 0)
 {
 // ВКЛАДКА "ГРАФИКА"
-DrawSettingsSliderWithInput(1, { px + 35, contentY + 20, pw - 70, 12 }, "Дальность 3D-моделей", " м",
-draft_settings.lod_3d_dist, 100.0f, 10000.0f, 100.0f, 10.0f, false, uiBlocked);
+bool lockLod3d = IsSettingLockedByRules("lod_3d_dist");
+if (lockLod3d) draft_settings.lod_3d_dist = gamerules.lock_lod_3d_dist;
+DrawSettingsSliderWithInput(1, { px + 35, contentY + 20, pw - 70, 12 },
+lockLod3d ? "Дальность 3D-моделей [LOCKED]" : "Дальность 3D-моделей", " м",
+draft_settings.lod_3d_dist, 100.0f, 10000.0f, 100.0f, 10.0f, false, uiBlocked || lockLod3d);
+
+bool lockLod2d = IsSettingLockedByRules("lod_2d_dist");
+if (lockLod2d) draft_settings.lod_2d_dist = std::max(draft_settings.lod_3d_dist, gamerules.lock_lod_2d_dist);
 if (num_input_state.active_id != 2 && draft_settings.lod_2d_dist < draft_settings.lod_3d_dist)
 {
 draft_settings.lod_2d_dist = draft_settings.lod_3d_dist;
 }
-DrawSettingsSliderWithInput(2, { px + 35, contentY + 70, pw - 70, 12 }, "Порог 2D-моделей", " м",
-draft_settings.lod_2d_dist, 100.0f, 10000.0f, 100.0f, 10.0f, false, uiBlocked);
+DrawSettingsSliderWithInput(2, { px + 35, contentY + 70, pw - 70, 12 },
+lockLod2d ? "Порог 2D-моделей [LOCKED]" : "Порог 2D-моделей", " м",
+draft_settings.lod_2d_dist, 100.0f, 10000.0f, 100.0f, 10.0f, false, uiBlocked || lockLod2d);
+
+bool lockChunk = IsSettingLockedByRules("chunk_render_radius");
+if (lockChunk) draft_settings.chunk_render_radius = std::max(1, gamerules.lock_chunk_render_radius);
 int crVal = std::max(1, draft_settings.chunk_render_radius);
 int gridSide = (crVal == 1) ? 1 : ((crVal - 1) * 2 + 1);
 const char* chExtra = (crVal == 1)
 ? "(текущий + соседний)"
 : TextFormat("(куб %dx%dx%d)", gridSide, gridSide, gridSide);
-DrawSettingsIntSliderWithInput(3, { px + 35, contentY + 120, pw - 70, 12 }, "Дальность прорисовки (чанков):", chExtra, nullptr,
-draft_settings.chunk_render_radius, 1, 15, 1, 1, uiBlocked);
+DrawSettingsIntSliderWithInput(3, { px + 35, contentY + 120, pw - 70, 12 },
+lockChunk ? "Дальность прорисовки (чанков) [LOCKED]:" : "Дальность прорисовки (чанков):", chExtra, nullptr,
+draft_settings.chunk_render_radius, 1, 15, 1, 1, uiBlocked || lockChunk);
 draft_settings.chunk_render_radius = std::max(1, draft_settings.chunk_render_radius);
 draft_settings.max_render_dist = (float)draft_settings.chunk_render_radius * CHUNK_SIZE_METERS;
+
+bool lockMapRad = IsSettingLockedByRules("map_render_radius");
+if (lockMapRad) draft_settings.map_render_radius = std::max(1, gamerules.lock_map_render_radius);
 int mrVal = std::max(1, draft_settings.map_render_radius);
 int mapGridSide = (mrVal - 1) * 2 + 1;
 const char* mapExtra = TextFormat("(куб %dx%dx%d)", mapGridSide, mapGridSide, mapGridSide);
-DrawSettingsIntSliderWithInput(4, { px + 35, contentY + 170, pw - 70, 12 }, "Дальность карты (чанков):", mapExtra, nullptr,
-draft_settings.map_render_radius, 1, 25, 1, 1, uiBlocked);
+DrawSettingsIntSliderWithInput(4, { px + 35, contentY + 170, pw - 70, 12 },
+lockMapRad ? "Дальность карты (чанков) [LOCKED]:" : "Дальность карты (чанков):", mapExtra, nullptr,
+draft_settings.map_render_radius, 1, 25, 1, 1, uiBlocked || lockMapRad);
 draft_settings.map_render_radius = std::max(1, draft_settings.map_render_radius);
-DrawSettingsSliderWithInput(5, { px + 35, contentY + 220, pw - 70, 12 }, "Дистанция симуляции мобов", " м",
-draft_settings.mob_simulation_dist, 200.0f, 4000.0f, 50.0f, 50.0f, false, uiBlocked);
-DrawSettingsSliderWithInput(6, { px + 35, contentY + 270, pw - 70, 12 }, "Дистанция отрисовки мобов", " м",
-draft_settings.enemy_render_dist, 150.0f, 4000.0f, 50.0f, 50.0f, false, uiBlocked);
-DrawSettingsSliderWithInput(7, { px + 35, contentY + 320, pw - 70, 12 }, "Детализация конвейеров и манипуляторов", " м",
-draft_settings.logistics_detail_dist, 10.0f, 200.0f, 5.0f, 0.0f, false, uiBlocked);
-DrawSettingsIntSliderWithInput(8, { px + 35, contentY + 370, pw - 70, 12 }, "Лимит FPS (0 = без лимита):", nullptr, "Без лимита",
-draft_settings.target_fps, 0, 500, 10, 0, uiBlocked);
+
+bool lockMobSim = IsSettingLockedByRules("mob_simulation_dist");
+if (lockMobSim) draft_settings.mob_simulation_dist = gamerules.lock_mob_sim_dist;
+DrawSettingsSliderWithInput(5, { px + 35, contentY + 220, pw - 70, 12 },
+lockMobSim ? "Дистанция симуляции мобов [LOCKED]" : "Дистанция симуляции мобов", " м",
+draft_settings.mob_simulation_dist, 200.0f, 4000.0f, 50.0f, 50.0f, false, uiBlocked || lockMobSim);
+bool lockEnemyRend = IsSettingLockedByRules("enemy_render_dist");
+if (lockEnemyRend) draft_settings.enemy_render_dist = gamerules.lock_enemy_render_dist;
+DrawSettingsSliderWithInput(6, { px + 35, contentY + 270, pw - 70, 12 },
+lockEnemyRend ? "Дистанция отрисовки мобов [LOCKED]" : "Дистанция отрисовки мобов", " м",
+draft_settings.enemy_render_dist, 150.0f, 4000.0f, 50.0f, 50.0f, false, uiBlocked || lockEnemyRend);
+bool lockLogDist = IsSettingLockedByRules("logistics_detail_dist");
+if (lockLogDist) draft_settings.logistics_detail_dist = gamerules.lock_logistics_dist;
+DrawSettingsSliderWithInput(7, { px + 35, contentY + 320, pw - 70, 12 },
+lockLogDist ? "Детализация конвейеров и манипуляторов [LOCKED]" : "Детализация конвейеров и манипуляторов", " м",
+draft_settings.logistics_detail_dist, 10.0f, 200.0f, 5.0f, 0.0f, false, uiBlocked || lockLogDist);
+bool lockFps = IsSettingLockedByRules("target_fps");
+if (lockFps) draft_settings.target_fps = gamerules.lock_target_fps;
+DrawSettingsIntSliderWithInput(8, { px + 35, contentY + 370, pw - 70, 12 },
+lockFps ? "Лимит FPS (0 = без лимита) [LOCKED]:" : "Лимит FPS (0 = без лимита):", nullptr, "Без лимита",
+draft_settings.target_fps, 0, 500, 10, 0, uiBlocked || lockFps);
 draft_settings.target_fps = std::max(0, draft_settings.target_fps);
-DrawSettingsCheckbox({ px + 35, contentY + 408, 26, 26 }, "Полноэкранный режим", draft_settings.fullscreen, uiBlocked);
+bool lockFs = IsSettingLockedByRules("fullscreen");
+if (lockFs) draft_settings.fullscreen = (gamerules.lock_fullscreen == 1);
+DrawSettingsCheckbox({ px + 35, contentY + 408, 26, 26 },
+lockFs ? "Полноэкранный режим [LOCKED]" : "Полноэкранный режим", draft_settings.fullscreen, uiBlocked || lockFs);
 }
 else if (activeTab == 1)
 {
@@ -1163,7 +1200,8 @@ static const char* actionNames[ACT_COUNT] = {
 "Взаимодействие / Взять лут", "Положить / Выбросить предмет", "Снос постройки",
 "Поворот направления", "Крен постройки", "Инвентарь", "Древо технологий",
 "3D-карта космоса", "Хотбар: предыдущий", "Хотбар: следующий", "Горизонт планеты",
-"Карта: вверх", "Карта: вниз"
+"Карта: вверх", "Карта: вниз", "Полноэкранный режим", "Смена режима камеры",
+"Свободный обзор 3-го лица"
 };
 int visibleRows = 9;
 int maxScroll = ACT_COUNT - visibleRows;
@@ -1211,13 +1249,20 @@ else
 {
 // ВКЛАДКА "ИГРА" (Звук и игровой процесс)
 DrawTextRu("АУДИО И АТМОСФЕРА", (int)px + 35, (int)contentY + 10, 20, GOLD);
+bool lockMaster = IsSettingLockedByRules("master_volume");
+if (lockMaster) draft_settings.master_volume = std::clamp(gamerules.lock_master_volume, 0.0f, 1.0f);
 float masterPct = std::round(draft_settings.master_volume * 100.0f);
-DrawSettingsSliderWithInput(10, { px + 35, contentY + 68, pw - 70, 16 }, "Общая громкость", "%",
-masterPct, 0.0f, 100.0f, 5.0f, 0.0f, false, uiBlocked);
+DrawSettingsSliderWithInput(10, { px + 35, contentY + 68, pw - 70, 16 },
+lockMaster ? "Общая громкость [LOCKED]" : "Общая громкость", "%",
+masterPct, 0.0f, 100.0f, 5.0f, 0.0f, false, uiBlocked || lockMaster);
 draft_settings.master_volume = std::max(0.0f, masterPct / 100.0f);
+
+bool lockMusic = IsSettingLockedByRules("music_volume");
+if (lockMusic) draft_settings.music_volume = std::clamp(gamerules.lock_music_volume, 0.0f, 1.0f);
 float musicPct = std::round(draft_settings.music_volume * 100.0f);
-DrawSettingsSliderWithInput(11, { px + 35, contentY + 132, pw - 70, 16 }, "Громкость музыки", "%",
-musicPct, 0.0f, 100.0f, 5.0f, 0.0f, false, uiBlocked);
+DrawSettingsSliderWithInput(11, { px + 35, contentY + 132, pw - 70, 16 },
+lockMusic ? "Громкость музыки [LOCKED]" : "Громкость музыки", "%",
+musicPct, 0.0f, 100.0f, 5.0f, 0.0f, false, uiBlocked || lockMusic);
 draft_settings.music_volume = std::max(0.0f, musicPct / 100.0f);
 DrawSettingsRangeSlider(
 12,
@@ -1277,6 +1322,7 @@ draft_settings.music_delay_max = draft_settings.music_delay_min;
 draft_settings.max_render_dist = (float)std::max(1, draft_settings.chunk_render_radius) * CHUNK_SIZE_METERS;
 bool prevFullscreen = game_settings.fullscreen;
 game_settings = draft_settings;
+ApplyGameRulesLocksToSettings();
 if (IsAudioDeviceReady())
 {
 SetMasterVolume(std::clamp(game_settings.master_volume, 0.0f, 1.0f));

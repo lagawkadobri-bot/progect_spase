@@ -8,6 +8,7 @@
 #include "science_ui.hpp"
 #include "planets.hpp"
 #include "player.hpp"
+#include "equipment.hpp"
 #include "mobs.hpp"
 #include "turrets.hpp"
 #include "rlgl.h"
@@ -15,6 +16,7 @@
 
 extern MobManager mob_manager;
 extern void UpdateBuildingLoopSounds(const Vector3& listenerPos, float dt);
+extern void RegisterFluidItem(unsigned item_id);
 static uint8_t build_turret_rotation = 0;
 
 
@@ -310,6 +312,7 @@ void LoadDropTextures()
 }
 
 std::vector<std::string> item_names;
+std::vector<uint16_t> item_max_stacks;
 extern std::vector<std::string> item_pickup_sound_paths;
 extern std::vector<std::string> item_place_sound_paths;
 
@@ -323,6 +326,15 @@ const std::string& GetItemDisplayName(unsigned itemId)
     return unknown;
 }
 
+unsigned GetItemMaxStack(unsigned itemId)
+{
+    if (itemId < item_max_stacks.size() && item_max_stacks[itemId] > 0)
+    {
+        return (unsigned)item_max_stacks[itemId];
+    }
+    return 100u;
+}
+
 void LoadItemsData()
 {
     for (size_t i = 1; i < item_textures.size(); i++)
@@ -334,6 +346,9 @@ void LoadItemsData()
 
     item_names.clear();
     item_names.push_back("");
+
+    item_max_stacks.clear();
+    item_max_stacks.push_back(100);
 
     item_pickup_sound_paths.clear();
     item_pickup_sound_paths.push_back("");
@@ -358,16 +373,27 @@ void LoadItemsData()
 
         std::string pickupSound = "none";
         std::string placeSound = "none";
-        iss >> pickupSound >> placeSound;
+        int isFluidFlag = 0;
+        unsigned maxSt = 100;
+        iss >> pickupSound >> placeSound >> isFluidFlag >> maxSt;
 
         if (id > 100000) continue;
         if ((size_t)id >= item_textures.size())
         {
             item_textures.resize((size_t)id + 1, { 0 });
             item_names.resize((size_t)id + 1, "");
+            item_max_stacks.resize((size_t)id + 1, 100);
             item_pickup_sound_paths.resize((size_t)id + 1, "");
             item_place_sound_paths.resize((size_t)id + 1, "");
         }
+
+        if (isFluidFlag != 0)
+        {
+            RegisterFluidItem(id);
+        }
+
+        unsigned clampedStack = std::clamp(maxSt, 1u, 65535u);
+        item_max_stacks[id] = (uint16_t)clampedStack;
 
         item_pickup_sound_paths[id] = (pickupSound != "none") ? pickupSound : "";
         item_place_sound_paths[id]  = (placeSound != "none")  ? placeSound  : "";
@@ -619,8 +645,10 @@ void ResetWorldForNewGame(gg& player)
     is_game_paused = false;
 
     player = gg(0.0f, 2.0f, 0.0f);
+    player.ApplyRulesDefaults();
     player.reset_physics();
     SpawnMeteors(player.data.xyz, true); // <-- ОБЯЗАТЕЛЬНО true для сброса кэша!
+
 
 }
 
@@ -788,11 +816,14 @@ void DrawHudMarkers(const gg& player)
 
 void ReloadAllModConfigs()
 {
+    UnloadCraftSoundsCache();
+    UnloadInventorySoundsCache();
     see();
     LoadPowerData();
     LoadFoundationsData();
     LoadCraftFoldersData();
     LoadFluidsData();
+    LoadItemsData();
     LoadConveyorsData();
     LoadInsertersData();
     LoadDrillsData();
@@ -811,6 +842,8 @@ void ReloadAllModConfigs()
     turret_manager.Unload();
     turret_manager.Init();
     turret_manager.LoadConfig("turrets.txt");
+    ReloadEquipmentConfigs();
+    ApplyGameRulesLocksToSettings();
     RegisterMiningPowerBlueprintHooks();
 
 
@@ -1419,7 +1452,33 @@ void UpdateWorld(gg& player)
         }
     }
 
-    if (IsActionPressed(ACT_SPACE_MAP))
+    if (IsActionPressed(ACT_TOGGLE_FULLSCREEN) && !IsSettingLockedByRules("fullscreen"))
+    {
+        game_settings.fullscreen = !game_settings.fullscreen;
+        ApplyWindowModeSettings();
+        SaveSettings();
+    }
+
+    if (!gamerules.allow_map && has_opened_map)
+    {
+        has_opened_map = false;
+        DisableCursor();
+        player.data.mouse_position = GetMousePosition();
+    }
+    if (!gamerules.allow_tech_tree && has_opened_tech_tree)
+    {
+        has_opened_tech_tree = false;
+        DisableCursor();
+        player.data.mouse_position = GetMousePosition();
+    }
+    if (!gamerules.allow_inventory && player.data.open)
+    {
+        player.data.open = false;
+        DisableCursor();
+        player.data.mouse_position = GetMousePosition();
+    }
+
+    if (gamerules.allow_map && IsActionPressed(ACT_SPACE_MAP))
     {
         if (has_opened_map)
         {
@@ -1455,8 +1514,7 @@ void UpdateWorld(gg& player)
             DisableCursor();
             player.data.mouse_position = GetMousePosition();
         }
-
-        else
+        else if (gamerules.allow_inventory)
         {
             player.data.open = !player.data.open;
             if (player.data.open) EnableCursor();
@@ -1468,7 +1526,7 @@ void UpdateWorld(gg& player)
         }
     }
 
-    if (IsActionPressed(ACT_TECH_TREE))
+    if (gamerules.allow_tech_tree && IsActionPressed(ACT_TECH_TREE))
     {
         if (has_opened_tech_tree)
         {
@@ -1560,6 +1618,11 @@ void UpdateWorld(gg& player)
 
     if (!anyMenuOpen)
     {
+        if (IsActionPressed(ACT_CYCLE_VIEW_MODE))
+        {
+            player.CycleViewMode();
+        }
+
         if (IsActionPressed(ACT_ALIGN_HORIZON) || IsActionDown(ACT_ALIGN_HORIZON))
         {
             AlignPlayerToPlanetHorizon(player.data);
@@ -2204,7 +2267,7 @@ if (has_opened_block)
 {
     draw_block_gui(player.inv, safeDropPos);
     int dropAction = player.inv.update_drag_and_drop(safeDropPos);
-    player.inv.draw();
+    player.inv.draw(safeDropPos);
     if (dropAction == 1)
     {
         drop new_drop(safeDropPos, player.inv.dragged_item);
@@ -2217,7 +2280,7 @@ else if (has_opened_inserter)
 {
     draw_inserter_filter_gui(player.inv, safeDropPos);
     int dropAction = player.inv.update_drag_and_drop(safeDropPos);
-    player.inv.draw();
+    player.inv.draw(safeDropPos);
     if (dropAction == 1)
     {
         drop new_drop(safeDropPos, player.inv.dragged_item);
@@ -2230,7 +2293,7 @@ else if (has_opened_drill)
 {
     draw_drill_gui(player.inv);
     int dropAction = player.inv.update_drag_and_drop(safeDropPos);
-    player.inv.draw();
+    player.inv.draw(safeDropPos);
     if (dropAction == 1)
     {
         drop new_drop(safeDropPos, player.inv.dragged_item);
@@ -2243,7 +2306,7 @@ else if (has_opened_lab)
 {
     draw_lab_gui(player.inv, safeDropPos);
     int dropAction = player.inv.update_drag_and_drop(safeDropPos);
-    player.inv.draw();
+    player.inv.draw(safeDropPos);
     if (dropAction == 1)
     {
         drop new_drop(safeDropPos, player.inv.dragged_item);
@@ -3225,6 +3288,9 @@ int main()
     }
     turret_manager.Unload();
     mob_manager.Unload();
+    UnloadEquipmentResources();
+    UnloadCraftSoundsCache();
+    UnloadInventorySoundsCache();
     UnloadPlayerVisuals();
     if (IsAudioDeviceReady()) CloseAudioDevice();
     CloseWindow();

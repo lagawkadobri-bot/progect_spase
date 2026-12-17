@@ -30,6 +30,11 @@ void LoadFluidsData()
     file.close();
 }
 
+void RegisterFluidItem(unsigned item_id)
+{
+    if (item_id > 0) fluid_items.insert(item_id);
+}
+
 bool is_fluid_item(unsigned item_id)
 {
     if (item_id == 0) return false;

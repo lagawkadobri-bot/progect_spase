@@ -2,6 +2,7 @@
 #include "core_types.hpp"
 #include "crawt.hpp"
 #include "mobs.hpp"
+#include "equipment.hpp"
 
 struct laser_shot
 {
@@ -40,7 +41,7 @@ public:
     bool can_min(slot m);
     void do_min(slot m);
 
-    void draw();
+    void draw(Vector3 dropPos = { 0.0f, 0.0f, 0.0f });
     int draw_craft_list(const std::vector<crawt>& cr);
     int draw_craft_queue(const std::vector<potok_crawt>& potok_cr, const std::vector<crawt>& cr);
 
@@ -74,7 +75,20 @@ private:
     float soft_hit_sound_cooldown = 0.0f;
     mutable float mine_debris_cooldown = 0.0f;
 
+    // Режимы камеры и свободный обзор
+    CameraViewMode view_mode = CameraViewMode::FIRST_PERSON;
+    float orbit_yaw = 0.0f;
+    float orbit_pitch = 0.25f;
+    float orbit_distance = 6.0f;
+
+    // Таймеры анимации персонажа и проверки ближайших врагов
+    mutable float player_model_anim_time = 0.0f;
+    float hurt_anim_timer = 0.0f;
+    float enemy_check_timer = 0.0f;
+
     void UpdateDamageAndCracks(int prevHp);
+    void UpdateCameraViewTransform();
+    bool IsEquippedMiningToolActive() const;
 
 public:
     int max_hp = 200;
@@ -83,6 +97,10 @@ public:
     inventori inv;
 
     gg(float x = 0, float y = 2, float z = 0);
+
+    void ApplyRulesDefaults();
+    void CycleViewMode();
+    CameraViewMode GetViewMode() const { return view_mode; }
 
     void reset_physics();
     void move();
@@ -122,3 +140,4 @@ void SpawnImpactDebris(Vector3 hitPoint, Vector3 hitNormal, Texture2D tex, Color
 void UpdateAndDrawImpactDebris(const Camera3D& camera);
 bool AddItemPreferHotbar(unsigned itemId, unsigned count);
 void UnloadPlayerVisuals();
+void UnloadInventorySoundsCache();

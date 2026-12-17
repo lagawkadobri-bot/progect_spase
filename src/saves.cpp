@@ -2,6 +2,7 @@
 #include "planets.hpp"
 #include "mobs.hpp"
 #include "turrets.hpp"
+#include "equipment.hpp"
 #include <sstream>
 #include <ctime>
 #include <iomanip>
@@ -190,6 +191,24 @@ bool SaveGameToFile(const gg& player, const std::string& customName)
     for (size_t i = 0; i < potok_cr.size(); i++)
     {
         out << potok_cr[i].recipe_id << " " << potok_cr[i].time << " " << (int)potok_cr[i].count << "\n";
+    }
+
+    out << "# EQUIPMENT " << player_equipment.core_slot_count << " " << player_equipment.hand_slot_count << " " << player_equipment.ammo_slots.size() << "\n";
+    for (int c = 0; c < player_equipment.core_slot_count; c++)
+    {
+        const slot& s = player_equipment.core_slots[c].item;
+        out << "CORE " << (unsigned)s.id << " " << (unsigned)s.predmet << "\n";
+    }
+    for (int h = 0; h < player_equipment.hand_slot_count; h++)
+    {
+        const EquippedHandSlot& hs = player_equipment.hand_slots[h];
+        out << "HAND " << (unsigned)hs.item.id << " " << (unsigned)hs.item.predmet << " "
+            << hs.bind.code << " " << (hs.bind.is_mouse ? 1 : 0) << "\n";
+    }
+    for (size_t a = 0; a < player_equipment.ammo_slots.size(); a++)
+    {
+        const AmmoReserveSlot& am = player_equipment.ammo_slots[a];
+        out << "AMMO " << am.required_item_id << " " << (unsigned)am.stored.id << " " << (unsigned)am.stored.predmet << "\n";
     }
 
     // 3. Древо технологий и очередь исследований
@@ -465,6 +484,7 @@ lines.push_back(line.substr(f));
 in.close();
 if (lines.size() < 7) return false;
 ResetWorldForNewGame(player);
+player.ApplyRulesDefaults();
 player.reset_physics();
 mob_manager.ClearAllMobs();
 turret_manager.ClearAllTurrets();
@@ -492,9 +512,9 @@ iss >> player.data.camera.up.x >> player.data.camera.up.y >> player.data.camera.
 }
 {
 std::istringstream iss(lines[idx++]);
-int hp = 200, spdC = 1;
+int hp = gamerules.start_hp, spdC = 1;
 iss >> hp >> player.data.energy >> player.data.max_energy >> player.data.dmg >> spdC >> player.inv.hot_id;
-player.max_hp = 200;
+player.max_hp = std::max(1, gamerules.start_hp);
 player.data.hp = std::clamp(hp, 0, player.max_hp);
 player.data.sped_crawt = (uint8_t)spdC;
 }
@@ -514,6 +534,8 @@ std::vector< SavedGridState > savedGrids;
 BuildGrid curGrid;
 bool inGridBlock = false;
 int currentPlanetSectionId = -1;
+size_t loadedCoreCursor = 0;
+size_t loadedHandCursor = 0;
 in.open(filepath);
 std::string section;
 while (std::getline(in, line))
@@ -530,7 +552,23 @@ if (section == "PLANET_TERRAIN_RLE" || section == "PLANET_ORES_REMOVED")
     currentPlanetSectionId = -1;
     hss >> currentPlanetSectionId;
 }
-if (section == "TECH_QUEUE")
+if (section == "EQUIPMENT")
+{
+loadedCoreCursor = 0;
+loadedHandCursor = 0;
+int savedCoreCnt = gamerules.start_core_slots;
+int savedHandCnt = gamerules.start_hand_slots;
+size_t savedAmmoCnt = 0;
+if (hss >> savedCoreCnt >> savedHandCnt)
+{
+hss >> savedAmmoCnt;
+player_equipment.ResizeSlots(savedCoreCnt, savedHandCnt);
+for (auto& cs : player_equipment.core_slots) cs.item = { 0, 0 };
+for (auto& hs : player_equipment.hand_slots) hs.item = { 0, 0 };
+player_equipment.ammo_slots.clear();
+}
+}
+else if (section == "TECH_QUEUE")
 {
 int qCnt = 0;
 hss >> qCnt;
@@ -596,7 +634,51 @@ inGridBlock = false;
 continue;
 }
 std::istringstream iss(trimmed);
-if (section == "CRAFT_QUEUE")
+if (section == "EQUIPMENT")
+{
+std::string kind;
+if (iss >> kind)
+{
+if (kind == "CORE")
+{
+unsigned id = 0, cnt = 0;
+if (iss >> id >> cnt)
+{
+if (loadedCoreCursor < player_equipment.core_slots.size())
+{
+player_equipment.core_slots[loadedCoreCursor].item = slot(id, (uint16_t)cnt);
+loadedCoreCursor++;
+}
+}
+}
+else if (kind == "HAND")
+{
+unsigned id = 0, cnt = 0;
+int bCode = -1, bMouse = 0;
+if (iss >> id >> cnt >> bCode >> bMouse)
+{
+if (loadedHandCursor < player_equipment.hand_slots.size())
+{
+player_equipment.hand_slots[loadedHandCursor].item = slot(id, (uint16_t)cnt);
+player_equipment.hand_slots[loadedHandCursor].bind = { bCode, bMouse != 0 };
+loadedHandCursor++;
+}
+}
+}
+else if (kind == "AMMO")
+{
+unsigned reqId = 0, stId = 0, stCnt = 0;
+if (iss >> reqId >> stId >> stCnt)
+{
+AmmoReserveSlot am;
+am.required_item_id = reqId;
+am.stored = slot(stId, (uint16_t)stCnt);
+player_equipment.ammo_slots.push_back(am);
+}
+}
+}
+}
+else if (section == "CRAFT_QUEUE")
 {
 out_data od;
 int cnt = 1;
@@ -904,6 +986,15 @@ in.close();
 for (const auto& gPair : world_grids)
 {
     turret_manager.SyncPowerWithGrid(gPair.first);
+}
+{
+std::vector<slot> equipOverflow;
+player_equipment.SyncAmmoSlotsWithEquipment(equipOverflow);
+player_equipment.RecalculateConstantModules();
+for (const slot& ov : equipOverflow)
+{
+if (ov.id != 0 && ov.predmet > 0) droped.push_back(drop(player.data.xyz, ov));
+}
 }
 sync_unlocked_recipes();
 player.reset_physics();

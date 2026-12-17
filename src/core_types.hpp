@@ -189,6 +189,7 @@ extern unsigned hovered_tooltip_item_id;
 extern bool is_game_paused;
 
 const std::string& GetItemDisplayName(unsigned itemId);
+unsigned GetItemMaxStack(unsigned itemId);
 void DrawItemHoverTooltip(unsigned itemId);
 
 inline Vector3 GetPlayerSafeDropPos(const data_gg& pData)

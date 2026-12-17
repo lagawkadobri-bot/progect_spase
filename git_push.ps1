@@ -8,7 +8,7 @@ git config user.name $GIT_NAME
 git config user.email $GIT_EMAIL
 
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-$commitMessage = "mini fix"
+$commitMessage = "more txt + moduls"
 
 Write-Host "Adding files..." -ForegroundColor Cyan
 git add -A

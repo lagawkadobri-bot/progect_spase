@@ -973,10 +973,11 @@ gridShouldScanThisFrame[gid] = false;
             t.cooldown_timer = std::max(0.0f, t.cooldown_timer - dt);
 
         const TurretType* type = GetTurretType(t.type_id);
+        if (!type) continue;
 
-auto gIt = world_grids.find(t.grid_id);
-if (gIt == world_grids.end()) continue;
-BuildGrid& g = gIt->second;
+        auto gIt = world_grids.find(t.grid_id);
+        if (gIt == world_grids.end()) continue;
+        BuildGrid& g = gIt->second;
         // Проверка энергии
         if (type->uses_power)
         {

@@ -295,6 +295,7 @@ struct MobUpdateResult
     std::vector<MobDamagePlayerEvent> player_damage_events;
     std::vector<MobDamageBuildingEvent> building_damage_events;
     std::vector<MobDeathEvent> death_events;
+    bool any_mob_killed_by_player = false;
 };
 
 struct MobUpdateContext
@@ -406,11 +407,20 @@ public:
     void RestoreMobs(const std::vector<MobInstance>& savedMobs);
     size_t CountMobsInChunk(GridPos chunkCoord) const;
 // Нанесение урона мобу (учитывает бессмертие max_hp == 0, броню defense и лечение < 0)
-bool DamageMob(uint64_t mobUid, int incomingDamage, Vector3 hitPos, MobUpdateResult* outResult = nullptr);
+bool DamageMob(uint64_t mobUid, int incomingDamage, Vector3 hitPos, MobUpdateResult* outResult = nullptr, bool isPlayerAttack = false);
 // Проверка попадания лучей/снарядов игрока (vector<laser_shot> из player.hpp) по мобам
 void ProcessPlayerLaserShots(std::vector<laser_shot>& playerShots, int shotDamage, MobUpdateResult& outResult);
+
+// Выпуск снарядов по шаблону атаки моба из mobs.txt для системы Рук/Модулей игрока (owner_type_id = 0, owner_mob_uid = 0)
+void SpawnPlayerConfiguredAttack(int mobTypeId, int attackSlot, Vector3 origin, Vector3 direction, float damageMult);
+void FireExternalMobAttack(int mobTypeId, int attackSlot1to3, Vector3 originPos, Vector3 aimDir, Vector3 upVec, float damageMult, uint64_t ownerUid = 0);
+
+// Быстрая проверка наличия живого моба заданного типа (или агрессивного к игроку при targetMobTypeId == 0) в радиусе через spatial_grid
+bool HasMobInRadius(Vector3 center, float radius, int targetMobTypeId) const;
+
 // Основной шаг симуляции
 MobUpdateResult Update(const MobUpdateContext& ctx);
+
     // 3D отрисовка моделей/хитбоксов/снарядов с учётом настройки дистанции отображения врагов
     void Draw3D(const Camera3D& cam, float enemyRenderDist = 800.0f) const;
     void DrawHUD(const Camera3D& cam, float maxHudDist = 250.0f) const;

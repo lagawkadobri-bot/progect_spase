@@ -25,8 +25,12 @@ enum GameAction
     ACT_ALIGN_HORIZON,
     ACT_MAP_UP,
     ACT_MAP_DOWN,
+    ACT_TOGGLE_FULLSCREEN,
+    ACT_CYCLE_VIEW_MODE,
+    ACT_CAMERA_ORBIT,
     ACT_COUNT
 };
+
 
 struct KeyBindSlot
 {

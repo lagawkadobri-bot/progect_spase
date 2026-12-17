@@ -1,5 +1,7 @@
 #include "structurs.hpp"
+#include "equipment.hpp"
 #include <sstream>
+#include <cstdlib>
 
 static Sound snd_tech_queue = { 0 };
 static Sound snd_tech_complete = { 0 };
@@ -50,9 +52,15 @@ void sync_unlocked_recipes()
         science_rules[i].unlocked = false;
     }
 
+    int totalBonusCoreSlots = 0;
+    int totalBonusHandSlots = 0;
+
     for (size_t t = 0; t < tech_tree.size(); t++)
     {
         if (!tech_tree[t].completed) continue;
+
+        totalBonusCoreSlots += tech_tree[t].unlock_core_slots;
+        totalBonusHandSlots += tech_tree[t].unlock_hand_slots;
 
         for (size_t c = 0; c < tech_tree[t].unlock_crafts.size(); c++)
         {
@@ -78,6 +86,14 @@ void sync_unlocked_recipes()
             unsigned sciRuleIdx = tech_tree[t].unlock_sciences[s];
             if (sciRuleIdx < science_rules.size()) science_rules[sciRuleIdx].unlocked = true;
         }
+    }
+
+    int targetCoreSlots = std::max(1, gamerules.start_core_slots + totalBonusCoreSlots);
+    int targetHandSlots = std::max(1, gamerules.start_hand_slots + totalBonusHandSlots);
+    if (player_equipment.core_slot_count != targetCoreSlots ||
+        player_equipment.hand_slot_count != targetHandSlots)
+    {
+        player_equipment.ResizeSlots(targetCoreSlots, targetHandSlots);
     }
 
     // Пересчитываем видимость папок
@@ -251,10 +267,47 @@ void LoadTechTreeData()
             }
         }
 
+        std::string tailStr;
+        std::getline(iss, tailStr);
+        std::istringstream tailIss(tailStr);
+        std::vector<std::string> tailTokens;
+        std::string tok;
+        while (tailIss >> tok)
+        {
+            tailTokens.push_back(tok);
+        }
+
         std::string rawDesc;
-        std::getline(iss, rawDesc);
-        size_t dStart = rawDesc.find_first_not_of(" \t");
-        if (dStart != std::string::npos) rawDesc = rawDesc.substr(dStart);
+        for (size_t tk = 0; tk < tailTokens.size(); tk++)
+        {
+            const std::string& cur = tailTokens[tk];
+            if ((cur == "core_slots" || cur == "core_slots:") && tk + 1 < tailTokens.size())
+            {
+                node.unlock_core_slots += std::atoi(tailTokens[tk + 1].c_str());
+                tk++;
+                continue;
+            }
+            if ((cur == "hand_slots" || cur == "hand_slots:") && tk + 1 < tailTokens.size())
+            {
+                node.unlock_hand_slots += std::atoi(tailTokens[tk + 1].c_str());
+                tk++;
+                continue;
+            }
+            if (cur.rfind("core_slots=", 0) == 0 || cur.rfind("core_slots:", 0) == 0)
+            {
+                node.unlock_core_slots += std::atoi(cur.c_str() + 11);
+                continue;
+            }
+            if (cur.rfind("hand_slots=", 0) == 0 || cur.rfind("hand_slots:", 0) == 0)
+            {
+                node.unlock_hand_slots += std::atoi(cur.c_str() + 11);
+                continue;
+            }
+
+            if (!rawDesc.empty()) rawDesc += ' ';
+            rawDesc += cur;
+        }
+
         for (size_t k = 0; k < rawDesc.size(); k++)
         {
             if (rawDesc[k] == '_') rawDesc[k] = ' ';
@@ -315,6 +368,7 @@ bool active_tech_needs_science(unsigned sci_id)
     return false;
 }
 
+static const std::thread::id g_mainThreadId = std::this_thread::get_id();
 static std::atomic<bool> pending_tech_complete_sound{ false };
 
 static void check_tech_completion(TechNode& node)
@@ -325,7 +379,7 @@ static void check_tech_completion(TechNode& node)
         if (node.req_lines[i].current < node.req_lines[i].required) return;
     }
     node.completed = true;
-    if (std::this_thread::get_id() == std::thread::id())
+    if (std::this_thread::get_id() != g_mainThreadId)
     {
         pending_tech_complete_sound.store(true, std::memory_order_release);
     }
@@ -421,6 +475,12 @@ static const char* GetTechBindKeyName(int key)
 
 void draw_tech_hud_widget(int openTechKey)
 {
+    if (pending_tech_complete_sound.exchange(false, std::memory_order_acq_rel))
+    {
+        EnsureTechSoundsLoaded();
+        if (snd_tech_complete.frameCount > 0) PlaySound(snd_tech_complete);
+    }
+
     if (has_opened_tech_tree) return;
 
     int screenW = GetScreenWidth();
@@ -600,6 +660,22 @@ void draw_tech_tree_gui(inventori& inv)
             int fontTitle = (int)(13 * sc);
             if (fontTitle < 8) fontTitle = 8;
             DrawTextRu(node.title_desc.c_str(), (int)(x0 + 8 * sc), (int)(y0 + 8 * sc), fontTitle, node.completed ? GREEN : WHITE);
+
+            if (node.unlock_core_slots != 0 || node.unlock_hand_slots != 0)
+            {
+                int fontBonus = std::max(8, (int)(10 * sc));
+                std::string bonusLabel;
+                if (node.unlock_core_slots != 0)
+                {
+                    bonusLabel += TextFormat("%+d ЯДРО", node.unlock_core_slots);
+                }
+                if (node.unlock_hand_slots != 0)
+                {
+                    if (!bonusLabel.empty()) bonusLabel += " | ";
+                    bonusLabel += TextFormat("%+d РУКА", node.unlock_hand_slots);
+                }
+                DrawTextRu(bonusLabel.c_str(), (int)(x0 + 8 * sc), (int)(y0 + 25 * sc), fontBonus, node.completed ? GREEN : SKYBLUE);
+            }
 
             // Кнопка постановки в очередь исследований (в правом верхнем углу карточки)
             if (!node.completed && canResearch)

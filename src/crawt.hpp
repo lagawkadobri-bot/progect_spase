@@ -44,3 +44,4 @@ void see();
 void LoadCraftFoldersData();
 out_2slot tik_crawt(float speed_mult);
 void PlayCraftSound(const std::string& rawPath);
+void UnloadCraftSoundsCache();

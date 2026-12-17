@@ -1,4 +1,5 @@
 #include "structurs.hpp"
+#include "equipment.hpp"
 extern Texture2D inventori_texture;
 
 Vector2 last_clicked_craft_btn_center = { 0.0f, 0.0f };
@@ -98,22 +99,25 @@ slot inventori::add(slot item)
         return { 0, 0 };
     }
 
+    unsigned maxStack = GetItemMaxStack((unsigned)item.id);
+    if (maxStack == 0) maxStack = 100;
+
     for (int i = 0; i < 40; i++)
     {
-        if (item.id == bacpac[i].id && bacpac[i].predmet < 100)
+        if (item.id == bacpac[i].id && (unsigned)bacpac[i].predmet < maxStack)
         {
-            int total = bacpac[i].predmet + item.predmet;
-            if (total <= 100)
+            unsigned total = (unsigned)bacpac[i].predmet + (unsigned)item.predmet;
+            if (total <= maxStack)
             {
-                bacpac[i].predmet = total;
+                bacpac[i].predmet = (uint16_t)total;
                 item.predmet = 0;
                 break;
             }
             else
             {
-                int a = total - 100; 
-                bacpac[i].predmet = 100;
-                item.predmet = a;
+                unsigned a = total - maxStack;
+                bacpac[i].predmet = (uint16_t)maxStack;
+                item.predmet = (uint16_t)a;
             }
         }
     }
@@ -124,7 +128,7 @@ slot inventori::add(slot item)
             if (bacpac[i].predmet == 0)
             {
                 bacpac[i].id = item.id;
-                if (item.predmet <= 100)
+                if ((unsigned)item.predmet <= maxStack)
                 {
                     bacpac[i].predmet = item.predmet;
                     item.predmet = 0;
@@ -132,9 +136,9 @@ slot inventori::add(slot item)
                 }
                 else
                 {
-                    int a = item.predmet - 100;
-                    bacpac[i].predmet = 100;
-                    item.predmet = a;
+                    unsigned a = (unsigned)item.predmet - maxStack;
+                    bacpac[i].predmet = (uint16_t)maxStack;
+                    item.predmet = (uint16_t)a;
                 }
             }
         }
@@ -152,22 +156,25 @@ slot inventori::add_prefer_hotbar(slot item)
     if (item.id == 0 || item.predmet == 0) return { 0, 0 };
     if (is_fluid_item((unsigned)item.id)) return { 0, 0 };
 
+    unsigned maxStack = GetItemMaxStack((unsigned)item.id);
+    if (maxStack == 0) maxStack = 100;
+
     slot& activeSlot = get_active_slot();
     if (activeSlot.predmet == 0)
     {
         activeSlot.id = item.id;
-        unsigned moveCnt = std::min((unsigned)item.predmet, 100u);
-        activeSlot.predmet = (uint8_t)moveCnt;
-        item.predmet -= (uint8_t)moveCnt;
+        unsigned moveCnt = std::min((unsigned)item.predmet, maxStack);
+        activeSlot.predmet = (uint16_t)moveCnt;
+        item.predmet -= (uint16_t)moveCnt;
         hotbar_banner_item_id = (unsigned)activeSlot.id;
         hotbar_banner_timer = 2.5f;
     }
-    else if (activeSlot.id == item.id && activeSlot.predmet < 100)
+    else if (activeSlot.id == item.id && (unsigned)activeSlot.predmet < maxStack)
     {
-        unsigned space = 100u - (unsigned)activeSlot.predmet;
+        unsigned space = maxStack - (unsigned)activeSlot.predmet;
         unsigned moveCnt = std::min((unsigned)item.predmet, space);
-        activeSlot.predmet += (uint8_t)moveCnt;
-        item.predmet -= (uint8_t)moveCnt;
+        activeSlot.predmet += (uint16_t)moveCnt;
+        item.predmet -= (uint16_t)moveCnt;
     }
 
     if (item.predmet > 0)
@@ -182,12 +189,15 @@ bool AddItemPreferHotbar(unsigned itemId, unsigned count)
     if (itemId == 0 || count == 0 || active_player_inventory == nullptr) return false;
     if (is_fluid_item(itemId)) return true;
 
+    unsigned maxStack = GetItemMaxStack(itemId);
+    if (maxStack == 0) maxStack = 100;
+
     unsigned remaining = count;
     while (remaining > 0)
     {
-        uint8_t chunk = (remaining > 100u) ? 100 : (uint8_t)remaining;
+        uint16_t chunk = (remaining > maxStack) ? (uint16_t)maxStack : (uint16_t)remaining;
         slot rem = active_player_inventory->add_prefer_hotbar(slot(itemId, chunk));
-        uint8_t added = chunk - (uint8_t)rem.predmet;
+        uint16_t added = chunk - rem.predmet;
         if (added == 0) return false;
         remaining -= added;
     }
@@ -203,16 +213,6 @@ int inventori::update_drag_and_drop(Vector3 dropPos)
     int columns = 8;
     int rows = 5;
 
-    int invGridW = columns * (slotSize + padding);
-    int startX = (int)(GetScreenWidth() / 2.4f) - (invGridW / 3);
-    if (has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab)
-    {
-        startX = (GetScreenWidth() - invGridW) / 2; // Основной инвентарь строго по центру экрана
-    }
-    int startY = GetScreenHeight() / 3;
-    Vector2 mousePos = GetMousePosition();
-    bool isShiftHeld = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-
     // Координаты хотбара (последняя строка рюкзака: индексы 32..39)
     int barPad = std::max(4, (int)std::round(10.0f * uiScale));
     int barExtraH = std::max(8, (int)std::round(20.0f * uiScale));
@@ -221,6 +221,23 @@ int inventori::update_drag_and_drop(Vector3 dropPos)
     int barHeight = slotSize + barExtraH;
     int hotStartX = (GetScreenWidth() - barWidth) / 2 + barPad;
     int hotStartY = GetScreenHeight() - barHeight - barBottomMargin;
+
+    int invGridW = columns * (slotSize + padding);
+    int invGridH = rows * (slotSize + padding);
+    int startX = (int)(GetScreenWidth() / 2.4f) - (invGridW / 3);
+    if (has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab)
+    {
+        startX = (GetScreenWidth() - invGridW) / 2; // Основной инвентарь строго по центру экрана
+    }
+
+    float screenH = (float)GetScreenHeight();
+    float hotbarTotalH = (float)(barHeight + barBottomMargin);
+    float closedStartY = screenH / 3.0f;
+    float openStartY = std::max(closedStartY, screenH - hotbarTotalH - (float)invGridH - 18.0f);
+    int startY = (int)std::round(Lerp(closedStartY, openStartY, player_equipment.panel_anim_t));
+
+    Vector2 mousePos = GetMousePosition();
+    bool isShiftHeld = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
 
 
     // 1. НАЖАТИЕ МЫШИ: Мгновенная переадресация по Shift+ЛКМ или взятие предмета
@@ -313,7 +330,23 @@ int inventori::update_drag_and_drop(Vector3 dropPos)
         }
     }
 
-    // 2. ОТПУСКАНИЕ МЫШИ: Пытаемся положить или стакнуть предмет (в рюкзак ИЛИ в зону хотбара)
+    // 2. ОТПУСКАНИЕ МЫШИ: Если панель экипировки открыта и курсор над ней — даём ей первой обработать вставку
+    if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && is_dragging &&
+        !has_opened_block && !has_opened_inserter && !has_opened_drill && !has_opened_lab &&
+        player_equipment.panel_anim_t > 0.01f)
+    {
+        float tabH = std::max(24.0f, std::round(34.0f * uiScale));
+        float tabY = (float)startY - tabH - 6.0f;
+        float pw = std::min((float)GetScreenWidth() - 40.0f, 920.0f * uiScale);
+        float px = ((float)GetScreenWidth() - pw) * 0.5f;
+        float panelTop = 16.0f;
+        float panelBottom = std::max(panelTop + 140.0f, tabY - 8.0f);
+        if (CheckCollisionPointRec(mousePos, { px, panelTop, pw, panelBottom - panelTop }))
+        {
+            return 0; // DrawEquipmentPanel внутри inv.draw() завершит вставку в этом же кадре
+        }
+    }
+
     if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && is_dragging)
     {
         int target_slot_index = -1;
@@ -371,15 +404,17 @@ int inventori::update_drag_and_drop(Vector3 dropPos)
             }
             else if (bacpac[target_slot_index].id == dragged_item.id)
             {
-                unsigned total = bacpac[target_slot_index].predmet + dragged_item.predmet;
-                if (total <= 100)
+                unsigned maxSt = GetItemMaxStack(placedItemId);
+                if (maxSt == 0) maxSt = 100;
+                unsigned total = (unsigned)bacpac[target_slot_index].predmet + (unsigned)dragged_item.predmet;
+                if (total <= maxSt)
                 {
-                    bacpac[target_slot_index].predmet = total;
+                    bacpac[target_slot_index].predmet = (uint16_t)total;
                 }
                 else
                 {
-                    bacpac[target_slot_index].predmet = 100;
-                    slot rem(dragged_item.id, (uint8_t)(total - 100));
+                    bacpac[target_slot_index].predmet = (uint16_t)maxSt;
+                    slot rem(dragged_item.id, (uint16_t)(total - maxSt));
                     if (drag_source_index >= 0) bacpac[drag_source_index] = rem;
                     else
                     {
@@ -475,7 +510,7 @@ void inventori::do_min(slot m)
     do_min_amount((unsigned)m.id, (unsigned)m.predmet);
 }
 
-void inventori::draw()
+void inventori::draw(Vector3 dropPos)
 {
     float uiScale = GetInvUiScale();
     int slotSize = std::max(24, (int)std::round(60.0f * uiScale));
@@ -491,7 +526,55 @@ void inventori::draw()
         startX = (GetScreenWidth() - invGridW) / 2; // Основной инвентарь строго по центру экрана
     }
 
-    int startY = GetScreenHeight() / 3;
+    float dtAnim = GetFrameTime();
+    if (dtAnim > 0.05f) dtAnim = 0.05f;
+    player_equipment.UpdatePanelAnimation(dtAnim);
+
+    int barExtraH = std::max(8, (int)std::round(20.0f * uiScale));
+    int barBottomMargin = std::max(6, (int)std::round(15.0f * uiScale));
+    float hotbarTotalH = (float)(slotSize + barExtraH + barBottomMargin);
+
+    int invGridH = rows * (slotSize + padding);
+    float screenH = (float)GetScreenHeight();
+    float closedStartY = screenH / 3.0f;
+    float openStartY = std::max(closedStartY, screenH - hotbarTotalH - (float)invGridH - 18.0f);
+    float curStartY = Lerp(closedStartY, openStartY, player_equipment.panel_anim_t);
+    int startY = (int)std::round(curStartY);
+
+    float tabH = std::max(24.0f, std::round(34.0f * uiScale));
+    float tabW = (float)(invGridW - padding);
+    float tabX = (float)startX;
+    float tabY = curStartY - tabH - 6.0f;
+
+    // Кнопка-полоска [ РУКИ И МОДУЛИ ], приклеенная сверху к ширине инвентаря
+    bool inMachineUi = has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab;
+    if (!inMachineUi && gamerules.allow_modules_ui)
+    {
+        Rectangle toggleBtn = { tabX, tabY, tabW, tabH };
+        bool hoverBtn = CheckCollisionPointRec(GetMousePosition(), toggleBtn);
+
+        Color fill = player_equipment.panel_open ? Color{ 38, 62, 96, 245 } : Color{ 22, 30, 46, 235 };
+        if (hoverBtn) fill = Color{ 48, 76, 118, 250 };
+        DrawRectangleRec(toggleBtn, fill);
+        DrawRectangleLinesEx(toggleBtn, 1.8f, hoverBtn ? GOLD : SKYBLUE);
+
+        const char* btnLabel = player_equipment.panel_open ? "[ СКРЫТЬ РУКИ И МОДУЛИ ]" : "[ РУКИ И МОДУЛИ ]";
+        int btnFont = std::max(11, (int)std::round(16.0f * uiScale));
+        Vector2 tSz = (gameFont.texture.id != 0)
+            ? MeasureTextEx(gameFont, btnLabel, (float)btnFont, 1.0f)
+            : Vector2{ (float)MeasureText(btnLabel, btnFont), (float)btnFont };
+        DrawTextRu(btnLabel, (int)(tabX + (tabW - tSz.x) * 0.5f), (int)(tabY + (tabH - tSz.y) * 0.5f), btnFont, GOLD);
+
+        if (hoverBtn && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+        {
+            player_equipment.panel_open = !player_equipment.panel_open;
+        }
+    }
+    else
+    {
+        player_equipment.panel_open = false;
+        player_equipment.panel_anim_t = 0.0f;
+    }
 
     if (inventori_texture.id != 0)
     {
@@ -539,6 +622,11 @@ void inventori::draw()
 
             DrawTextRu(TextFormat("x%d", bacpac[i].predmet), x + (int)(5.0f * uiScale), y + slotSize - cntFontSize - 2, cntFontSize, LIGHTGRAY);
         }
+    }
+
+    if (!inMachineUi && player_equipment.panel_anim_t > 0.01f)
+    {
+        player_equipment.DrawEquipmentPanel(tabY, dragged_item, is_dragging, drag_source_index, bacpac, dropPos);
     }
 
     if (is_dragging)
@@ -594,8 +682,17 @@ int inventori::draw_craft_list(const std::vector<crawt>& cr)
     const int columns = 8;
     const int rows = 5;
 
+    int barExtraH = std::max(8, (int)std::round(20.0f * uiScale));
+    int barBottomMargin = std::max(6, (int)std::round(15.0f * uiScale));
+    float hotbarTotalH = (float)(slotSize + barExtraH + barBottomMargin);
+
+    int invGridH = rows * (slotSize + padding);
+    float screenH = (float)GetScreenHeight();
+    float closedStartY = screenH / 3.0f;
+    float openStartY = std::max(closedStartY, screenH - hotbarTotalH - (float)invGridH - 18.0f);
+
     int startX = (int)(GetScreenWidth() / 2.4f) - ((columns * (slotSize + padding)) / 3);
-    int startY = GetScreenHeight() / 3;
+    int startY = (int)std::round(Lerp(closedStartY, openStartY, player_equipment.panel_anim_t));
 
     int panelWidth = (int)std::round(390.0f * uiScale);
     int panelHeight = rows * (slotSize + padding) + bgPad;

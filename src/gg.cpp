@@ -2,9 +2,22 @@
 #include "planets.hpp"
 #include "mobs.hpp"
 #include "world_env.hpp"
+#include "equipment.hpp"
 
 extern MobManager mob_manager;
 std::vector<laser_shot> shots;
+
+static bool IsEquipBindActive(const KeyBindSlot& b, bool pressedMode)
+{
+    if (b.code < 0) return false;
+    if (b.is_mouse)
+    {
+        if (b.code == MOUSE_WHEEL_UP_CODE) return GetMouseWheelMove() > 0.0f;
+        if (b.code == MOUSE_WHEEL_DOWN_CODE) return GetMouseWheelMove() < 0.0f;
+        return pressedMode ? IsMouseButtonPressed(b.code) : IsMouseButtonDown(b.code);
+    }
+    return pressedMode ? IsKeyPressed(b.code) : IsKeyDown(b.code);
+}
 
 struct PlayerAudioBank
 {
@@ -198,7 +211,50 @@ void gg::UpdateDamageAndCracks(int prevHp)
     if (curHp < prevHp)
     {
         damage_vignette_alpha = 1.0f;
-        PlayRandomSoundFrom3(player_audio.hurt);
+        hurt_anim_timer = 0.45f;
+        if (!gamerules.hurt_sounds.empty())
+        {
+            int idx = GetRandomValue(0, (int)gamerules.hurt_sounds.size() - 1);
+            PlayEquipmentConfigSound(gamerules.hurt_sounds[idx]);
+        }
+        else
+        {
+            PlayRandomSoundFrom3(player_audio.hurt);
+        }
+
+        int dmgTaken = prevHp - curHp;
+        std::vector<EquipmentActionOutput> modActions;
+        int effMaxHp = maxHp + player_equipment.bonus_max_hp;
+        int effMaxEn = data.max_energy + player_equipment.bonus_max_energy;
+        player_equipment.NotifyEvent(EquipTriggerEvent::ON_DAMAGE_TAKEN,
+            data.hp, effMaxHp, data.energy, effMaxEn, data.weapon_heat, gamerules.max_heat,
+            dmgTaken, data.xyz, data.view_dir, mob_manager.GetActiveMobs(),
+            !potok_cr.empty(), potok_cr.empty() ? 0u : (unsigned)potok_cr.front().out1.id, modActions);
+        for (const auto& act : modActions)
+        {
+            if (act.fired_mob_attack)
+            {
+                mob_manager.SpawnPlayerConfiguredAttack(act.mob_id, act.attack_slot, act.origin, act.direction, gamerules.damage_mult + player_equipment.bonus_damage_mult);
+            }
+        }
+    }
+
+    if (curHp != prevHp)
+    {
+        std::vector<EquipmentActionOutput> hpActions;
+        int effMaxHp = maxHp + player_equipment.bonus_max_hp;
+        int effMaxEn = data.max_energy + player_equipment.bonus_max_energy;
+        player_equipment.NotifyEvent(EquipTriggerEvent::ON_HP_CHANGED,
+            data.hp, effMaxHp, data.energy, effMaxEn, data.weapon_heat, gamerules.max_heat,
+            0, data.xyz, data.view_dir, mob_manager.GetActiveMobs(),
+            !potok_cr.empty(), potok_cr.empty() ? 0u : (unsigned)potok_cr.front().out1.id, hpActions);
+        for (const auto& act : hpActions)
+        {
+            if (act.fired_mob_attack)
+            {
+                mob_manager.SpawnPlayerConfiguredAttack(act.mob_id, act.attack_slot, act.origin, act.direction, gamerules.damage_mult + player_equipment.bonus_damage_mult);
+            }
+        }
     }
 
     // Пороги каждые 15% потерянного HP от max_hp: 85%, 70%, 55%, 40%, 25%, 10%
@@ -254,9 +310,73 @@ void gg::UpdateDamageAndCracks(int prevHp)
     last_tracked_hp = curHp;
 }
 
+void gg::ApplyRulesDefaults()
+{
+    max_hp = gamerules.start_hp;
+    data.hp = gamerules.start_hp;
+    data.max_energy = gamerules.max_energy;
+    data.energy = gamerules.start_energy;
+    view_mode = gamerules.default_view_mode;
+    orbit_yaw = 0.0f;
+    orbit_pitch = 0.25f;
+    orbit_distance = 6.5f;
+    player_equipment.InitFromGameRules();
+}
+
+void gg::CycleViewMode()
+{
+    int cur = static_cast<int>(view_mode);
+    for (int step = 1; step <= 4; step++)
+    {
+        int next = (cur + step) % 4;
+        if (gamerules.allowed_view_modes[next])
+        {
+            view_mode = static_cast<CameraViewMode>(next);
+            break;
+        }
+    }
+}
+
+void gg::UpdateCameraViewTransform()
+{
+    Vector3 fwd = (Vector3LengthSqr(data.view_dir) > 0.0001f) ? Vector3Normalize(data.view_dir) : Vector3{ 0.0f, 0.0f, 1.0f };
+    Vector3 up = (Vector3LengthSqr(data.camera.up) > 0.0001f) ? Vector3Normalize(data.camera.up) : Vector3{ 0.0f, 1.0f, 0.0f };
+    Vector3 right = Vector3Normalize(Vector3CrossProduct(fwd, up));
+    up = Vector3Normalize(Vector3CrossProduct(right, fwd));
+
+    if (view_mode == CameraViewMode::FIRST_PERSON)
+    {
+        data.camera.position = data.xyz;
+        data.camera.target = Vector3Add(data.xyz, fwd);
+    }
+    else if (view_mode == CameraViewMode::THIRD_PERSON_BACK)
+    {
+        Vector3 backOffset = Vector3Add(Vector3Scale(fwd, -5.5f), Vector3Scale(up, 1.8f));
+        data.camera.position = Vector3Add(data.xyz, backOffset);
+        data.camera.target = Vector3Add(data.xyz, Vector3Scale(fwd, 12.0f));
+    }
+    else if (view_mode == CameraViewMode::TOP_DOWN)
+    {
+        Vector3 topOffset = Vector3Add(Vector3Scale(up, 16.0f), Vector3Scale(fwd, -2.5f));
+        data.camera.position = Vector3Add(data.xyz, topOffset);
+        data.camera.target = Vector3Add(data.xyz, Vector3Scale(fwd, 2.0f));
+    }
+    else // FREE_ORBIT_3RD
+    {
+        Quaternion qYaw = QuaternionFromAxisAngle(up, orbit_yaw);
+        Vector3 rotatedFwd = Vector3RotateByQuaternion(fwd, qYaw);
+        Vector3 rotatedRight = Vector3Normalize(Vector3CrossProduct(rotatedFwd, up));
+        Quaternion qPitch = QuaternionFromAxisAngle(rotatedRight, -orbit_pitch);
+        Vector3 orbitDir = Vector3Normalize(Vector3RotateByQuaternion(rotatedFwd, qPitch));
+
+        data.camera.position = Vector3Subtract(data.xyz, Vector3Scale(orbitDir, orbit_distance));
+        data.camera.target = data.xyz;
+    }
+}
+
 gg::gg(float x, float y, float z)
 {
-    max_hp = 200;
+    max_hp = gamerules.start_hp;
     cannon_damage = 7;
     data.hp = max_hp;
     reset_physics();
@@ -269,6 +389,7 @@ gg::gg(float x, float y, float z)
 
     data.view_dir = { 0.0f, 0.0f, 1.0f };
     data.xyz = { x, y, z };
+    ApplyRulesDefaults();
 }
 
 void gg::apply_mob_events(const MobUpdateResult& mobRes)
@@ -297,43 +418,148 @@ void gg::apply_mob_events(const MobUpdateResult& mobRes)
 }
 
 
-// Стрельба боевыми снарядами на ПКМ (с проверкой попадания по всем 4 шардам)
+// Активация экипированных в слоты рук способностей из hands.txt
 void gg::shoot()
 {
     float dt = GetFrameTime();
+    bool anyMenuOpen = data.open || data.move_mod || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map;
+    bool anyHandTriggered = false;
 
-    if (!IsActionDown(ACT_SHOOT) && !IsActionDown(ACT_MINE))
+    Vector3 forward = (Vector3LengthSqr(data.view_dir) > 0.0001f) ? Vector3Normalize(data.view_dir) : Vector3{ 0.0f, 0.0f, 1.0f };
+    Vector3 up = (Vector3LengthSqr(data.camera.up) > 0.0001f) ? Vector3Normalize(data.camera.up) : Vector3{ 0.0f, 1.0f, 0.0f };
+    Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, up));
+    up = Vector3Normalize(Vector3CrossProduct(right, forward));
+
+    int effMaxHp = max_hp + player_equipment.bonus_max_hp;
+    int effMaxEn = data.max_energy + player_equipment.bonus_max_energy;
+    float totalDmgMult = gamerules.damage_mult + player_equipment.bonus_damage_mult;
+
+    std::vector<size_t> matchedDefs;
+    for (size_t h = 0; h < player_equipment.hand_slots.size(); h++)
     {
-        data.heat_idle_timer += dt;
-    }
+        EquippedHandSlot& hs = player_equipment.hand_slots[h];
+        if (hs.fire_anim_timer > 0.0f) hs.fire_anim_timer = std::max(0.0f, hs.fire_anim_timer - dt);
+        if (hs.face_fx_timer > 0.0f) hs.face_fx_timer = std::max(0.0f, hs.face_fx_timer - dt);
 
-    if (IsActionDown(ACT_SHOOT) && !data.energy_locked && data.energy >= 3 && data.shoot_wait_ticks <= 0)
-    {
-        data.energy -= 3;
-        if (data.energy <= 10) data.energy_locked = true;
-        if (data.energy < 5) data.low_speed_mode = true;
+        if (hs.item.id == 0 || hs.item.predmet == 0) continue;
+        if (anyMenuOpen) continue;
+        if (!IsEquipBindActive(hs.bind, false)) continue;
 
-        data.shoot_wait_ticks = 1 + data.weapon_heat;
+        anyHandTriggered = true;
+        if (hs.cooldown_timer > 0) continue;
 
-        if (data.weapon_heat < 15)
-        {
-            data.weapon_heat++;
-        }
-        data.heat_idle_timer = 0.0f;
+        if (player_equipment.FindHandDefIndices((unsigned)hs.item.id, matchedDefs) == 0) continue;
 
-        Vector3 forward = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
-        Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, data.camera.up));
-        Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
+        // Угол руки на кольце экипировки (совпадает с раскладкой в DrawEquipmentPanel)
+        float angleRad = PI;
+        if (player_equipment.hand_slot_count == 2) angleRad = (h == 0) ? PI : 0.0f;
+        else if (player_equipment.hand_slot_count >= 3) angleRad = -PI * 0.5f + (2.0f * PI * (float)h) / (float)player_equipment.hand_slot_count;
 
-        Vector3 muzzlePos = Vector3Add(data.camera.position, Vector3Scale(forward, 0.35f));
-        muzzlePos = Vector3Add(muzzlePos, Vector3Scale(right, 0.45f));
-        muzzlePos = Vector3Add(muzzlePos, Vector3Scale(up, -0.18f));
-
-        Vector3 aimTarget = Vector3Add(data.camera.position, Vector3Scale(forward, 100.0f));
+        Vector3 handOffset = Vector3Add(
+            Vector3Scale(right, std::cos(angleRad) * 0.48f),
+            Vector3Scale(up, -std::sin(angleRad) * 0.34f - 0.14f)
+        );
+        Vector3 muzzlePos = Vector3Add(Vector3Add(data.xyz, Vector3Scale(forward, 0.55f)), handOffset);
+        Vector3 aimTarget = Vector3Add(data.xyz, Vector3Scale(forward, 120.0f));
         Vector3 shotDir = Vector3Normalize(Vector3Subtract(aimTarget, muzzlePos));
 
-        shots.push_back({ muzzlePos, shotDir, 0.0f, 180.0f });
-        PlayRandomSoundFrom3(player_audio.shoot);
+        int maxCdApplied = 1;
+        bool firedAnyDef = false;
+
+        for (size_t defIdx : matchedDefs)
+        {
+            const HandAbilityDef& def = hand_defs[defIdx];
+            if (def.is_mining_tool) continue; // Инструменты добычи обрабатываются в gg::mine()
+
+            if (data.energy_locked || data.energy < def.energy_cost) continue;
+
+            // Проверка и расход боеприпасов
+            if (def.ammo_item_id != 0)
+            {
+                if (def.ammo_consume_sec <= 0.0f)
+                {
+                    if (!player_equipment.ConsumeAmmo(def.ammo_item_id, 1)) continue;
+                }
+                else
+                {
+                    hs.ammo_sec_accum += dt;
+                    if (hs.ammo_sec_accum >= def.ammo_consume_sec)
+                    {
+                        if (!player_equipment.ConsumeAmmo(def.ammo_item_id, 1)) continue;
+                        hs.ammo_sec_accum -= def.ammo_consume_sec;
+                    }
+                }
+            }
+
+            // Расход энергии с учётом energy_interval_ticks
+            hs.energy_tick_accum++;
+            if (hs.energy_tick_accum >= std::max(1, def.energy_interval_ticks))
+            {
+                hs.energy_tick_accum = 0;
+                data.energy = std::max(0, data.energy - def.energy_cost);
+                if (data.energy <= 10) data.energy_locked = true;
+                if (data.energy < 5) data.low_speed_mode = true;
+            }
+
+            // Нагрев с учётом heat_interval_ticks и порога max_heat
+            hs.heat_tick_accum++;
+            if (hs.heat_tick_accum >= std::max(1, def.heat_interval_ticks))
+            {
+                hs.heat_tick_accum = 0;
+                int prevHeat = data.weapon_heat;
+                data.weapon_heat = std::min(gamerules.max_heat, data.weapon_heat + def.heat_gain);
+                if (data.weapon_heat >= gamerules.max_heat && prevHeat < gamerules.max_heat)
+                {
+                    int prevHp = data.hp;
+                    data.hp = std::clamp(data.hp + def.overheat_effect.delta_hp, 0, effMaxHp);
+                    data.energy = std::clamp(data.energy + def.overheat_effect.delta_energy, 0, effMaxEn);
+                    data.weapon_heat = std::clamp(data.weapon_heat + def.overheat_effect.delta_heat, 0, gamerules.max_heat);
+                    if (data.hp != prevHp) UpdateDamageAndCracks(prevHp);
+                }
+            }
+
+            // Спавн атаки моба от лица игрока
+            if (def.mob_id >= 0)
+            {
+                mob_manager.SpawnPlayerConfiguredAttack(def.mob_id, def.mob_attack_slot, muzzlePos, shotDir, totalDmgMult);
+            }
+
+            if (!def.sounds.empty())
+            {
+                int sIdx = GetRandomValue(0, (int)def.sounds.size() - 1);
+                PlayEquipmentConfigSound(def.sounds[sIdx]);
+            }
+
+            int cd = std::max(1, def.cooldown_ticks) + ((data.weapon_heat >= gamerules.max_heat) ? def.heat_penalty_ticks : 0);
+            if (cd > maxCdApplied) maxCdApplied = cd;
+            firedAnyDef = true;
+
+            // Прочность предмета руки
+            if (def.durability_shots > 0)
+            {
+                hs.shots_accum++;
+                if (hs.shots_accum >= def.durability_shots)
+                {
+                    hs.shots_accum = 0;
+                    int loss = std::max(1, def.durability_loss);
+                    if ((int)hs.item.predmet <= loss) { hs.item = { 0, 0 }; break; }
+                    else hs.item.predmet -= (uint16_t)loss;
+                }
+            }
+        }
+
+        if (firedAnyDef)
+        {
+            hs.cooldown_timer = maxCdApplied;
+            hs.fire_anim_timer = 0.18f;
+            hs.face_fx_timer = 0.22f;
+            data.heat_idle_timer = 0.0f;
+        }
+    }
+
+    if (!anyHandTriggered && !IsEquippedMiningToolActive())
+    {
+        data.heat_idle_timer += dt;
     }
 
     for (int i = (int)shots.size() - 1; i >= 0; i--)
@@ -414,6 +640,44 @@ void gg::move()
     if (std::isnan(frameDt) || std::isinf(frameDt) || frameDt < 0.0f) frameDt = 0.0f;
     float safeFrameDt = std::min(frameDt, 0.05f);
 
+    if (hurt_anim_timer > 0.0f) hurt_anim_timer = std::max(0.0f, hurt_anim_timer - safeFrameDt);
+    player_equipment.UpdateTimedBuffs(safeFrameDt);
+
+    // Периодическая проверка триггера #5 (враг в радиусе) раз в 0.25 сек
+    enemy_check_timer += safeFrameDt;
+    if (enemy_check_timer >= 0.25f)
+    {
+        enemy_check_timer = 0.0f;
+        std::vector<EquipmentActionOutput> radarActions;
+        int effMaxHp = max_hp + player_equipment.bonus_max_hp;
+        int effMaxEn = data.max_energy + player_equipment.bonus_max_energy;
+        player_equipment.NotifyEvent(EquipTriggerEvent::ON_ENEMY_NEARBY_TICK,
+            data.hp, effMaxHp, data.energy, effMaxEn, data.weapon_heat, gamerules.max_heat,
+            0, data.xyz, data.view_dir, mob_manager.GetActiveMobs(),
+            !potok_cr.empty(), potok_cr.empty() ? 0u : (unsigned)potok_cr.front().out1.id, radarActions);
+        for (const auto& act : radarActions)
+        {
+            if (act.fired_mob_attack)
+            {
+                mob_manager.SpawnPlayerConfiguredAttack(act.mob_id, act.attack_slot, act.origin, act.direction, gamerules.damage_mult + player_equipment.bonus_damage_mult);
+            }
+        }
+    }
+
+    // Мгновенное переключение полноэкранного режима по F11 (если не залочено в gamerules.txt)
+    if (IsActionPressed(ACT_TOGGLE_FULLSCREEN) && !IsSettingLockedByRules("fullscreen"))
+    {
+        game_settings.fullscreen = !game_settings.fullscreen;
+        ApplyWindowModeSettings();
+        SaveSettings();
+    }
+
+    // Переключение режима камеры по кругу среди разрешённых (F5)
+    if (IsActionPressed(ACT_CYCLE_VIEW_MODE))
+    {
+        CycleViewMode();
+    }
+
     if (soft_hit_sound_cooldown > 0.0f)
     {
         soft_hit_sound_cooldown = std::max(0.0f, soft_hit_sound_cooldown - safeFrameDt);
@@ -467,10 +731,33 @@ void gg::move()
         Vector3 right = (Vector3LengthSqr(crossRight) > 0.0001f) ? Vector3Normalize(crossRight) : Vector3{ 1.0f, 0.0f, 0.0f };
         Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
 
-        Quaternion q_yaw = QuaternionFromAxisAngle(up, -deltaX * sensitivity * invSignX);
-        Quaternion q_pitch = QuaternionFromAxisAngle(right, -deltaY * sensitivity * invSignY);
-        Quaternion q_mouse = QuaternionMultiply(q_yaw, q_pitch);
-        data.view_dir = Vector3Normalize(Vector3RotateByQuaternion(forward, q_mouse));
+        if (view_mode == CameraViewMode::FREE_ORBIT_3RD && IsActionDown(ACT_CAMERA_ORBIT))
+        {
+            orbit_yaw -= deltaX * sensitivity * invSignX;
+            orbit_pitch = std::clamp(orbit_pitch + deltaY * sensitivity * invSignY, -1.35f, 1.35f);
+            float wheel = GetMouseWheelMove();
+            if (wheel != 0.0f)
+            {
+                orbit_distance = std::clamp(orbit_distance - wheel * 0.85f, 2.2f, 28.0f);
+            }
+            deltaX = 0.0f;
+            deltaY = 0.0f;
+        }
+        else
+        {
+            if (view_mode == CameraViewMode::FREE_ORBIT_3RD)
+            {
+                float wheel = GetMouseWheelMove();
+                if (wheel != 0.0f)
+                {
+                    orbit_distance = std::clamp(orbit_distance - wheel * 0.85f, 2.2f, 28.0f);
+                }
+            }
+            Quaternion q_yaw = QuaternionFromAxisAngle(up, -deltaX * sensitivity * invSignX);
+            Quaternion q_pitch = QuaternionFromAxisAngle(right, -deltaY * sensitivity * invSignY);
+            Quaternion q_mouse = QuaternionMultiply(q_yaw, q_pitch);
+            data.view_dir = Vector3Normalize(Vector3RotateByQuaternion(forward, q_mouse));
+        }
 
         float mouse_roll_force = 0.005f; 
         data.roll_velocity -= deltaX * mouse_roll_force / 10.0f;
@@ -499,13 +786,14 @@ void gg::move()
         bool inPlanetOrbit = (GetPlanetAtWorldPos(data.xyz) != -1);
         float orbitSpeedDiv = inPlanetOrbit ? 2.0f : 1.0f;
 
+        float speedBonus = std::max(0.2f, 1.0f + player_equipment.bonus_speed_mult);
         if (isMoving)
         {
             wishDir = Vector3Normalize(wishDir);
 
-            float accel = (isSprinting ? 0.45f : 0.2f) / orbitSpeedDiv;
-            float maxTargetSpeed = (isSprinting ? 14.0f : 7.0f) / orbitSpeedDiv;
-            if (data.low_speed_mode) maxTargetSpeed = 3.5f / orbitSpeedDiv;
+            float accel = ((isSprinting ? 0.45f : 0.2f) * speedBonus) / orbitSpeedDiv;
+            float maxTargetSpeed = ((isSprinting ? gamerules.sprint_speed : gamerules.base_speed) * speedBonus) / orbitSpeedDiv;
+            if (data.low_speed_mode) maxTargetSpeed = (gamerules.base_speed * 0.5f) / orbitSpeedDiv;
 
             data.speed_enertion = Vector3Add(data.speed_enertion, Vector3Scale(wishDir, accel * dtScale));
 
@@ -697,22 +985,42 @@ void gg::move()
             finalSpeed = maxAllowedSpeed;
         }
 
-        // 5. ДИНАМИЧЕСКИЙ FOV КАМЕРЫ (+20° НА МАКС. СКОРОСТИ) И ОБНОВЛЕНИЕ КАМЕРЫ
+        // 5. ДИНАМИЧЕСКИЙ FOV КАМЕРЫ (+20° НА МАКС. СКОРОСТИ) И ОБНОВЛЕНИЕ КАМЕРЫ ПО РЕЖИМУ
         const float baseFov = 90.0f;
-        float maxVisualSpeed = 14.0f / orbitSpeedDiv;
+        float maxVisualSpeed = (gamerules.sprint_speed * speedBonus) / orbitSpeedDiv;
         float speedRatio = (maxVisualSpeed > 0.01f) ? Clamp(finalSpeed / maxVisualSpeed, 0.0f, 1.0f) : 0.0f;
         float targetFov = baseFov + 20.0f * speedRatio;
         data.camera.fovy = Lerp(data.camera.fovy, targetFov, Clamp(safeDt * 8.0f, 0.0f, 1.0f));
 
-        data.camera.position = data.xyz;
-        data.camera.target = Vector3Add(data.camera.position, data.view_dir);
+        UpdateCameraViewTransform();
     }
 }
+bool gg::IsEquippedMiningToolActive() const
+{
+    std::vector<size_t> mDefs;
+    for (size_t h = 0; h < player_equipment.hand_slots.size(); h++)
+    {
+        const EquippedHandSlot& hs = player_equipment.hand_slots[h];
+        if (hs.item.id == 0 || hs.item.predmet == 0) continue;
+        if (player_equipment.FindHandDefIndices((unsigned)hs.item.id, mDefs) > 0)
+        {
+            for (size_t idx : mDefs)
+            {
+                if (hand_defs[idx].is_mining_tool && IsEquipBindActive(hs.bind, false))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // Добыча метеоров строго в чанке игрока с синхронизацией плоского списка шарда при изменении
 void gg::mine()
 {
     bool anyMenuOpen = data.open || data.move_mod || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map;
-    bool miningActive = !anyMenuOpen && IsActionDown(ACT_MINE) && !data.energy_locked && data.energy > 0;
+    bool miningActive = !anyMenuOpen && IsEquippedMiningToolActive() && !data.energy_locked && data.energy > 0;
 
     EnsurePlayerAudioLoaded();
     if (miningActive)
@@ -829,6 +1137,21 @@ void gg::mine()
                 {
                     chunkMeteors[bestMeteorIdx] = chunkMeteors.back();
                     chunkMeteors.pop_back();
+
+                    std::vector<EquipmentActionOutput> destroyActions;
+                    int effMaxHp = max_hp + player_equipment.bonus_max_hp;
+                    int effMaxEn = data.max_energy + player_equipment.bonus_max_energy;
+                    player_equipment.NotifyEvent(EquipTriggerEvent::ON_DESTROY_OBJECT,
+                        data.hp, effMaxHp, data.energy, effMaxEn, data.weapon_heat, gamerules.max_heat,
+                        0, data.xyz, data.view_dir, mob_manager.GetActiveMobs(),
+                        !potok_cr.empty(), potok_cr.empty() ? 0u : (unsigned)potok_cr.front().out1.id, destroyActions);
+                    for (const auto& act : destroyActions)
+                    {
+                        if (act.fired_mob_attack)
+                        {
+                            mob_manager.SpawnPlayerConfiguredAttack(act.mob_id, act.attack_slot, act.origin, act.direction, gamerules.damage_mult + player_equipment.bonus_damage_mult);
+                        }
+                    }
                 }
 
                 shards[bestShardIdx].dirty = true;
@@ -1029,33 +1352,62 @@ void gg::open_bacpac()
 
     bool anyMenuOpen = data.open || data.move_mod || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map;
 
+    int effMaxHp = max_hp + player_equipment.bonus_max_hp;
+    int effMaxEn = data.max_energy + player_equipment.bonus_max_energy;
+    float effCraftSpeed = (float)data.sped_crawt * std::max(0.1f, gamerules.craft_speed_mult + player_equipment.bonus_craft_speed_mult);
+
     data.energy_timer += GetFrameTime();
     while (data.energy_timer >= 0.1f)
     {
         data.energy_timer -= 0.1f;
-        data.energy += 2;
+        int prevEnergy = data.energy;
+        int prevHeat = data.weapon_heat;
+
+        for (size_t h = 0; h < player_equipment.hand_slots.size(); h++)
+        {
+            if (player_equipment.hand_slots[h].cooldown_timer > 0)
+            {
+                player_equipment.hand_slots[h].cooldown_timer--;
+            }
+        }
+
+        data.energy += gamerules.energy_regen_tick;
 
         if (!potok_cr.empty() && !data.energy_locked)
         {
             data.energy -= 1;
-            giveCraftedResult(tik_crawt(data.sped_crawt));
+            unsigned curCraftOutId = (unsigned)potok_cr.front().out1.id;
+            giveCraftedResult(tik_crawt(effCraftSpeed));
+
+            std::vector<EquipmentActionOutput> craftActions;
+            player_equipment.NotifyEvent(EquipTriggerEvent::ON_CRAFT_QUEUE_TICK,
+                data.hp, effMaxHp, data.energy, effMaxEn, data.weapon_heat, gamerules.max_heat,
+                0, data.xyz, data.view_dir, mob_manager.GetActiveMobs(),
+                true, curCraftOutId, craftActions);
+            for (const auto& act : craftActions)
+            {
+                if (act.fired_mob_attack)
+                {
+                    mob_manager.SpawnPlayerConfiguredAttack(act.mob_id, act.attack_slot, act.origin, act.direction, gamerules.damage_mult + player_equipment.bonus_damage_mult);
+                }
+            }
         }
 
         if (!anyMenuOpen)
         {
-            bool isMoving =IsActionDown(ACT_MOVE_FWD) || IsActionDown(ACT_MOVE_BACK) || IsActionDown(ACT_MOVE_LEFT) || IsActionDown(ACT_MOVE_RIGHT);
+            bool isMoving = IsActionDown(ACT_MOVE_FWD) || IsActionDown(ACT_MOVE_BACK) || IsActionDown(ACT_MOVE_LEFT) || IsActionDown(ACT_MOVE_RIGHT);
             bool wantsSprint = IsActionDown(ACT_SPRINT);
             bool isSprinting = isMoving && wantsSprint && !data.energy_locked;
 
-            if (isSprinting) data.energy -= 3;
-            else if (isMoving) data.energy -= 1;
+            if (isSprinting) data.energy -= gamerules.energy_cost_sprint;
+            else if (isMoving) data.energy -= gamerules.energy_cost_move;
 
             if (data.is_scanning && !data.energy_locked && data.energy > 0)
             {
-                data.energy -= 3; // Высокий расход энергии на работу сканера (80 ед./сек)
+                data.energy -= gamerules.energy_cost_scan;
             }
 
-            if (IsActionDown(ACT_MINE) && !data.energy_locked && data.energy > 0)
+            if (IsEquippedMiningToolActive() && !data.energy_locked && data.energy > 0)
             {
                 data.energy -= 1;
                 data.heat_idle_timer = 0.0f;
@@ -1064,7 +1416,7 @@ void gg::open_bacpac()
                 if (data.mining_heat_ticks >= 10)
                 {
                     data.mining_heat_ticks = 0;
-                    if (data.weapon_heat < 15) data.weapon_heat++;
+                    if (data.weapon_heat < gamerules.max_heat) data.weapon_heat++;
                 }
             }
             else
@@ -1091,30 +1443,61 @@ void gg::open_bacpac()
             if (data.mine_wait_ticks < 0.0f) data.mine_wait_ticks = 0.0f;
         }
 
-        if (data.heat_idle_timer >= 1.0f && data.weapon_heat > 0 && !anyMenuOpen)
+        float coolInterval = (gamerules.heat_cool_interval > 0.05f) ? gamerules.heat_cool_interval : 1.0f;
+        if (data.heat_idle_timer >= coolInterval && data.weapon_heat > 0 && !anyMenuOpen)
         {
             data.weapon_heat--;
         }
 
-        // Контроль 100% перегрева (15/15): нанесение 10% урона от max_hp с защитой от повтора
-        if (data.weapon_heat >= 15)
+        if (data.weapon_heat >= gamerules.max_heat)
         {
             if (!overheat_damage_triggered)
             {
                 overheat_damage_triggered = true;
                 int prevHp = data.hp;
-                int dmg = std::max(1, (max_hp * 10) / 100);
+                int dmg = std::max(1, (effMaxHp * 10) / 100);
                 data.hp = (data.hp > dmg) ? (data.hp - dmg) : 0;
                 UpdateDamageAndCracks(prevHp);
             }
         }
-        else if (data.weapon_heat < 15)
+        else if (data.weapon_heat < gamerules.max_heat)
         {
             overheat_damage_triggered = false;
         }
 
-        if (data.energy > data.max_energy) data.energy = data.max_energy;
+        if (data.energy > effMaxEn) data.energy = effMaxEn;
         if (data.energy < 0) data.energy = 0;
+
+        if (data.energy != prevEnergy)
+        {
+            std::vector<EquipmentActionOutput> enActions;
+            player_equipment.NotifyEvent(EquipTriggerEvent::ON_ENERGY_CHANGED,
+                data.hp, effMaxHp, data.energy, effMaxEn, data.weapon_heat, gamerules.max_heat,
+                0, data.xyz, data.view_dir, mob_manager.GetActiveMobs(),
+                !potok_cr.empty(), potok_cr.empty() ? 0u : (unsigned)potok_cr.front().out1.id, enActions);
+            for (const auto& act : enActions)
+            {
+                if (act.fired_mob_attack)
+                {
+                    mob_manager.SpawnPlayerConfiguredAttack(act.mob_id, act.attack_slot, act.origin, act.direction, gamerules.damage_mult + player_equipment.bonus_damage_mult);
+                }
+            }
+        }
+        if (data.weapon_heat != prevHeat)
+        {
+            std::vector<EquipmentActionOutput> heatActions;
+            player_equipment.NotifyEvent(EquipTriggerEvent::ON_HEAT_CHANGED,
+                data.hp, effMaxHp, data.energy, effMaxEn, data.weapon_heat, gamerules.max_heat,
+                0, data.xyz, data.view_dir, mob_manager.GetActiveMobs(),
+                !potok_cr.empty(), potok_cr.empty() ? 0u : (unsigned)potok_cr.front().out1.id, heatActions);
+            for (const auto& act : heatActions)
+            {
+                if (act.fired_mob_attack)
+                {
+                    mob_manager.SpawnPlayerConfiguredAttack(act.mob_id, act.attack_slot, act.origin, act.direction, gamerules.damage_mult + player_equipment.bonus_damage_mult);
+                }
+            }
+        }
 
         if (data.energy <= 10) data.energy_locked = true;
         else if (data.energy > 50) data.energy_locked = false;
@@ -1147,7 +1530,7 @@ void gg::open_bacpac()
         Vector3 safeDropPos = Vector3Add(data.xyz, Vector3Scale(data.view_dir, 4.0f));
         safeDropPos.y -= 0.5f;
         int s = inv.update_drag_and_drop(safeDropPos);
-        inv.draw();
+        inv.draw(safeDropPos);
 
         int selected_craft = inv.draw_craft_list(cr);
         if (selected_craft != -1 && selected_craft < (int)cr.size())
@@ -1645,9 +2028,89 @@ void gg::draw(const Model& laser_m, const Model& boom_m) const
     DrawSpaceDust();
     UpdateAndDrawImpactDebris(data.camera);
 
-    Vector3 forward = Vector3Normalize(Vector3Subtract(data.camera.target, data.camera.position));
-    Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, data.camera.up));
+    Vector3 forward = (Vector3LengthSqr(data.view_dir) > 0.0001f) ? Vector3Normalize(data.view_dir) : Vector3{ 0.0f, 0.0f, 1.0f };
+    Vector3 camUp = (Vector3LengthSqr(data.camera.up) > 0.0001f) ? Vector3Normalize(data.camera.up) : Vector3{ 0.0f, 1.0f, 0.0f };
+    Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, camUp));
     Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
+
+    // 1. Отрисовка 3D-модели персонажа с анимацией из .glb (в режимах от 3-го лица)
+    if (view_mode != CameraViewMode::FIRST_PERSON)
+    {
+        std::string chosenModel = gamerules.model_idle;
+        float speed = Vector3Length(data.speed_enertion);
+        if (hurt_anim_timer > 0.0f && gamerules.model_hurt != "none")
+        {
+            chosenModel = gamerules.model_hurt;
+        }
+        else if (speed > 0.45f)
+        {
+            Vector3 moveDir = Vector3Scale(data.speed_enertion, 1.0f / speed);
+            float fDot = Vector3DotProduct(moveDir, forward);
+            float rDot = Vector3DotProduct(moveDir, right);
+            bool isSprint = IsActionDown(ACT_SPRINT) && speed > gamerules.base_speed * 1.1f;
+
+            if (isSprint && gamerules.model_move_sprint != "none") chosenModel = gamerules.model_move_sprint;
+            else if (fDot > 0.45f && rDot > 0.45f && gamerules.model_move_fr != "none") chosenModel = gamerules.model_move_fr;
+            else if (fDot > 0.45f && rDot < -0.45f && gamerules.model_move_fl != "none") chosenModel = gamerules.model_move_fl;
+            else if (fDot < -0.45f && rDot > 0.45f && gamerules.model_move_br != "none") chosenModel = gamerules.model_move_br;
+            else if (fDot < -0.45f && rDot < -0.45f && gamerules.model_move_bl != "none") chosenModel = gamerules.model_move_bl;
+            else if (fDot >= 0.45f && gamerules.model_move_fwd != "none") chosenModel = gamerules.model_move_fwd;
+            else if (fDot <= -0.45f && gamerules.model_move_back != "none") chosenModel = gamerules.model_move_back;
+            else if (rDot >= 0.45f && gamerules.model_move_right != "none") chosenModel = gamerules.model_move_right;
+            else if (rDot <= -0.45f && gamerules.model_move_left != "none") chosenModel = gamerules.model_move_left;
+        }
+
+        AnimatedGlbModel* charMdl = GetOrLoadAnimatedGlb(chosenModel);
+        if (charMdl != nullptr)
+        {
+            Matrix rotMat = MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up);
+            rotMat = MatrixInvert(rotMat);
+            Matrix transMat = MatrixTranslate(data.xyz.x, data.xyz.y, data.xyz.z);
+            UpdateAndDrawAnimatedGlb(charMdl, player_model_anim_time, 1.0f, MatrixMultiply(rotMat, transMat), WHITE);
+        }
+    }
+
+    // 2. Отрисовка экипированных 3D-моделей рук со смещением согласно углу слота на круге и face_fx перед камерой
+    std::vector<size_t> hDefs;
+    for (size_t h = 0; h < player_equipment.hand_slots.size(); h++)
+    {
+        EquippedHandSlot& hs = player_equipment.hand_slots[h];
+        if (hs.item.id == 0 || hs.item.predmet == 0) continue;
+        if (player_equipment.FindHandDefIndices((unsigned)hs.item.id, hDefs) == 0) continue;
+
+        const HandAbilityDef& def = hand_defs[hDefs[0]];
+        float angleRad = PI;
+        if (player_equipment.hand_slot_count == 2) angleRad = (h == 0) ? PI : 0.0f;
+        else if (player_equipment.hand_slot_count >= 3) angleRad = -PI * 0.5f + (2.0f * PI * (float)h) / (float)player_equipment.hand_slot_count;
+
+        Vector3 handScreenOffset = Vector3Add(
+            Vector3Scale(right, std::cos(angleRad) * 0.48f),
+            Vector3Scale(up, -std::sin(angleRad) * 0.34f - 0.14f)
+        );
+        Vector3 handWorldPos = Vector3Add(Vector3Add(data.xyz, Vector3Scale(forward, 0.65f)), handScreenOffset);
+
+        const std::string& handModelPath = (hs.fire_anim_timer > 0.0f && def.model_fire != "none") ? def.model_fire : def.model_idle;
+        AnimatedGlbModel* handMdl = GetOrLoadAnimatedGlb(handModelPath);
+        if (handMdl != nullptr)
+        {
+            Matrix rotMat = MatrixInvert(MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up));
+            Matrix transMat = MatrixTranslate(handWorldPos.x, handWorldPos.y, handWorldPos.z);
+            UpdateAndDrawAnimatedGlb(handMdl, hs.model_anim_time, 1.2f, MatrixMultiply(rotMat, transMat), WHITE);
+        }
+
+        if (hs.face_fx_timer > 0.0f && def.model_face_fx != "none")
+        {
+            AnimatedGlbModel* fxMdl = GetOrLoadAnimatedGlb(def.model_face_fx);
+            if (fxMdl != nullptr)
+            {
+                Vector3 fxPos = Vector3Add(data.camera.position, Vector3Scale(forward, 0.52f));
+                Matrix rotMat = MatrixInvert(MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up));
+                Matrix transMat = MatrixTranslate(fxPos.x, fxPos.y, fxPos.z);
+                float fxTime = 0.0f;
+                UpdateAndDrawAnimatedGlb(fxMdl, fxTime, 1.5f, MatrixMultiply(rotMat, transMat), WHITE);
+            }
+        }
+    }
 
     Vector3 gunPos = Vector3Add(data.camera.position, Vector3Scale(forward, 0.6f));
     gunPos = Vector3Add(gunPos, Vector3Scale(right, -0.45f));
@@ -1671,8 +2134,8 @@ void gg::draw(const Model& laser_m, const Model& boom_m) const
         mine_debris_cooldown = std::max(0.0f, mine_debris_cooldown - drawDt);
     }
 
-    // Отрисовка луча ручного бура (добычи) при зажатии ACT_MINE
-    if (IsActionDown(ACT_MINE) && !data.energy_locked && data.energy > 0)
+    // Отрисовка луча ручного бура (добычи) при активности экипированного бурового инструмента
+    if (IsEquippedMiningToolActive() && !data.energy_locked && data.energy > 0)
     {
         Ray mineRay = { data.camera.position, forward };
         float hitDist = 100.0f;

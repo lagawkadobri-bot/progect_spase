@@ -11,6 +11,7 @@ extern GridTarget opened_inserter_target;
 extern bool has_opened_inserter;
 
 void LoadFluidsData();
+void RegisterFluidItem(unsigned item_id);
 bool is_fluid_item(unsigned item_id);
 
 void LoadConveyorsData();

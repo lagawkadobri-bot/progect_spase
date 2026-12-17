@@ -37,6 +37,8 @@ struct TechNode
     std::vector<unsigned> unlock_crafts;
     std::vector<unsigned> unlock_factories;
     std::vector<unsigned> unlock_sciences;
+    int unlock_core_slots = 0;
+    int unlock_hand_slots = 0;
 
     bool need_science = false;
     bool need_items = false;

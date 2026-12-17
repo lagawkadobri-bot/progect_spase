@@ -897,7 +897,7 @@ return true;
 }
 return false;
 }
-bool MobManager::DamageMob(uint64_t mobUid, int incomingDamage, Vector3 hitPos, MobUpdateResult* outResult)
+bool MobManager::DamageMob(uint64_t mobUid, int incomingDamage, Vector3 hitPos, MobUpdateResult* outResult, bool isPlayerAttack)
 {
 for (size_t i = 0; i < active_mobs.size(); ++i)
 {
@@ -971,6 +971,8 @@ if (mob.hp <= 0)
         ev.pos = mob.pos;
         ev.chunk = WorldToChunkCoord(mob.pos);
         outResult->death_events.push_back(ev);
+        if (isPlayerAttack)
+            outResult->any_mob_killed_by_player = true;
     }
     uid_to_index.erase(mob.uid);
     if (i + 1 < active_mobs.size())
@@ -1002,7 +1004,7 @@ const MobType* type = GetMobType(mob.type_id);
 if (!type) continue;
 if (CheckSegmentHitbox(mob, *type, prevPos, shot.pos, 0.35f))
 {
-DamageMob(mob.uid, shotDamage, shot.pos, &outResult);
+DamageMob(mob.uid, shotDamage, shot.pos, &outResult, true);
 hitAny = true;
 break;
 }
@@ -1013,6 +1015,134 @@ else
 ++s;
 }
 }
+
+void MobManager::SpawnPlayerConfiguredAttack(int mobTypeId, int attackSlot, Vector3 origin, Vector3 direction, float damageMult)
+{
+    FireExternalMobAttack(mobTypeId, attackSlot, origin, direction, Vector3{ 0.0f, 1.0f, 0.0f }, damageMult, 0);
+}
+
+void MobManager::FireExternalMobAttack(int mobTypeId, int attackSlot1to3, Vector3 originPos, Vector3 aimDir, Vector3 upVec, float damageMult, uint64_t ownerUid)
+{
+    int slotIdx = attackSlot1to3 - 1;
+    if (slotIdx < 0 || slotIdx >= 3)
+        return;
+
+    const MobType* type = GetMobType(mobTypeId);
+    if (!type)
+        return;
+
+    const MobAttackConfig& slot = type->attacks[slotIdx];
+    if (!slot.enabled)
+        return;
+
+    PlayCachedSound(slot.shoot_sound_path);
+
+    Vector3 f = Vector3Normalize(aimDir);
+    if (Vector3LengthSqr(f) < 0.0001f)
+        f = { 1.0f, 0.0f, 0.0f };
+
+    Vector3 u = Vector3Normalize(upVec);
+    if (Vector3LengthSqr(u) < 0.0001f)
+        u = { 0.0f, 1.0f, 0.0f };
+
+    Vector3 r = Vector3CrossProduct(f, u);
+    if (Vector3LengthSqr(r) < 0.0001f)
+    {
+        Vector3 alt = (std::fabs(f.y) < 0.9f) ? Vector3{ 0.0f, 1.0f, 0.0f } : Vector3{ 0.0f, 0.0f, 1.0f };
+        r = Vector3CrossProduct(f, alt);
+    }
+    r = Vector3Normalize(r);
+    u = Vector3Normalize(Vector3CrossProduct(r, f));
+
+    int count = std::max(1, slot.projectile_count.Roll());
+    for (int i = 0; i < count; ++i)
+    {
+        float yawRad = slot.spread_x.RollDeg() * DEG2RAD;
+        float pitchRad = slot.spread_y.RollDeg() * DEG2RAD;
+        Vector3 dirYaw = Vector3RotateByAxisAngle(f, u, yawRad);
+        Vector3 dirFinal = Vector3Normalize(Vector3RotateByAxisAngle(dirYaw, r, pitchRad));
+
+        float rolledRange = std::max(0.0f, slot.max_range.Roll());
+        if (rolledRange <= 0.0001f)
+            continue;
+
+        int baseDmg = slot.damage.Roll();
+        int scaledDmg = (int)std::round((float)baseDmg * damageMult);
+        if (baseDmg > 0 && damageMult > 0.0f && scaledDmg < 1)
+            scaledDmg = 1;
+
+        MobProjectile proj;
+        proj.id = next_proj_uid++;
+        proj.owner_mob_uid = ownerUid;
+        proj.owner_type_id = 0; // Пометка: снаряд выпущен игроком/модулем игрока
+        proj.attack_slot = attackSlot1to3;
+        proj.pos = originPos;
+        proj.dir = dirFinal;
+        proj.speed = std::max(1.0f, slot.projectile_speed.Roll());
+        proj.radius = std::max(0.05f, slot.projectile_radius);
+        proj.damage = scaledDmg;
+        proj.max_distance = rolledRange;
+        proj.traveled_distance = 0.0f;
+        proj.summon_mob_id = 0;
+        proj.summon_trigger = 0;
+        projectiles.push_back(proj);
+    }
+}
+
+bool MobManager::HasMobInRadius(Vector3 center, float radius, int targetMobTypeId) const
+{
+    if (radius <= 0.0f || active_mobs.empty() || spatial_grid.empty())
+        return false;
+
+    const float radiusSq = radius * radius;
+    GridPos minCell = WorldToMobSpatialCell({ center.x - radius, center.y - radius, center.z - radius });
+    GridPos maxCell = WorldToMobSpatialCell({ center.x + radius, center.y + radius, center.z + radius });
+
+    for (int cx = minCell.x; cx <= maxCell.x; ++cx)
+    {
+        for (int cy = minCell.y; cy <= maxCell.y; ++cy)
+        {
+            for (int cz = minCell.z; cz <= maxCell.z; ++cz)
+            {
+                GridPos cellKey = { cx, cy, cz };
+                auto cellIt = spatial_grid.find(cellKey);
+                if (cellIt == spatial_grid.end())
+                    continue;
+
+                for (size_t idx : cellIt->second)
+                {
+                    if (idx >= active_mobs.size())
+                        continue;
+
+                    const MobInstance& mob = active_mobs[idx];
+                    const MobType* type = GetMobType(mob.type_id);
+                    if (!type)
+                        continue;
+
+                    if (type->max_hp > 0 && mob.hp <= 0)
+                        continue;
+
+                    if (targetMobTypeId == 0)
+                    {
+                        if (!ContainsId(type->aggressive_ids, 0))
+                            continue;
+                    }
+                    else
+                    {
+                        if (mob.type_id != targetMobTypeId)
+                            continue;
+                    }
+
+                    if (Vector3DistanceSqr(center, mob.pos) <= radiusSq)
+                        return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
 void MobManager::UpdateOrientation(MobInstance& mob, Vector3 desiredForward, Vector3 desiredUp, float dt)
 {
 Vector3 u = Vector3Normalize(desiredUp);
@@ -2091,11 +2221,12 @@ proj.traveled_distance += stepDist;
             }
         }
 
-if (!destroyProj)
+if (!destroyProj && proj.owner_type_id != 0)
 {
 float hitR = ctx.player_radius + proj.radius;
 if (Vector3DistanceSqr(proj.pos, ctx.player_pos) <= hitR * hitR)
 {
+
 MobDamagePlayerEvent ev;
 ev.attacker_uid = proj.owner_mob_uid;
 ev.attacker_type_id = proj.owner_type_id;
@@ -2146,7 +2277,8 @@ if (CheckSegmentHitbox(targetMob, *targetType, prevPos, proj.pos, proj.radius))
 {
 uint64_t hitTargetUid = targetMob.uid;
 Vector3 hitTargetPos = targetMob.pos;
-DamageMob(hitTargetUid, proj.damage, proj.pos, &outResult);
+bool isPlayerProj = (proj.owner_type_id == 0);
+DamageMob(hitTargetUid, proj.damage, proj.pos, &outResult, isPlayerProj);
 if (proj.damage > 0 && ownerType)
 {
 for (auto& owner : active_mobs)
