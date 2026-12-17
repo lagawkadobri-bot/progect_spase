@@ -594,9 +594,9 @@ void bloks::draw(const BuildGrid& g, GridPos anchor, const Camera3D& cam) const
     if (info && info->model != nullptr && info->model->meshCount > 0)
     {
         Matrix matOffsetScale = MatrixIdentity();
-        if (g_blockOffsetScaleMats.size() != 0 && type_id != g_blockOffsetScaleMats.size())
+        if (type_id < g_blockOffsetScaleMats.size())
         {
-            matOffsetScale = g_blockOffsetScaleMats.at(type_id);
+            matOffsetScale = g_blockOffsetScaleMats[type_id];
         }
         Matrix matRot = QuaternionToMatrix(fullRot);
         Matrix matPos = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);

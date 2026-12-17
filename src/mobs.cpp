@@ -250,13 +250,23 @@ namespace
             const BuildGrid& g = gPair.second;
             if (g.is_empty()) continue;
 
-            // Переводим сферу проверки в локальное пространство грида и отсекаем по кэшированному AABB базы
+            // Переводим сферу проверки в локальное пространство грида и отсекаем по кэшированному AABB базы (в метрах)
             Quaternion invRot = QuaternionInvert(g.rotation);
             Vector3 localCenter = Vector3RotateByQuaternion(Vector3Subtract(center, g.origin), invRot);
 
-            if (localCenter.x < g.bounds_min.x - maxQueryDist || localCenter.x > g.bounds_max.x + maxQueryDist ||
-                localCenter.y < g.bounds_min.y - maxQueryDist || localCenter.y > g.bounds_max.y + maxQueryDist ||
-                localCenter.z < g.bounds_min.z - maxQueryDist || localCenter.z > g.bounds_max.z + maxQueryDist)
+            GridPos bMin, bMax;
+            g.get_local_bounds(bMin, bMax);
+
+            const float minX = bMin.x * 10.0f - 5.0f - maxQueryDist;
+            const float maxX = bMax.x * 10.0f + 5.0f + maxQueryDist;
+            const float minY = bMin.y * 10.0f - 5.0f - maxQueryDist;
+            const float maxY = bMax.y * 10.0f + 5.0f + maxQueryDist;
+            const float minZ = bMin.z * 10.0f - 5.0f - maxQueryDist;
+            const float maxZ = bMax.z * 10.0f + 5.0f + maxQueryDist;
+
+            if (localCenter.x < minX || localCenter.x > maxX ||
+                localCenter.y < minY || localCenter.y > maxY ||
+                localCenter.z < minZ || localCenter.z > maxZ)
             {
                 continue;
             }
@@ -378,16 +388,19 @@ void MobManager::Unload()
     }
     sound_cache.clear();
 
-    if (fallback_sphere_model.meshCount > 0)
+    auto UnloadStaticPrimitive = [](Model& mdl)
     {
-        UnloadModel(fallback_sphere_model);
-        fallback_sphere_model = Model{ 0 };
-    }
-    if (fallback_cube_model.meshCount > 0)
-    {
-        UnloadModel(fallback_cube_model);
-        fallback_cube_model = Model{ 0 };
-    }
+        if (mdl.meshCount > 0)
+        {
+            UnloadModel(mdl);
+            mdl = Model{ 0 };
+        }
+    };
+    UnloadStaticPrimitive(fallback_sphere_red_model);
+    UnloadStaticPrimitive(fallback_sphere_lime_model);
+    UnloadStaticPrimitive(fallback_sphere_purple_model);
+    UnloadStaticPrimitive(fallback_cube_orange_model);
+    UnloadStaticPrimitive(fallback_cube_maroon_model);
 
     spatial_grid.clear();
     uid_to_index.clear();
@@ -2279,8 +2292,12 @@ return result;
         {
             if (Vector3DistanceSqr(active_mobs[i].pos, ctx.player_pos) > effectiveDespawnSq)
             {
+                uid_to_index.erase(active_mobs[i].uid);
                 if (i + 1 < active_mobs.size())
+                {
                     active_mobs[i] = std::move(active_mobs.back());
+                    uid_to_index[active_mobs[i].uid] = i;
+                }
                 active_mobs.pop_back();
             }
             else
@@ -2309,6 +2326,16 @@ return result;
             sim_mob_indices.push_back(i);
     }
 
+    // Прогреваем кэш границ и solid_cells всех непустых платформ в главном потоке до запуска многопоточного ИИ
+    for (auto& gPair : world_grids)
+    {
+        if (!gPair.second.is_empty())
+        {
+            GridPos bMin, bMax;
+            gPair.second.get_local_bounds(bMin, bMax);
+        }
+    }
+
     // Координация групповых рейдов (определение танка авангарда, скорости группы и сигнала к штурму)
     UpdateRaidsCoordination(ctx.dt);
 
@@ -2319,18 +2346,13 @@ return result;
         if (ai_scratch_pool.size() < workerCount + 1)
             ai_scratch_pool.resize(workerCount + 1);
 
-        g_jobSystem.ParallelFor(sim_mob_indices.size(), [&](uint64_t startIdx, uint64_t endIdx)
+        g_jobSystem.ParallelFor(sim_mob_indices.size(), [&](size_t idx, size_t workerId)
         {
-            size_t slot = std::hash<std::thread::id>{}(std::this_thread::get_id()) % ai_scratch_pool.size();
-            MobAIScratch& scratch = ai_scratch_pool[slot];
-
-            for (uint64_t k = startIdx; k < endIdx; ++k)
-            {
-                size_t mobIdx = sim_mob_indices[(size_t)k];
-                const MobType* type = GetMobType(active_mobs[mobIdx].type_id);
-                if (!type) continue;
-                UpdateMobAI(mobIdx, active_mobs[mobIdx], *type, ctx, result, &scratch);
-            }
+            MobAIScratch& scratch = ai_scratch_pool[workerId % ai_scratch_pool.size()];
+            size_t mobIdx = sim_mob_indices[idx];
+            const MobType* type = GetMobType(active_mobs[mobIdx].type_id);
+            if (!type) return;
+            UpdateMobAI(mobIdx, active_mobs[mobIdx], *type, ctx, result, &scratch);
         });
 
         // Сливаем отложенные звуки, проджектайлы, спавны миньонов и запросы рейдов в главном потоке
@@ -2446,38 +2468,60 @@ void MobManager::Draw3D(const Camera3D& cam, float enemyRenderDist) const
         }
         else
         {
-            if (fallback_sphere_model.meshCount == 0)
+            auto EnsureSphereModel = [](Model& mdl, Color col) -> Model*
             {
-                fallback_sphere_model = LoadModelFromMesh(GenMeshSphere(1.0f, 10, 10));
-            }
-            if (fallback_cube_model.meshCount == 0)
-            {
-                fallback_cube_model = LoadModelFromMesh(GenMeshCube(1.0f, 1.0f, 1.0f));
-            }
+                if (mdl.meshCount == 0)
+                {
+                    mdl = LoadModelFromMesh(GenMeshSphere(1.0f, 10, 10));
+                    if (mdl.meshCount > 0 && mdl.materialCount > 0)
+                        mdl.materials[0].maps[MATERIAL_MAP_DIFFUSE].color = col;
+                }
+                return (mdl.meshCount > 0) ? &mdl : nullptr;
+            };
 
-            if (type->hitbox_type == MobHitboxType::SPHERE && fallback_sphere_model.meshCount > 0)
+            auto EnsureCubeModel = [](Model& mdl, Color col) -> Model*
             {
-                float r = type->hitbox_radius * TEMP_VISUAL_SCALE;
-                Matrix matScale = MatrixScale(r, r, r);
-                Matrix matTrans = MatrixTranslate(mob.pos.x, mob.pos.y, mob.pos.z);
-                Matrix fullMat = MatrixMultiply(matScale, matTrans);
-                g_instancedBatcher.Submit(&fallback_sphere_model, fullMat, mob.pos, boundingRadius, cam);
+                if (mdl.meshCount == 0)
+                {
+                    mdl = LoadModelFromMesh(GenMeshCube(1.0f, 1.0f, 1.0f));
+                    if (mdl.meshCount > 0 && mdl.materialCount > 0)
+                        mdl.materials[0].maps[MATERIAL_MAP_DIFFUSE].color = col;
+                }
+                return (mdl.meshCount > 0) ? &mdl : nullptr;
+            };
+
+            if (type->hitbox_type == MobHitboxType::SPHERE)
+            {
+                Model* sphereMdl = (type->max_hp == 0)
+                    ? EnsureSphereModel(fallback_sphere_purple_model, PURPLE)
+                    : EnsureSphereModel(fallback_sphere_red_model, RED);
+
+                if (sphereMdl)
+                {
+                    float r = type->hitbox_radius * TEMP_VISUAL_SCALE;
+                    Matrix matScale = MatrixScale(r, r, r);
+                    Matrix matTrans = MatrixTranslate(mob.pos.x, mob.pos.y, mob.pos.z);
+                    Matrix fullMat = MatrixMultiply(matScale, matTrans);
+                    g_instancedBatcher.Submit(sphereMdl, fullMat, mob.pos, boundingRadius, cam);
+                }
             }
-            else if (fallback_cube_model.meshCount > 0)
+            else
             {
-                Vector3 scaledSize = Vector3Scale(type->hitbox_size, TEMP_VISUAL_SCALE);
-                Matrix matScale = MatrixScale(scaledSize.x, scaledSize.y, scaledSize.z);
-                Matrix matRot = QuaternionToMatrix(mob.orientation);
-                Matrix matTrans = MatrixTranslate(mob.pos.x, mob.pos.y, mob.pos.z);
-                Matrix fullMat = MatrixMultiply(MatrixMultiply(matScale, matRot), matTrans);
-                g_instancedBatcher.Submit(&fallback_cube_model, fullMat, mob.pos, boundingRadius, cam);
+                Model* cubeMdl = (type->env == MobEnvironment::PLANET)
+                    ? EnsureCubeModel(fallback_cube_orange_model, ORANGE)
+                    : EnsureCubeModel(fallback_cube_maroon_model, MAROON);
+
+                if (cubeMdl)
+                {
+                    Vector3 scaledSize = Vector3Scale(type->hitbox_size, TEMP_VISUAL_SCALE);
+                    Matrix matScale = MatrixScale(scaledSize.x, scaledSize.y, scaledSize.z);
+                    Matrix matRot = QuaternionToMatrix(mob.orientation);
+                    Matrix matTrans = MatrixTranslate(mob.pos.x, mob.pos.y, mob.pos.z);
+                    Matrix fullMat = MatrixMultiply(MatrixMultiply(matScale, matRot), matTrans);
+                    g_instancedBatcher.Submit(cubeMdl, fullMat, mob.pos, boundingRadius, cam);
+                }
             }
         }
-    }
-
-    if (!projectiles.empty() && fallback_sphere_model.meshCount == 0)
-    {
-        fallback_sphere_model = LoadModelFromMesh(GenMeshSphere(1.0f, 10, 10));
     }
 
     for (const auto& proj : projectiles)
@@ -2489,12 +2533,36 @@ void MobManager::Draw3D(const Camera3D& cam, float enemyRenderDist) const
         if (Vector3DistanceSqr(cam.position, proj.pos) > renderLimitSq)
             continue;
 
-        if (fallback_sphere_model.meshCount > 0)
+        Model* projMdl = nullptr;
+        if (proj.damage < 0)
+        {
+            if (fallback_sphere_lime_model.meshCount == 0)
+            {
+                fallback_sphere_lime_model = LoadModelFromMesh(GenMeshSphere(1.0f, 10, 10));
+                if (fallback_sphere_lime_model.meshCount > 0 && fallback_sphere_lime_model.materialCount > 0)
+                    fallback_sphere_lime_model.materials[0].maps[MATERIAL_MAP_DIFFUSE].color = LIME;
+            }
+            if (fallback_sphere_lime_model.meshCount > 0)
+                projMdl = &fallback_sphere_lime_model;
+        }
+        else
+        {
+            if (fallback_sphere_red_model.meshCount == 0)
+            {
+                fallback_sphere_red_model = LoadModelFromMesh(GenMeshSphere(1.0f, 10, 10));
+                if (fallback_sphere_red_model.meshCount > 0 && fallback_sphere_red_model.materialCount > 0)
+                    fallback_sphere_red_model.materials[0].maps[MATERIAL_MAP_DIFFUSE].color = RED;
+            }
+            if (fallback_sphere_red_model.meshCount > 0)
+                projMdl = &fallback_sphere_red_model;
+        }
+
+        if (projMdl)
         {
             Matrix matScale = MatrixScale(projVisualRadius, projVisualRadius, projVisualRadius);
             Matrix matTrans = MatrixTranslate(proj.pos.x, proj.pos.y, proj.pos.z);
             Matrix fullMat = MatrixMultiply(matScale, matTrans);
-            g_instancedBatcher.Submit(&fallback_sphere_model, fullMat, proj.pos, projVisualRadius, cam);
+            g_instancedBatcher.Submit(projMdl, fullMat, proj.pos, projVisualRadius, cam);
         }
     }
 

@@ -1,3 +1,4 @@
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 # --- SETTINGS ---
 $GIT_NAME = "lagawkadobri-bot"
 $GIT_EMAIL = "lagawkadobri@gmail.com"
@@ -7,7 +8,7 @@ git config user.name $GIT_NAME
 git config user.email $GIT_EMAIL
 
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-$commitMessage = "оптимизацыя + настройки: $timestamp"
+$commitMessage = "mini fix"
 
 Write-Host "Adding files..." -ForegroundColor Cyan
 git add -A

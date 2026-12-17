@@ -331,9 +331,12 @@ private:
     std::unordered_map<std::string, Model> model_cache;
     std::unordered_map<std::string, Sound> sound_cache;
 
-    // Статические модели примитивов для пакетного GPU-инстансинга снарядов и заглушек
-    mutable Model fallback_sphere_model = { 0 };
-    mutable Model fallback_cube_model = { 0 };
+    // Статические модели примитивов с цветами материалов для пакетного GPU-инстансинга снарядов и заглушек
+    mutable Model fallback_sphere_red_model = { 0 };    // Вражеские снаряды и обычные сферические мобы (RED)
+    mutable Model fallback_sphere_lime_model = { 0 };   // Лечащие снаряды (LIME)
+    mutable Model fallback_sphere_purple_model = { 0 }; // Бессмертные сферические заглушки (PURPLE)
+    mutable Model fallback_cube_orange_model = { 0 };   // Планетные кубические заглушки (ORANGE)
+    mutable Model fallback_cube_maroon_model = { 0 };   // Космические кубические заглушки (MAROON)
 
     // Пространственная хеш-сетка (ячейка 40м) и индекс поиска мобов по UID за O(1)
     std::unordered_map<GridPos, std::vector<size_t>, GridPosHash> spatial_grid;
