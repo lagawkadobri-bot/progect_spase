@@ -36,26 +36,16 @@ static PlayerAudioBank player_audio;
 
 static Sound TryLoadSoundSafe(const char* filename)
 {
-    if (!IsAudioDeviceReady()) return Sound{ 0 };
+    if (!IsAudioDeviceReady() || filename == nullptr) return Sound{ 0 };
 
-    std::vector<std::string> candidates;
-    if (!active_mod_dir.empty())
-    {
-        candidates.push_back((active_mod_dir / "sounds" / filename).u8string());
-    }
-    candidates.push_back(std::string("sounds/") + filename);
-    candidates.push_back(std::string("../sounds/") + filename);
-    candidates.push_back(std::string("../../sounds/") + filename);
-    candidates.push_back(std::string("assets/sounds/") + filename);
-    candidates.push_back(std::string("../assets/sounds/") + filename);
+    std::string resolved = ResolveModAssetPath(std::string("sounds/") + filename);
+    if (resolved.empty()) resolved = ResolveModAssetPath(std::string("assets/sounds/") + filename);
+    if (resolved.empty()) resolved = ResolveModAssetPath(filename);
 
-    for (const std::string& path : candidates)
+    if (!resolved.empty())
     {
-        if (FileExists(path.c_str()))
-        {
-            Sound s = LoadSound(path.c_str());
-            if (s.frameCount > 0) return s;
-        }
+        Sound s = LoadSound(resolved.c_str());
+        if (s.frameCount > 0) return s;
     }
     return Sound{ 0 };
 }
@@ -848,7 +838,7 @@ void gg::move()
         }
 
         // 3. ОПТИМИЗИРОВАННАЯ ПРОВЕРКА СТОЛКНОВЕНИЙ В ОКРЕСТНОСТИ 3x3x3 ЧАНКОВ ВОКРУГ ИГРОКА
-        const float playerRadius = 1.5f;
+        const float playerRadius = GetCurrentRadius();
         bool hardHitOccurred = false;
         bool softHitOccurred = false;
 
@@ -2063,10 +2053,13 @@ void gg::draw(const Model& laser_m, const Model& boom_m) const
         AnimatedGlbModel* charMdl = GetOrLoadAnimatedGlb(chosenModel);
         if (charMdl != nullptr)
         {
+            float pScale = GetPlayerScaleMult();
+            Matrix scaleMat = MatrixScale(pScale, pScale, pScale);
             Matrix rotMat = MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up);
             rotMat = MatrixInvert(rotMat);
             Matrix transMat = MatrixTranslate(data.xyz.x, data.xyz.y, data.xyz.z);
-            UpdateAndDrawAnimatedGlb(charMdl, player_model_anim_time, 1.0f, MatrixMultiply(rotMat, transMat), WHITE);
+            Matrix worldMat = MatrixMultiply(MatrixMultiply(scaleMat, rotMat), transMat);
+            UpdateAndDrawAnimatedGlb(charMdl, player_model_anim_time, 1.0f, worldMat, WHITE);
         }
     }
 

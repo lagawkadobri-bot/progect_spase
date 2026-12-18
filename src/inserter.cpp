@@ -48,9 +48,10 @@ void LoadInsertersData()
         info.max_hand_stack = (int8_t)(max_stack > 120 ? 120 : (max_stack < 1 ? 1 : max_stack));
         info.arc_height = arc_h;
 
-        if (model_path != "none" && std::filesystem::exists(model_path))
+        std::string resolved_path = (model_path != "none") ? ResolveModAssetPath(model_path) : "none";
+        if (resolved_path != "none" && std::filesystem::exists(resolved_path))
         {
-            auto cacheIt = loadedModelsCache.find(model_path);
+            auto cacheIt = loadedModelsCache.find(resolved_path);
             if (cacheIt != loadedModelsCache.end())
             {
                 info.model = cacheIt->second.model;
@@ -60,9 +61,9 @@ void LoadInsertersData()
             else
             {
                 CachedInserterModel entry;
-                entry.model = LoadModel(model_path.c_str());
-                entry.anims = LoadModelAnimations(model_path.c_str(), &entry.anim_count);
-                loadedModelsCache.emplace(model_path, entry);
+                entry.model = LoadModel(resolved_path.c_str());
+                entry.anims = LoadModelAnimations(resolved_path.c_str(), &entry.anim_count);
+                loadedModelsCache.emplace(resolved_path, entry);
 
                 info.model = entry.model;
                 info.anims = entry.anims;

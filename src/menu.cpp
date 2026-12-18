@@ -18,17 +18,29 @@ static bool DrawMenuButton(Rectangle rect, const char* label, bool enabled = tru
 
     Color fillCol = enabled ? Color{ 38, 48, 68, 235 } : Color{ 25, 28, 35, 180 };
     Color borderCol = enabled ? SKYBLUE : DARKGRAY;
-    Color textCol = enabled ? WHITE : GRAY;
+    Color textCol = enabled ? ui_theme.btn_text_normal : ui_theme.btn_text_disabled;
 
     if (hovered)
     {
         fillCol = Color{ 16, 20, 30, 250 };
         borderCol = GOLD;
-        textCol = GOLD;
+        textCol = ui_theme.btn_text_hover;
     }
 
-    DrawRectangleRec(rect, fillCol);
-    DrawRectangleLinesEx(rect, hovered ? 2.5f : 1.5f, borderCol);
+    Texture2D btnTex = { 0 };
+    if (!enabled) btnTex = ui_theme.tex_btn_disabled;
+    else if (hovered) btnTex = ui_theme.tex_btn_hover;
+    else btnTex = ui_theme.tex_btn_normal;
+
+    if (btnTex.id != 0)
+    {
+        DrawTexturePro(btnTex, { 0, 0, (float)btnTex.width, (float)btnTex.height }, rect, { 0, 0 }, 0.0f, WHITE);
+    }
+    else
+    {
+        DrawRectangleRec(rect, fillCol);
+        DrawRectangleLinesEx(rect, hovered ? 2.5f : 1.5f, borderCol);
+    }
 
     int fontSize = 20;
     Vector2 txtSize = (gameFont.texture.id != 0)
@@ -70,6 +82,14 @@ int RunMainMenuLoop(bool hasActiveSession)
         BeginDrawing();
             ClearBackground(Color{ 8, 10, 16, 255 });
 
+            if (ui_theme.tex_menu_bg.id != 0)
+            {
+                DrawTexturePro(ui_theme.tex_menu_bg,
+                               { 0, 0, (float)ui_theme.tex_menu_bg.width, (float)ui_theme.tex_menu_bg.height },
+                               { 0.0f, 0.0f, (float)screenW, (float)screenH },
+                               { 0, 0 }, 0.0f, WHITE);
+            }
+
             // Индикатор текущей активной сборки в углу
             DrawTextRu(TextFormat("Активная сборка: %s", active_mod_name.c_str()), 20, 18, 18, SKYBLUE);
 
@@ -81,12 +101,28 @@ int RunMainMenuLoop(bool hasActiveSession)
                 float startX = (screenW - btnW) * 0.5f;
                 float startY = screenH * 0.36f;
 
-                const char* title = "TEST SPACE";
-                int titleSize = 44;
-                Vector2 tSz = (gameFont.texture.id != 0)
-                    ? MeasureTextEx(gameFont, title, (float)titleSize, 1.0f)
-                    : Vector2{ (float)MeasureText(title, titleSize), (float)titleSize };
-                DrawTextRu(title, (int)((screenW - tSz.x) * 0.5f), (int)(startY - 110.0f), titleSize, GOLD);
+                if (ui_theme.tex_menu_title.id != 0)
+                {
+                    float maxLogoW = std::min((float)screenW * 0.65f, 640.0f);
+                    float maxLogoH = std::max(60.0f, startY - 36.0f);
+                    float scale = std::min(maxLogoW / (float)ui_theme.tex_menu_title.width,
+                                           maxLogoH / (float)ui_theme.tex_menu_title.height);
+                    float drawW = (float)ui_theme.tex_menu_title.width * scale;
+                    float drawH = (float)ui_theme.tex_menu_title.height * scale;
+                    DrawTexturePro(ui_theme.tex_menu_title,
+                                   { 0, 0, (float)ui_theme.tex_menu_title.width, (float)ui_theme.tex_menu_title.height },
+                                   { ((float)screenW - drawW) * 0.5f, startY - drawH - 22.0f, drawW, drawH },
+                                   { 0, 0 }, 0.0f, WHITE);
+                }
+                else
+                {
+                    const char* title = ui_theme.menu_title_text.c_str();
+                    int titleSize = 44;
+                    Vector2 tSz = (gameFont.texture.id != 0)
+                        ? MeasureTextEx(gameFont, title, (float)titleSize, 1.0f)
+                        : Vector2{ (float)MeasureText(title, titleSize), (float)titleSize };
+                    DrawTextRu(title, (int)((screenW - tSz.x) * 0.5f), (int)(startY - 110.0f), titleSize, GOLD);
+                }
 
                 if (DrawMenuButton({ startX, startY + 0 * (btnH + gap), btnW, btnH }, "Начать новую игру", !settingsOpen))
                 {

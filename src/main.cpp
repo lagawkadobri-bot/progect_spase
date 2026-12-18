@@ -16,7 +16,6 @@
 
 extern MobManager mob_manager;
 extern void UpdateBuildingLoopSounds(const Vector3& listenerPos, float dt);
-extern void RegisterFluidItem(unsigned item_id);
 static uint8_t build_turret_rotation = 0;
 
 
@@ -230,15 +229,21 @@ Font gameFont = { 0 };
 
 void LoadGameFont()
 {
+    if (gameFont.texture.id != 0)
+    {
+        UnloadFont(gameFont);
+        gameFont = { 0 };
+    }
+
     // Формируем список кодов символов: английский (32..126) + кириллица (1024..1279)
     int codepoints[512];
     int count = 0;
     for (int i = 32; i <= 126; i++) codepoints[count++] = i;
     for (int i = 1024; i <= 1279; i++) codepoints[count++] = i;
 
-    // Укажи путь к своему шрифту в assets/ или стандартному шрифту Windows
-    const char* fontPath = std::filesystem::exists("assets/font.ttf") 
-        ? "assets/font.ttf" 
+    std::string resolvedFont = ResolveModAssetPath("assets/font.ttf");
+    const char* fontPath = (!resolvedFont.empty() && std::filesystem::exists(resolvedFont))
+        ? resolvedFont.c_str()
         : "C:/Windows/Fonts/arial.ttf";
 
     gameFont = LoadFontEx(fontPath, 32, codepoints, count);
@@ -247,11 +252,15 @@ void LoadGameFont()
 
 void LoadMeteorTextures()
 {
+    for (size_t i = 1; i < meteor_textures.size(); i++)
+    {
+        if (meteor_textures[i].id != 0) UnloadTexture(meteor_textures[i]);
+    }
     meteor_textures.clear();
     meteor_textures.push_back({ 0 });
 
-    std::string folderPath = "assets/meteor";
-    if (!std::filesystem::exists(folderPath)) return;
+    std::string folderPath = ResolveModAssetPath("assets/meteor");
+    if (folderPath.empty() || !std::filesystem::exists(folderPath)) return;
 
     for (const auto& entry : std::filesystem::directory_iterator(folderPath))
     {
@@ -277,11 +286,15 @@ void LoadMeteorTextures()
 
 void LoadDropTextures()
 {
+    for (size_t i = 1; i < drop_textures.size(); i++)
+    {
+        if (drop_textures[i].id != 0) UnloadTexture(drop_textures[i]);
+    }
     drop_textures.clear();
     drop_textures.push_back({ 0 });
 
-    std::string folderPath = "assets/drop";
-    if (!std::filesystem::exists(folderPath)) return;
+    std::string folderPath = ResolveModAssetPath("assets/drop");
+    if (folderPath.empty() || !std::filesystem::exists(folderPath)) return;
 
     for (const auto& entry : std::filesystem::directory_iterator(folderPath))
     {
@@ -304,7 +317,6 @@ void LoadDropTextures()
                         SetTextureFilter(drop_textures[id], TEXTURE_FILTER_BILINEAR);
                     }
                 }
-
             }
             catch (...) {}
         }
@@ -337,6 +349,8 @@ unsigned GetItemMaxStack(unsigned itemId)
 
 void LoadItemsData()
 {
+    ClearFluidItems();
+
     for (size_t i = 1; i < item_textures.size(); i++)
     {
         if (item_textures[i].id != 0) UnloadTexture(item_textures[i]);
@@ -398,9 +412,9 @@ void LoadItemsData()
         item_pickup_sound_paths[id] = (pickupSound != "none") ? pickupSound : "";
         item_place_sound_paths[id]  = (placeSound != "none")  ? placeSound  : "";
 
-
         // Извлекаем имя файла без пути и без расширения, заменяем '_' на ' '
-        std::filesystem::path p = std::filesystem::u8path(texPath);
+        std::string resolvedTexPath = ResolveModAssetPath(texPath);
+        std::filesystem::path p = std::filesystem::u8path(resolvedTexPath);
         std::string displayName = p.stem().u8string();
         for (size_t k = 0; k < displayName.size(); k++)
         {
@@ -408,7 +422,7 @@ void LoadItemsData()
         }
         item_names[id] = displayName;
 
-        if (std::filesystem::exists(p))
+        if (!resolvedTexPath.empty() && std::filesystem::exists(p))
         {
             // Читаем байты файла через std::ifstream(p) — он корректно открывает русские пути в UTF-8 на Windows!
             std::ifstream imgFile(p, std::ios::binary | std::ios::ate);
@@ -548,38 +562,53 @@ Mesh CreateBillboardQuadMesh()
 
 static bool gameplay_assets_loaded = false;
 
-void EnsureGameplayAssetsLoaded()
+static void ReloadGameplayVisualAssets()
 {
-    if (gameplay_assets_loaded) return;
-    gameplay_assets_loaded = true;
+    if (inventori_texture.id != 0) { UnloadTexture(inventori_texture); inventori_texture = { 0 }; }
+    if (inventori_crawt.id != 0) { UnloadTexture(inventori_crawt); inventori_crawt = { 0 }; }
+    if (inventori_crawt_slot.id != 0) { UnloadTexture(inventori_crawt_slot); inventori_crawt_slot = { 0 }; }
+    if (hot.id != 0) { UnloadTexture(hot); hot = { 0 }; }
+    if (laser_texture.id != 0) { UnloadTexture(laser_texture); laser_texture = { 0 }; }
 
-    inventori_texture = LoadTexture("assets/inventori.png");
-    inventori_crawt = LoadTexture("assets/inventori_crawt.png");
-    inventori_crawt_slot = LoadTexture("assets/inventori_crawt_slot.png");
-    hot = LoadTexture("assets/hot.png");
+    if (dropModel.meshCount > 0) { UnloadModel(dropModel); dropModel = { 0 }; }
+    if (meteor3d.meshCount > 0) { UnloadModel(meteor3d); meteor3d = { 0 }; }
+    if (laserModel.meshCount > 0) { UnloadModel(laserModel); laserModel = { 0 }; }
+    if (laserBoomModel.meshCount > 0) { UnloadModel(laserBoomModel); laserBoomModel = { 0 }; }
 
-    LoadItemsData();
+    inventori_texture = LoadTexture(ResolveModAssetPath("assets/inventori.png").c_str());
+    inventori_crawt = LoadTexture(ResolveModAssetPath("assets/inventori_crawt.png").c_str());
+    inventori_crawt_slot = LoadTexture(ResolveModAssetPath("assets/inventori_crawt_slot.png").c_str());
+    hot = LoadTexture(ResolveModAssetPath("assets/hot.png").c_str());
+
     LoadDropTextures();
     LoadLabTextures();
     LoadUiTextures();
 
-    dropModel = LoadModel("assets/meteor.glb");
-    meteor3d = LoadModel("assets/meteor.glb");
+    dropModel = LoadModel(ResolveModAssetPath("assets/meteor.glb").c_str());
+    meteor3d = LoadModel(ResolveModAssetPath("assets/meteor.glb").c_str());
 
-    laser_texture = LoadTexture("assets/laser.png");
-    laserModel = LoadModel("assets/laser.glb");
+    laser_texture = LoadTexture(ResolveModAssetPath("assets/laser.png").c_str());
+    laserModel = LoadModel(ResolveModAssetPath("assets/laser.glb").c_str());
     if (laser_texture.id != 0)
     {
         for (int i = 0; i < laserModel.materialCount; i++)
             laserModel.materials[i].maps[MATERIAL_MAP_DIFFUSE].texture = laser_texture;
     }
 
-    laserBoomModel = LoadModel("assets/laser_bom.glb");
+    laserBoomModel = LoadModel(ResolveModAssetPath("assets/laser_bom.glb").c_str());
     if (laser_texture.id != 0)
     {
         for (int i = 0; i < laserBoomModel.materialCount; i++)
             laserBoomModel.materials[i].maps[MATERIAL_MAP_DIFFUSE].texture = laser_texture;
     }
+}
+
+void EnsureGameplayAssetsLoaded()
+{
+    if (gameplay_assets_loaded) return;
+    gameplay_assets_loaded = true;
+
+    ReloadGameplayVisualAssets();
 
     instancingShader = LoadShaderFromMemory(vsInstancing3D, fsInstancing);
     instancingShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(instancingShader, "mvp");
@@ -659,8 +688,10 @@ static float completed_tech_popup_timer = 0.0f;
 
 void LoadUiTextures()
 {
+    UnloadUiTextures();
     auto tryLoad = [](const char* path) -> Texture2D {
-        if (std::filesystem::exists(path)) return LoadTexture(path);
+        std::string resolved = ResolveModAssetPath(path);
+        if (!resolved.empty() && std::filesystem::exists(resolved)) return LoadTexture(resolved.c_str());
         return { 0 };
     };
     ui_textures.panel_factory  = tryLoad("assets/ui/panel_factory.png");
@@ -818,12 +849,16 @@ void ReloadAllModConfigs()
 {
     UnloadCraftSoundsCache();
     UnloadInventorySoundsCache();
+    LoadGameFont();
     see();
     LoadPowerData();
     LoadFoundationsData();
     LoadCraftFoldersData();
-    LoadFluidsData();
     LoadItemsData();
+    if (gameplay_assets_loaded)
+    {
+        ReloadGameplayVisualAssets();
+    }
     LoadConveyorsData();
     LoadInsertersData();
     LoadDrillsData();
@@ -1598,7 +1633,7 @@ void UpdateWorld(gg& player)
     build_turret_rotation = build_block_rot & 3;
 
     // Система чертежей (Ctrl+C / Ctrl+V, колесо дистанции и вставка)
-    UpdateBlueprintSystem(player.data.camera, player.data.xyz, 1.5f, player.inv, anyMenuOpen);
+    UpdateBlueprintSystem(player.data.camera, player.data.xyz, player.GetCurrentRadius(), player.inv, anyMenuOpen);
 
 
     if (!anyMenuOpen && IsActionPressed(ACT_DISMANTLE))
@@ -2084,7 +2119,7 @@ UpdateMeteorSparks(frameDt);
 MobUpdateContext mobCtx;
 mobCtx.dt = frameDt;
 mobCtx.player_pos = player.data.xyz;
-mobCtx.player_radius = 1.5f;
+mobCtx.player_radius = player.GetCurrentRadius();
 mobCtx.player_hp = player.data.hp;
 mobCtx.player_max_hp = std::max(1, player.max_hp);
 mobCtx.current_biome_id = (current_biome_idx >= 0 && current_biome_idx < (int)biome_types.size())

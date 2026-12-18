@@ -5,6 +5,7 @@
 #include <algorithm>
 
 GameRulesConfig gamerules;
+UiThemeConfig ui_theme;
 std::vector<HandAbilityDef> hand_defs;
 std::vector<PassiveModuleDef> module_defs;
 PlayerEquipmentSystem player_equipment;
@@ -20,27 +21,52 @@ static std::string TrimStr(const std::string& s)
     return s.substr(b, e - b + 1);
 }
 
-static std::string ResolveModAssetPath(const std::string& rawPath)
+static std::string ResolveEquipModelPath(const std::string& rawPath)
 {
-    if (rawPath.empty() || rawPath == "none" || rawPath == "NONE") return "";
-    if (FileExists(rawPath.c_str())) return rawPath;
-    if (!active_mod_dir.empty())
+    std::string p = ResolveModAssetPath(rawPath);
+    if (!p.empty()) return p;
+    return ResolveModAssetPath(std::string("models/") + rawPath);
+}
+
+static std::string ResolveEquipSoundPath(const std::string& rawPath)
+{
+    std::string p = ResolveModAssetPath(rawPath);
+    if (!p.empty()) return p;
+    return ResolveModAssetPath(std::string("sounds/") + rawPath);
+}
+
+static void SafeUnloadTexture(Texture2D& tex)
+{
+    if (tex.id != 0)
     {
-        std::string p1 = (active_mod_dir / rawPath).u8string();
-        if (FileExists(p1.c_str())) return p1;
-        std::string p2 = (active_mod_dir / "models" / rawPath).u8string();
-        if (FileExists(p2.c_str())) return p2;
-        std::string p3 = (active_mod_dir / "sounds" / rawPath).u8string();
-        if (FileExists(p3.c_str())) return p3;
+        UnloadTexture(tex);
+        tex = { 0 };
     }
-    if (FileExists((std::string("models/") + rawPath).c_str())) return std::string("models/") + rawPath;
-    if (FileExists((std::string("sounds/") + rawPath).c_str())) return std::string("sounds/") + rawPath;
-    if (FileExists((std::string("../") + rawPath).c_str())) return std::string("../") + rawPath;
-    return "";
+}
+
+static Texture2D LoadThemeTextureSafe(const std::string& relPath)
+{
+    std::string resolved = ResolveModAssetPath(relPath);
+    if (resolved.empty()) return Texture2D{ 0 };
+    return LoadTexture(resolved.c_str());
 }
 
 void UnloadEquipmentResources()
 {
+    SafeUnloadTexture(ui_theme.tex_menu_title);
+    SafeUnloadTexture(ui_theme.tex_menu_bg);
+    SafeUnloadTexture(ui_theme.tex_btn_normal);
+    SafeUnloadTexture(ui_theme.tex_btn_hover);
+    SafeUnloadTexture(ui_theme.tex_btn_disabled);
+    SafeUnloadTexture(ui_theme.tex_equip_panel_bg);
+    SafeUnloadTexture(ui_theme.tex_equip_tab_btn);
+    SafeUnloadTexture(ui_theme.tex_equip_core_ring);
+    SafeUnloadTexture(ui_theme.tex_equip_module_slot);
+    SafeUnloadTexture(ui_theme.tex_equip_hand_slot);
+    SafeUnloadTexture(ui_theme.tex_equip_bind_slot);
+    SafeUnloadTexture(ui_theme.tex_equip_ammo_panel_bg);
+    SafeUnloadTexture(ui_theme.tex_equip_ammo_slot);
+
     for (auto& kv : cached_glb_models)
     {
         if (kv.second.anims != nullptr && kv.second.anim_count > 0)
@@ -76,7 +102,7 @@ AnimatedGlbModel* GetOrLoadAnimatedGlb(const std::string& rawPath)
     }
 
     AnimatedGlbModel entry;
-    std::string resolved = ResolveModAssetPath(rawPath);
+    std::string resolved = ResolveEquipModelPath(rawPath);
     if (!resolved.empty())
     {
         entry.model = LoadModel(resolved.c_str());
@@ -119,7 +145,7 @@ void PlayEquipmentConfigSound(const std::string& rawPath)
     auto it = cached_equip_sounds.find(rawPath);
     if (it == cached_equip_sounds.end())
     {
-        std::string resolved = ResolveModAssetPath(rawPath);
+        std::string resolved = ResolveEquipSoundPath(rawPath);
         Sound s = resolved.empty() ? Sound{ 0 } : LoadSound(resolved.c_str());
         it = cached_equip_sounds.emplace(rawPath, s).first;
     }
@@ -412,58 +438,169 @@ if (eqPos == std::string::npos) continue;
 std::string key = TrimStr(t.substr(0, eqPos));
 std::string val = TrimStr(t.substr(eqPos + 1));
 std::istringstream vss(val);
-if (key == "item_id") vss >> cur.item_id;
-else if (key == "cooldown_sec") vss >> cur.cooldown_sec;
-else if (key == "ammo_item_id") vss >> cur.ammo_item_id;
-else if (key == "ammo_consume_sec") vss >> cur.ammo_consume_sec;
-else if (key == "durability_uses") vss >> cur.durability_uses;
-else if (key == "durability_loss") vss >> cur.durability_loss;
-else if (key == "trigger")
+        if (key == "item_id") vss >> cur.item_id;
+        else if (key == "cooldown_sec") vss >> cur.cooldown_sec;
+        else if (key == "ammo_item_id") vss >> cur.ammo_item_id;
+        else if (key == "ammo_consume_sec") vss >> cur.ammo_consume_sec;
+        else if (key == "durability_uses") vss >> cur.durability_uses;
+        else if (key == "durability_loss") vss >> cur.durability_loss;
+        else if (key == "bonus_core_slots") vss >> cur.bonus_core_slots;
+        else if (key == "bonus_hand_slots") vss >> cur.bonus_hand_slots;
+        else if (key == "player_scale_mult") vss >> cur.player_scale_mult;
+        else if (key == "max_equipped") vss >> cur.max_equipped;
+        else if (key == "trigger")
+        {
+            std::string opStr;
+            vss >> cur.trigger.case_id >> opStr >> cur.trigger.val1 >> cur.trigger.val2;
+            cur.trigger.op = (!opStr.empty() && opStr[0] == '<') ? '<' : '>';
+        }
+        else if (key == "action")
+        {
+            vss >> cur.action.action_id >> cur.action.param1 >> cur.action.param2 >> cur.action.duration_sec;
+        }
+    }
+
+    if (inSection && cur.item_id != 0)
+    {
+        module_defs.push_back(cur);
+    }
+    file.close();
+}
+
+static Color ParseThemeColor(std::istringstream& iss, Color fallback)
 {
-std::string opStr;
-vss >> cur.trigger.case_id >> opStr >> cur.trigger.val1 >> cur.trigger.val2;
-cur.trigger.op = (!opStr.empty() && opStr[0] == '<') ? '<' : '>';
+    int r = fallback.r, g = fallback.g, b = fallback.b, a = fallback.a;
+    if (iss >> r >> g >> b)
+    {
+        if (!(iss >> a)) a = 255;
+        return Color{
+            (unsigned char)std::clamp(r, 0, 255),
+            (unsigned char)std::clamp(g, 0, 255),
+            (unsigned char)std::clamp(b, 0, 255),
+            (unsigned char)std::clamp(a, 0, 255)
+        };
+    }
+    return fallback;
 }
-else if (key == "action")
+
+void LoadUiThemeConfig()
 {
-vss >> cur.action.action_id >> cur.action.param1 >> cur.action.param2 >> cur.action.duration_sec;
+    ui_theme = UiThemeConfig{};
+    std::ifstream file = OpenModConfig("ui_theme.txt");
+    if (file.is_open())
+    {
+        std::string line;
+        while (std::getline(file, line))
+        {
+            std::string t = TrimStr(line);
+            if (t.empty() || t[0] == '#' || t.compare(0, 2, "//") == 0) continue;
+
+            size_t eqPos = t.find('=');
+            if (eqPos == std::string::npos) continue;
+
+            std::string key = TrimStr(t.substr(0, eqPos));
+            std::string val = TrimStr(t.substr(eqPos + 1));
+            if (key.empty() || val.empty()) continue;
+
+            std::istringstream vss(val);
+            if (key == "menu_title_text") ui_theme.menu_title_text = val;
+            else if (key == "menu_title_image") ui_theme.menu_title_image = val;
+            else if (key == "menu_bg_image") ui_theme.menu_bg_image = val;
+            else if (key == "button_tex_normal") ui_theme.button_tex_normal = val;
+            else if (key == "button_tex_hover") ui_theme.button_tex_hover = val;
+            else if (key == "button_tex_disabled") ui_theme.button_tex_disabled = val;
+            else if (key == "btn_text_normal") ui_theme.btn_text_normal = ParseThemeColor(vss, WHITE);
+            else if (key == "btn_text_hover") ui_theme.btn_text_hover = ParseThemeColor(vss, GOLD);
+            else if (key == "btn_text_disabled") ui_theme.btn_text_disabled = ParseThemeColor(vss, GRAY);
+            else if (key == "equip_panel_bg") ui_theme.equip_panel_bg = val;
+            else if (key == "equip_tab_btn_tex") ui_theme.equip_tab_btn_tex = val;
+            else if (key == "equip_core_ring_tex") ui_theme.equip_core_ring_tex = val;
+            else if (key == "equip_module_slot_tex") ui_theme.equip_module_slot_tex = val;
+            else if (key == "equip_hand_slot_tex") ui_theme.equip_hand_slot_tex = val;
+            else if (key == "equip_bind_slot_tex") ui_theme.equip_bind_slot_tex = val;
+            else if (key == "equip_ammo_panel_bg") ui_theme.equip_ammo_panel_bg = val;
+            else if (key == "equip_ammo_slot_tex") ui_theme.equip_ammo_slot_tex = val;
+        }
+        file.close();
+    }
+
+    if (IsWindowReady())
+    {
+        ui_theme.tex_menu_title = LoadThemeTextureSafe(ui_theme.menu_title_image);
+        ui_theme.tex_menu_bg = LoadThemeTextureSafe(ui_theme.menu_bg_image);
+        ui_theme.tex_btn_normal = LoadThemeTextureSafe(ui_theme.button_tex_normal);
+        ui_theme.tex_btn_hover = LoadThemeTextureSafe(ui_theme.button_tex_hover);
+        ui_theme.tex_btn_disabled = LoadThemeTextureSafe(ui_theme.button_tex_disabled);
+
+        ui_theme.tex_equip_panel_bg = LoadThemeTextureSafe(ui_theme.equip_panel_bg);
+        ui_theme.tex_equip_tab_btn = LoadThemeTextureSafe(ui_theme.equip_tab_btn_tex);
+        ui_theme.tex_equip_core_ring = LoadThemeTextureSafe(ui_theme.equip_core_ring_tex);
+        ui_theme.tex_equip_module_slot = LoadThemeTextureSafe(ui_theme.equip_module_slot_tex);
+        ui_theme.tex_equip_hand_slot = LoadThemeTextureSafe(ui_theme.equip_hand_slot_tex);
+        ui_theme.tex_equip_bind_slot = LoadThemeTextureSafe(ui_theme.equip_bind_slot_tex);
+        ui_theme.tex_equip_ammo_panel_bg = LoadThemeTextureSafe(ui_theme.equip_ammo_panel_bg);
+        ui_theme.tex_equip_ammo_slot = LoadThemeTextureSafe(ui_theme.equip_ammo_slot_tex);
+    }
 }
-}
-if (inSection && cur.item_id != 0)
-{
-module_defs.push_back(cur);
-}
-file.close();
-}
+
 void ReloadEquipmentConfigs()
 {
-UnloadEquipmentResources();
-LoadGameRulesConfig();
-LoadHandsConfig();
-LoadModulesConfig();
+    UnloadEquipmentResources();
+    LoadGameRulesConfig();
+    LoadHandsConfig();
+    LoadModulesConfig();
+    LoadUiThemeConfig();
 }
 void PlayerEquipmentSystem::InitFromGameRules()
 {
-ResizeSlots(gamerules.start_core_slots, gamerules.start_hand_slots);
-active_buffs.clear();
-RecalculateConstantModules();
+    base_core_slot_count = std::max(1, gamerules.start_core_slots);
+    base_hand_slot_count = std::max(1, gamerules.start_hand_slots);
+    ResizeSlots(base_core_slot_count, base_hand_slot_count, nullptr);
+    active_buffs.clear();
+    RecalculateConstantModules(nullptr);
 }
-void PlayerEquipmentSystem::ResizeSlots(int newCoreCount, int newHandCount)
+
+void PlayerEquipmentSystem::ResizeSlots(int newCoreCount, int newHandCount, std::vector<slot>* outOverflow)
 {
-core_slot_count = std::max(1, newCoreCount);
-hand_slot_count = std::max(1, newHandCount);
-core_slots.resize((size_t)core_slot_count);
-size_t prevHandSize = hand_slots.size();
-hand_slots.resize((size_t)hand_slot_count);
-// Дефолтные бинды для первых 2 рук (ЛКМ и ПКМ), если слот пустой
-if (prevHandSize == 0 && hand_slot_count >= 1 && hand_slots[0].bind.code < 0)
-{
-hand_slots[0].bind = { MOUSE_BUTTON_LEFT, true };
-}
-if (prevHandSize <= 1 && hand_slot_count >= 2 && hand_slots[1].bind.code < 0)
-{
-hand_slots[1].bind = { MOUSE_BUTTON_RIGHT, true };
-}
+    int clampedCore = std::max(1, newCoreCount);
+    int clampedHand = std::max(1, newHandCount);
+
+    if (outOverflow != nullptr)
+    {
+        for (size_t i = (size_t)clampedCore; i < core_slots.size(); i++)
+        {
+            if (core_slots[i].item.id != 0 && core_slots[i].item.predmet > 0)
+            {
+                outOverflow->push_back(core_slots[i].item);
+                core_slots[i].item = { 0, 0 };
+            }
+        }
+        for (size_t h = (size_t)clampedHand; h < hand_slots.size(); h++)
+        {
+            if (hand_slots[h].item.id != 0 && hand_slots[h].item.predmet > 0)
+            {
+                outOverflow->push_back(hand_slots[h].item);
+                hand_slots[h].item = { 0, 0 };
+            }
+        }
+    }
+
+    core_slot_count = clampedCore;
+    hand_slot_count = clampedHand;
+
+    core_slots.resize((size_t)core_slot_count);
+    size_t prevHandSize = hand_slots.size();
+    hand_slots.resize((size_t)hand_slot_count);
+
+    // Дефолтные бинды для первых 2 рук (ЛКМ и ПКМ), если слот пустой
+    if (prevHandSize == 0 && hand_slot_count >= 1 && hand_slots[0].bind.code < 0)
+    {
+        hand_slots[0].bind = { MOUSE_BUTTON_LEFT, true };
+    }
+    if (prevHandSize <= 1 && hand_slot_count >= 2 && hand_slots[1].bind.code < 0)
+    {
+        hand_slots[1].bind = { MOUSE_BUTTON_RIGHT, true };
+    }
 }
 bool PlayerEquipmentSystem::IsCoreItemValid(unsigned itemId) const
 {
@@ -476,12 +613,48 @@ return false;
 }
 bool PlayerEquipmentSystem::IsHandItemValid(unsigned itemId) const
 {
-if (itemId == 0) return false;
-for (size_t i = 0; i < hand_defs.size(); i++)
-{
-if (hand_defs[i].item_id == itemId) return true;
+    if (itemId == 0) return false;
+    for (size_t i = 0; i < hand_defs.size(); i++)
+    {
+        if (hand_defs[i].item_id == itemId) return true;
+    }
+    return false;
 }
-return false;
+
+int PlayerEquipmentSystem::CountEquippedModuleId(unsigned itemId) const
+{
+    if (itemId == 0) return 0;
+    int cnt = 0;
+    for (size_t i = 0; i < core_slots.size(); i++)
+    {
+        if ((unsigned)core_slots[i].item.id == itemId && core_slots[i].item.predmet > 0)
+        {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+bool PlayerEquipmentSystem::CanEquipModuleItem(unsigned itemId, unsigned replacingItemId) const
+{
+    if (!IsCoreItemValid(itemId)) return false;
+
+    int limit = 0;
+    for (size_t i = 0; i < module_defs.size(); i++)
+    {
+        if (module_defs[i].item_id == itemId && module_defs[i].max_equipped > 0)
+        {
+            if (limit == 0 || module_defs[i].max_equipped < limit)
+            {
+                limit = module_defs[i].max_equipped;
+            }
+        }
+    }
+    if (limit <= 0) return true;
+
+    int curEquipped = CountEquippedModuleId(itemId);
+    if (replacingItemId == itemId && curEquipped > 0) curEquipped--;
+    return curEquipped < limit;
 }
 int PlayerEquipmentSystem::FindHandDefIndices(unsigned itemId, std::vector<size_t>& outIndices) const
 {
@@ -583,63 +756,91 @@ return true;
 }
 return false;
 }
-void PlayerEquipmentSystem::RecalculateConstantModules()
+void PlayerEquipmentSystem::RecalculateConstantModules(std::vector<slot>* outOverflow)
 {
-bonus_max_hp = 0;
-bonus_max_energy = 0;
-bonus_speed_mult = 0.0f;
-bonus_damage_mult = 0.0f;
-bonus_craft_speed_mult = 0.0f;
-// 1. Постоянные модули (trigger case_id == 0)
-for (size_t i = 0; i < core_slots.size(); i++)
-{
-EquippedCoreSlot& cs = core_slots[i];
-if (cs.item.id == 0 || cs.item.predmet == 0)
-{
-cs.constant_applied = false;
-continue;
-}
-for (size_t d = 0; d < module_defs.size(); d++)
-{
-const PassiveModuleDef& def = module_defs[d];
-if (def.item_id != (unsigned)cs.item.id) continue;
-if (def.trigger.case_id != 0) continue;
-if (def.ammo_item_id != 0 && def.ammo_consume_sec <= 0.0f)
-{
-// Если постоянный модуль требует боеприпасы без периодического расхода, проверяем наличие хотя бы 1 шт.
-bool hasAmmo = false;
-for (const auto& am : ammo_slots)
-{
-if (am.required_item_id == def.ammo_item_id && am.stored.predmet > 0) { hasAmmo = true; break; }
-}
-if (!hasAmmo) continue;
-}
-switch (def.action.action_id)
-{
-case 5: bonus_max_hp += (int)std::round(def.action.param1); break;
-case 6: bonus_max_energy += (int)std::round(def.action.param1); break;
-case 7: bonus_speed_mult += def.action.param1; break;
-case 8: bonus_damage_mult += def.action.param1; break;
-case 9: bonus_craft_speed_mult += def.action.param1; break;
-default: break;
-}
-cs.constant_applied = true;
-}
-}
-// 2. Активные временные баффы (duration_sec > 0)
-for (size_t b = 0; b < active_buffs.size(); b++)
-{
-const ActiveTimedBuff& bf = active_buffs[b];
-switch (bf.action_id)
-{
-case 5: bonus_max_hp += (int)std::round(bf.value); break;
-case 6: bonus_max_energy += (int)std::round(bf.value); break;
-case 7: bonus_speed_mult += bf.value; break;
-case 8: bonus_damage_mult += bf.value; break;
-case 9: bonus_craft_speed_mult += bf.value; break;
-default: break;
-}
-}
+    // Повторяем до стабилизации: если снятие крайнего модуля убрало слот с другим модулем-расширителем, пересчитаем ещё раз
+    for (int pass = 0; pass < 4; pass++)
+    {
+        bonus_max_hp = 0;
+        bonus_max_energy = 0;
+        bonus_speed_mult = 0.0f;
+        bonus_damage_mult = 0.0f;
+        bonus_craft_speed_mult = 0.0f;
+        bonus_player_scale_mult = 0.0f;
+
+        int extraCoreSlots = 0;
+        int extraHandSlots = 0;
+
+        // 1. Постоянные модули и пассивные модификаторы слотов/масштаба
+        for (size_t i = 0; i < core_slots.size(); i++)
+        {
+            EquippedCoreSlot& cs = core_slots[i];
+            if (cs.item.id == 0 || cs.item.predmet == 0)
+            {
+                cs.constant_applied = false;
+                continue;
+            }
+
+            for (size_t d = 0; d < module_defs.size(); d++)
+            {
+                const PassiveModuleDef& def = module_defs[d];
+                if (def.item_id != (unsigned)cs.item.id) continue;
+
+                extraCoreSlots += def.bonus_core_slots;
+                extraHandSlots += def.bonus_hand_slots;
+                bonus_player_scale_mult += def.player_scale_mult;
+
+                if (def.trigger.case_id != 0) continue;
+
+                if (def.ammo_item_id != 0 && def.ammo_consume_sec <= 0.0f)
+                {
+                    bool hasAmmo = false;
+                    for (const auto& am : ammo_slots)
+                    {
+                        if (am.required_item_id == def.ammo_item_id && am.stored.predmet > 0) { hasAmmo = true; break; }
+                    }
+                    if (!hasAmmo) continue;
+                }
+
+                switch (def.action.action_id)
+                {
+                    case 5: bonus_max_hp += (int)std::round(def.action.param1); break;
+                    case 6: bonus_max_energy += (int)std::round(def.action.param1); break;
+                    case 7: bonus_speed_mult += def.action.param1; break;
+                    case 8: bonus_damage_mult += def.action.param1; break;
+                    case 9: bonus_craft_speed_mult += def.action.param1; break;
+                    default: break;
+                }
+                cs.constant_applied = true;
+            }
+        }
+
+        // 2. Активные временные баффы (duration_sec > 0)
+        for (size_t b = 0; b < active_buffs.size(); b++)
+        {
+            const ActiveTimedBuff& bf = active_buffs[b];
+            switch (bf.action_id)
+            {
+                case 5: bonus_max_hp += (int)std::round(bf.value); break;
+                case 6: bonus_max_energy += (int)std::round(bf.value); break;
+                case 7: bonus_speed_mult += bf.value; break;
+                case 8: bonus_damage_mult += bf.value; break;
+                case 9: bonus_craft_speed_mult += bf.value; break;
+                default: break;
+            }
+        }
+
+        int targetCoreCount = std::max(1, base_core_slot_count + extraCoreSlots);
+        int targetHandCount = std::max(1, base_hand_slot_count + extraHandSlots);
+        if (targetCoreCount != core_slot_count || targetHandCount != hand_slot_count)
+        {
+            ResizeSlots(targetCoreCount, targetHandCount, outOverflow);
+        }
+        else
+        {
+            break;
+        }
+    }
 }
 void PlayerEquipmentSystem::UpdateTimedBuffs(float dt)
 {
@@ -823,7 +1024,13 @@ cs.uses_accum = 0;
 int loss = std::max(1, def.durability_loss);
 if ((int)cs.item.predmet <= loss) cs.item = { 0, 0 };
 else cs.item.predmet -= (uint16_t)loss;
-RecalculateConstantModules();
+std::vector<slot> durOverflow;
+RecalculateConstantModules(&durOverflow);
+SyncAmmoSlotsWithEquipment(durOverflow);
+for (const slot& ov : durOverflow)
+{
+if (ov.id != 0 && ov.predmet > 0) droped.push_back(drop(playerPos, ov));
+}
 }
 }
 break;
@@ -867,12 +1074,21 @@ if (b.code == KEY_LEFT_ALT) return "L-Alt";
 if (b.code >= 32 && b.code <= 126) return TextFormat("%c", (char)b.code);
 return TextFormat("K#%d", b.code);
 }
-static void DrawEquipSlotBox(Rectangle r, const slot& s, unsigned ghostItemId, const char* tag, Color borderCol, float uiScale)
+static void DrawEquipSlotBox(Rectangle r, const slot& s, unsigned ghostItemId, const char* tag, Color borderCol, float uiScale, Texture2D slotBgTex = { 0 })
 {
-Vector2 mouse = GetMousePosition();
-bool hover = CheckCollisionPointRec(mouse, r);
-DrawRectangleRec(r, hover ? Color{ 34, 48, 72, 240 } : Color{ 18, 24, 36, 235 });
-DrawRectangleLinesEx(r, hover ? 2.2f : 1.5f, hover ? GOLD : borderCol);
+    Vector2 mouse = GetMousePosition();
+    bool hover = CheckCollisionPointRec(mouse, r);
+
+    if (slotBgTex.id != 0)
+    {
+        DrawTexturePro(slotBgTex, { 0, 0, (float)slotBgTex.width, (float)slotBgTex.height }, r, { 0, 0 }, 0.0f, hover ? Color{ 255, 245, 210, 255 } : WHITE);
+        if (hover) DrawRectangleLinesEx(r, 2.0f, GOLD);
+    }
+    else
+    {
+        DrawRectangleRec(r, hover ? Color{ 34, 48, 72, 240 } : Color{ 18, 24, 36, 235 });
+        DrawRectangleLinesEx(r, hover ? 2.2f : 1.5f, hover ? GOLD : borderCol);
+    }
 unsigned drawId = (s.predmet > 0 && s.id != 0) ? (unsigned)s.id : ghostItemId;
 float alpha = (s.predmet > 0 && s.id != 0) ? 1.0f : 0.32f;
 if (drawId != 0)
@@ -925,8 +1141,17 @@ void PlayerEquipmentSystem::DrawEquipmentPanel(float tabTopY, slot& draggedItem,
     float panelH = fullPanelH;
 
     Rectangle bgRect = { panelX, panelY, panelW, panelH };
-    DrawRectangleRec(bgRect, Color{ 12, 16, 26, 245 });
-    DrawRectangleLinesEx(bgRect, 2.0f, SKYBLUE);
+    if (ui_theme.tex_equip_panel_bg.id != 0)
+    {
+        DrawTexturePro(ui_theme.tex_equip_panel_bg,
+                       { 0, 0, (float)ui_theme.tex_equip_panel_bg.width, (float)ui_theme.tex_equip_panel_bg.height },
+                       bgRect, { 0, 0 }, 0.0f, WHITE);
+    }
+    else
+    {
+        DrawRectangleRec(bgRect, Color{ 12, 16, 26, 245 });
+        DrawRectangleLinesEx(bgRect, 2.0f, SKYBLUE);
+    }
     DrawTextRu("ЯДРО МОДУЛЕЙ И КОЛЬЦО РУК", (int)(panelX + 20.0f * uiScale), (int)(panelY + 12.0f * uiScale),
                std::max(13, (int)(20.0f * uiScale)), GOLD);
 // Перехват нажатия при переназначении клавиши руки
@@ -1027,66 +1252,81 @@ if (rHands > maxAllowedR && maxAllowedR > 36.0f)
     rCore *= scaleDown;
     rHands = maxAllowedR;
 }
-// Рисуем орбиту рук и круг ядра модулей
-DrawCircleLines((int)center.x, (int)center.y, rHands, Fade(GOLD, 0.35f));
-DrawCircleV(center, rCore, Color{ 20, 30, 48, 220 });
-DrawCircleLines((int)center.x, (int)center.y, rCore, SKYBLUE);
-std::vector<slot> overflowDrops;
-bool equipChanged = false;
-// 2. Отрисовка и взаимодействие со слотами ЯДРА МОДУЛЕЙ
-for (int i = 0; i < core_slot_count; i++)
-{
-Rectangle r = { coreCenters[i].x - slotSz * 0.5f, coreCenters[i].y - slotSz * 0.5f, slotSz, slotSz };
-DrawEquipSlotBox(r, core_slots[i].item, 0, "МОД", SKYBLUE, uiScale);
-if (rebinding_hand_idx == -1 && CheckCollisionPointRec(mouse, r))
-{
-if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !isDragging && core_slots[i].item.predmet > 0)
-{
-isDragging = true;
-dragSourceIdx = -100 - i;
-draggedItem = core_slots[i].item;
-core_slots[i].item = { 0, 0 };
-equipChanged = true;
-}
-else if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && isDragging && draggedItem.predmet > 0)
-{
-if (IsCoreItemValid((unsigned)draggedItem.id))
-{
-if (core_slots[i].item.predmet == 0)
-{
-core_slots[i].item = draggedItem;
-draggedItem = { 0, 0 };
-isDragging = false;
-dragSourceIdx = -1;
-equipChanged = true;
-}
-else if (core_slots[i].item.id == draggedItem.id)
-{
-unsigned maxSt = GetItemMaxStack((unsigned)draggedItem.id);
-unsigned total = (unsigned)core_slots[i].item.predmet + (unsigned)draggedItem.predmet;
-if (total <= maxSt)
-{
-core_slots[i].item.predmet = (uint16_t)total;
-draggedItem = { 0, 0 };
-isDragging = false;
-dragSourceIdx = -1;
-}
-else
-{
-core_slots[i].item.predmet = (uint16_t)maxSt;
-draggedItem.predmet = (uint16_t)(total - maxSt);
-}
-equipChanged = true;
-}
-else
-{
-std::swap(core_slots[i].item, draggedItem);
-equipChanged = true;
-}
-}
-}
-}
-}
+    // Рисуем орбиту рук и круг ядра модулей
+    DrawCircleLines((int)center.x, (int)center.y, rHands, Fade(GOLD, 0.35f));
+    if (ui_theme.tex_equip_core_ring.id != 0)
+    {
+        Rectangle coreRect = { center.x - rCore, center.y - rCore, rCore * 2.0f, rCore * 2.0f };
+        DrawTexturePro(ui_theme.tex_equip_core_ring,
+                       { 0, 0, (float)ui_theme.tex_equip_core_ring.width, (float)ui_theme.tex_equip_core_ring.height },
+                       coreRect, { 0, 0 }, 0.0f, WHITE);
+    }
+    else
+    {
+        DrawCircleV(center, rCore, Color{ 20, 30, 48, 220 });
+        DrawCircleLines((int)center.x, (int)center.y, rCore, SKYBLUE);
+    }
+
+    std::vector<slot> overflowDrops;
+    bool equipChanged = false;
+
+    // 2. Отрисовка и взаимодействие со слотами ЯДРА МОДУЛЕЙ
+    for (int i = 0; i < core_slot_count; i++)
+    {
+        Rectangle r = { coreCenters[i].x - slotSz * 0.5f, coreCenters[i].y - slotSz * 0.5f, slotSz, slotSz };
+        DrawEquipSlotBox(r, core_slots[i].item, 0, "МОД", SKYBLUE, uiScale, ui_theme.tex_equip_module_slot);
+
+        if (rebinding_hand_idx == -1 && CheckCollisionPointRec(mouse, r))
+        {
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !isDragging && core_slots[i].item.predmet > 0)
+            {
+                isDragging = true;
+                dragSourceIdx = -100 - i;
+                draggedItem = core_slots[i].item;
+                core_slots[i].item = { 0, 0 };
+                equipChanged = true;
+            }
+            else if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT) && isDragging && draggedItem.predmet > 0)
+            {
+                unsigned replacingId = (core_slots[i].item.predmet > 0) ? (unsigned)core_slots[i].item.id : 0u;
+                if (CanEquipModuleItem((unsigned)draggedItem.id, replacingId))
+                {
+                    if (core_slots[i].item.predmet == 0)
+                    {
+                        core_slots[i].item = draggedItem;
+                        draggedItem = { 0, 0 };
+                        isDragging = false;
+                        dragSourceIdx = -1;
+                        equipChanged = true;
+                    }
+                    else if (core_slots[i].item.id == draggedItem.id)
+                    {
+                        unsigned maxSt = GetItemMaxStack((unsigned)draggedItem.id);
+                        unsigned total = (unsigned)core_slots[i].item.predmet + (unsigned)draggedItem.predmet;
+                        if (total <= maxSt)
+                        {
+                            core_slots[i].item.predmet = (uint16_t)total;
+                            draggedItem = { 0, 0 };
+                            isDragging = false;
+                            dragSourceIdx = -1;
+                        }
+                        else
+                        {
+                            core_slots[i].item.predmet = (uint16_t)maxSt;
+                            draggedItem.predmet = (uint16_t)(total - maxSt);
+                        }
+                        equipChanged = true;
+                    }
+                    else
+                    {
+                        std::swap(core_slots[i].item, draggedItem);
+                        equipChanged = true;
+                    }
+                }
+            }
+        }
+    }
+
 // 3. Отрисовка и взаимодействие с КОЛЬЦОМ АКТИВНЫХ РУК
 for (int h = 0; h < hand_slot_count; h++)
 {
@@ -1104,17 +1344,29 @@ Vector2 hPos = {
 center.x + std::cos(angleRad) * rHands,
 center.y + std::sin(angleRad) * rHands
 };
-DrawLineEx(center, hPos, 1.5f, Fade(GOLD, 0.25f));
-Rectangle hr = { hPos.x - slotSz * 0.5f, hPos.y - slotSz * 0.5f, slotSz, slotSz };
-DrawEquipSlotBox(hr, hand_slots[h].item, 0, TextFormat("РУКА %d", h + 1), GOLD, uiScale);
-// Кнопка назначения клавиши под слотом руки
-float bindW = std::max(58.0f, 74.0f * uiScale);
-float bindH = std::max(18.0f, 22.0f * uiScale);
-Rectangle bindRect = { hPos.x - bindW * 0.5f, hr.y + hr.height + 3.0f * uiScale, bindW, bindH };
-bool isWaitingBind = (rebinding_hand_idx == h);
-bool hoverBind = (rebinding_hand_idx == -1) && CheckCollisionPointRec(mouse, bindRect);
-DrawRectangleRec(bindRect, isWaitingBind ? Fade(GOLD, 0.35f) : (hoverBind ? Color{ 28, 42, 66, 245 } : Color{ 16, 20, 30, 235 }));
-DrawRectangleLinesEx(bindRect, 1.2f, isWaitingBind ? GOLD : (hoverBind ? SKYBLUE : GRAY));
+        DrawLineEx(center, hPos, 1.5f, Fade(GOLD, 0.25f));
+
+        Rectangle hr = { hPos.x - slotSz * 0.5f, hPos.y - slotSz * 0.5f, slotSz, slotSz };
+        DrawEquipSlotBox(hr, hand_slots[h].item, 0, TextFormat("РУКА %d", h + 1), GOLD, uiScale, ui_theme.tex_equip_hand_slot);
+
+        // Кнопка назначения клавиши под слотом руки
+        float bindW = std::max(58.0f, 74.0f * uiScale);
+        float bindH = std::max(18.0f, 22.0f * uiScale);
+        Rectangle bindRect = { hPos.x - bindW * 0.5f, hr.y + hr.height + 3.0f * uiScale, bindW, bindH };
+        bool isWaitingBind = (rebinding_hand_idx == h);
+        bool hoverBind = (rebinding_hand_idx == -1) && CheckCollisionPointRec(mouse, bindRect);
+
+        if (ui_theme.tex_equip_bind_slot.id != 0)
+        {
+            DrawTexturePro(ui_theme.tex_equip_bind_slot,
+                           { 0, 0, (float)ui_theme.tex_equip_bind_slot.width, (float)ui_theme.tex_equip_bind_slot.height },
+                           bindRect, { 0, 0 }, 0.0f, isWaitingBind ? GOLD : (hoverBind ? SKYBLUE : WHITE));
+        }
+        else
+        {
+            DrawRectangleRec(bindRect, isWaitingBind ? Fade(GOLD, 0.35f) : (hoverBind ? Color{ 28, 42, 66, 245 } : Color{ 16, 20, 30, 235 }));
+            DrawRectangleLinesEx(bindRect, 1.2f, isWaitingBind ? GOLD : (hoverBind ? SKYBLUE : GRAY));
+        }
 const char* bLabel = isWaitingBind ? "Нажмите..." : FormatEquipBindShort(hand_slots[h].bind);
 DrawTextRu(bLabel, (int)(bindRect.x + 5 * uiScale), (int)(bindRect.y + 3 * uiScale),
 std::max(9, (int)(13 * uiScale)), isWaitingBind ? GOLD : WHITE);
@@ -1177,29 +1429,39 @@ equipChanged = true;
 }
 }
 }
-if (equipChanged)
-{
-SyncAmmoSlotsWithEquipment(overflowDrops);
-RecalculateConstantModules();
-}
-// 4. Сбоку справа: СЛОТЫ БОЕПРИПАСОВ / РАСХОДНИКОВ для вставленных рук и модулей
-float ammoColX = panelX + panelW - 155.0f * uiScale;
-float ammoStartY = panelY + 56.0f * uiScale;
-DrawTextRu("БОЕПРИПАСЫ", (int)(ammoColX - 18 * uiScale), (int)(ammoStartY - 24 * uiScale),
-std::max(11, (int)(16 * uiScale)), ORANGE);
-if (ammo_slots.empty())
-{
-DrawTextRu("Не требуются", (int)(ammoColX - 18 * uiScale), (int)(ammoStartY + 8 * uiScale),
-std::max(10, (int)(14 * uiScale)), GRAY);
-}
-else
-{
-for (size_t a = 0; a < ammo_slots.size(); a++)
-{
-float ay = ammoStartY + (float)a * (slotSz + 10.0f * uiScale);
-if (ay + slotSz > panelY + panelH - 12.0f) break;
-Rectangle ar = { ammoColX, ay, slotSz, slotSz };
-DrawEquipSlotBox(ar, ammo_slots[a].stored, ammo_slots[a].required_item_id, "", ORANGE, uiScale);
+    if (equipChanged)
+    {
+        RecalculateConstantModules(&overflowDrops);
+        SyncAmmoSlotsWithEquipment(overflowDrops);
+    }
+
+    // 4. Сбоку справа: СЛОТЫ БОЕПРИПАСОВ / РАСХОДНИКОВ для вставленных рук и модулей
+    float ammoColX = panelX + panelW - 155.0f * uiScale;
+    float ammoStartY = panelY + 56.0f * uiScale;
+    if (ui_theme.tex_equip_ammo_panel_bg.id != 0)
+    {
+        Rectangle ammoBg = { ammoColX - 24.0f * uiScale, ammoStartY - 30.0f * uiScale, 150.0f * uiScale, panelH - 44.0f * uiScale };
+        DrawTexturePro(ui_theme.tex_equip_ammo_panel_bg,
+                       { 0, 0, (float)ui_theme.tex_equip_ammo_panel_bg.width, (float)ui_theme.tex_equip_ammo_panel_bg.height },
+                       ammoBg, { 0, 0 }, 0.0f, WHITE);
+    }
+    DrawTextRu("БОЕПРИПАСЫ", (int)(ammoColX - 18 * uiScale), (int)(ammoStartY - 24 * uiScale),
+               std::max(11, (int)(16 * uiScale)), ORANGE);
+
+    if (ammo_slots.empty())
+    {
+        DrawTextRu("Не требуются", (int)(ammoColX - 18 * uiScale), (int)(ammoStartY + 8 * uiScale),
+                   std::max(10, (int)(14 * uiScale)), GRAY);
+    }
+    else
+    {
+        for (size_t a = 0; a < ammo_slots.size(); a++)
+        {
+            float ay = ammoStartY + (float)a * (slotSz + 10.0f * uiScale);
+            if (ay + slotSz > panelY + panelH - 12.0f) break;
+
+            Rectangle ar = { ammoColX, ay, slotSz, slotSz };
+            DrawEquipSlotBox(ar, ammo_slots[a].stored, ammo_slots[a].required_item_id, "", ORANGE, uiScale, ui_theme.tex_equip_ammo_slot);
 if (rebinding_hand_idx == -1 && CheckCollisionPointRec(mouse, ar))
 {
 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !isDragging && ammo_slots[a].stored.predmet > 0)

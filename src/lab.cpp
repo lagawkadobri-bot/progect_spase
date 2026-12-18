@@ -1,6 +1,7 @@
 #include "structurs.hpp"
 #include "player.hpp"
 #include "engine_core.hpp"
+#include "settings.hpp"
 #include <sstream>
 
 std::vector<ScienceRule> science_rules;
@@ -26,27 +27,50 @@ void LoadLabTextures()
     lab_textures.clear();
     lab_textures.push_back({ 0 });
 
-    std::string folderPath = "assets/lab";
-    if (!std::filesystem::exists(folderPath)) return;
+    auto loadFromFolder = [&](const std::filesystem::path& dirPath) {
+        std::error_code ec;
+        if (!std::filesystem::exists(dirPath, ec) || !std::filesystem::is_directory(dirPath, ec)) return;
 
-    for (const auto& entry : std::filesystem::directory_iterator(folderPath))
-    {
-        if (entry.is_regular_file())
+        for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec))
         {
-            std::string stem = entry.path().stem().string();
-            try
+            if (entry.is_regular_file(ec))
             {
-                int id = std::stoi(stem);
-                if (id > 0)
+                std::string stem = entry.path().stem().string();
+                try
                 {
-                    if ((size_t)id >= lab_textures.size())
+                    int id = std::stoi(stem);
+                    if (id > 0)
                     {
-                        lab_textures.resize(id + 1, { 0 });
+                        if ((size_t)id >= lab_textures.size())
+                        {
+                            lab_textures.resize(id + 1, { 0 });
+                        }
+                        if (lab_textures[id].id != 0)
+                        {
+                            UnloadTexture(lab_textures[id]);
+                            lab_textures[id] = { 0 };
+                        }
+                        lab_textures[id] = LoadTexture(entry.path().string().c_str());
                     }
-                    lab_textures[id] = LoadTexture(entry.path().string().c_str());
                 }
+                catch (...) {}
             }
-            catch (...) {}
+        }
+    };
+
+    std::filesystem::path baseFolder = "assets/lab";
+    loadFromFolder(baseFolder);
+
+    if (!active_mod_dir.empty())
+    {
+        std::filesystem::path modFolder = active_mod_dir / "assets/lab";
+        std::error_code ec;
+        bool sameDir = std::filesystem::exists(baseFolder, ec) &&
+                       std::filesystem::exists(modFolder, ec) &&
+                       std::filesystem::equivalent(baseFolder, modFolder, ec);
+        if (!sameDir)
+        {
+            loadFromFolder(modFolder);
         }
     }
 }
@@ -143,16 +167,17 @@ void LoadLabsData()
         info.power_usage = pwr_use;
 
         LabModelNormCache normEntry;
-        if (model_path != "none" && std::filesystem::exists(model_path))
+        std::string resolvedModelPath = (model_path != "none" && !model_path.empty()) ? ResolveModAssetPath(model_path) : "";
+        if (!resolvedModelPath.empty() && std::filesystem::exists(resolvedModelPath))
         {
-            if (cache.count(model_path))
+            if (cache.count(resolvedModelPath))
             {
-                info.model = cache[model_path];
+                info.model = cache[resolvedModelPath];
             }
             else
             {
-                Model* m = new Model(LoadModel(model_path.c_str()));
-                cache[model_path] = m;
+                Model* m = new Model(LoadModel(resolvedModelPath.c_str()));
+                cache[resolvedModelPath] = m;
                 info.model = m;
             }
 

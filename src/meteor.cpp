@@ -71,6 +71,11 @@ void LoadOresData()
             ot.texture_path = nextTok;
         }
 
+        if (!ot.texture_path.empty() && ot.texture_path != "none")
+        {
+            ot.texture_path = ResolveModAssetPath(ot.texture_path);
+        }
+
         // Текстуры не грузим сразу — их подтянет стриминг при входе в биом
         ot.tex3d = { 0 };
         ot.tex2d = { 0 };

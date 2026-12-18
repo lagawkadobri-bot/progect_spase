@@ -4,6 +4,7 @@
 #include "turrets.hpp"
 #include "player.hpp"
 #include "engine_core.hpp"
+#include "settings.hpp"
 
 std::vector<bloks_const_data> blocks_id;
 std::vector<Matrix> g_blockOffsetScaleMats;
@@ -48,10 +49,11 @@ namespace
         for (int i = 0; i < 3; i++)
         {
             if (g_buildSoundsLoaded[i]) continue;
-            const char* path = TextFormat("sounds/build_%d.wav", i + 1);
-            if (FileExists(path))
+            std::string rawPath = TextFormat("sounds/build_%d.wav", i + 1);
+            std::string resolvedPath = ResolveModAssetPath(rawPath);
+            if (FileExists(resolvedPath.c_str()))
             {
-                g_buildSounds[i] = LoadSound(path);
+                g_buildSounds[i] = LoadSound(resolvedPath.c_str());
                 g_buildSoundsLoaded[i] = true;
             }
         }
@@ -102,16 +104,17 @@ void RegisterActiveSoundEmitter(const std::string& soundPath, Vector3 pos)
 {
     if (soundPath.empty() || soundPath == "none") return;
 
-    auto it = g_loopSounds.find(soundPath);
+    std::string resolvedPath = ResolveModAssetPath(soundPath);
+    auto it = g_loopSounds.find(resolvedPath);
     if (it == g_loopSounds.end())
     {
         LoopSoundEntry entry;
-        if (FileExists(soundPath.c_str()))
+        if (FileExists(resolvedPath.c_str()))
         {
-            entry.sound = LoadSound(soundPath.c_str());
+            entry.sound = LoadSound(resolvedPath.c_str());
             entry.loaded = true;
         }
-        it = g_loopSounds.emplace(soundPath, std::move(entry)).first;
+        it = g_loopSounds.emplace(resolvedPath, std::move(entry)).first;
     }
 
     if (it->second.loaded)
@@ -260,16 +263,17 @@ void LoadBlocksData()
         info.big = bloks_const_data::pack_size(sx, sy, sz);
         info.auto_output = (auto_out != 0);
 
-        if (model_path != "none" && std::filesystem::exists(model_path))
+        std::string resolved_path = (model_path != "none") ? ResolveModAssetPath(model_path) : "none";
+        if (resolved_path != "none" && std::filesystem::exists(resolved_path))
         {
-            if (loadedModelsCache.count(model_path))
+            if (loadedModelsCache.count(resolved_path))
             {
-                info.model = loadedModelsCache[model_path];
+                info.model = loadedModelsCache[resolved_path];
             }
             else
             {
-                Model* newModel = new Model(LoadModel(model_path.c_str()));
-                loadedModelsCache[model_path] = newModel;
+                Model* newModel = new Model(LoadModel(resolved_path.c_str()));
+                loadedModelsCache[resolved_path] = newModel;
                 info.model = newModel;
             }
         }
@@ -597,7 +601,7 @@ void bloks::draw(const BuildGrid& g, GridPos anchor, const Camera3D& cam) const
         if (type_id < g_blockOffsetScaleMats.size())
         {
             matOffsetScale = g_blockOffsetScaleMats[type_id];
-        }
+        } 
         Matrix matRot = QuaternionToMatrix(fullRot);
         Matrix matPos = MatrixTranslate(worldCenter.x, worldCenter.y, worldCenter.z);
         Matrix fullTransform = MatrixMultiply(MatrixMultiply(matOffsetScale, matRot), matPos);

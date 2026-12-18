@@ -101,6 +101,8 @@ public:
     void ApplyRulesDefaults();
     void CycleViewMode();
     CameraViewMode GetViewMode() const { return view_mode; }
+    float GetPlayerScaleMult() const { return std::max(0.25f, 1.0f + player_equipment.bonus_player_scale_mult); }
+    float GetCurrentRadius() const { return 1.5f * GetPlayerScaleMult(); }
 
     void reset_physics();
     void move();

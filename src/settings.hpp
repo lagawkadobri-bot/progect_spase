@@ -83,4 +83,5 @@ std::vector<std::string> GetAvailableMods();
 void SelectMod(const std::string& modName);
 void InitModsSystem();
 std::ifstream OpenModConfig(const std::string& filename);
+std::string ResolveModAssetPath(const std::string& relPath);
 void ReloadAllModConfigs();

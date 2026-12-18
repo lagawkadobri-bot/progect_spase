@@ -1,5 +1,6 @@
 #include "structurs.hpp"
 #include "equipment.hpp"
+#include "settings.hpp"
 #include <sstream>
 #include <cstdlib>
 
@@ -10,13 +11,15 @@ static bool tech_sounds_loaded = false;
 static void EnsureTechSoundsLoaded()
 {
     if (tech_sounds_loaded || !IsAudioDeviceReady()) return;
-    if (FileExists("sounds/tech_queue.wav"))
+    std::string queueSoundPath = ResolveModAssetPath("sounds/tech_queue.wav");
+    if (FileExists(queueSoundPath.c_str()))
     {
-        snd_tech_queue = LoadSound("sounds/tech_queue.wav");
+        snd_tech_queue = LoadSound(queueSoundPath.c_str());
     }
-    if (FileExists("sounds/tech_complete.wav"))
+    std::string completeSoundPath = ResolveModAssetPath("sounds/tech_complete.wav");
+    if (FileExists(completeSoundPath.c_str()))
     {
-        snd_tech_complete = LoadSound("sounds/tech_complete.wav");
+        snd_tech_complete = LoadSound(completeSoundPath.c_str());
     }
     tech_sounds_loaded = true;
 }

@@ -3,6 +3,7 @@
 #include "turrets.hpp"
 #include "player.hpp"
 #include "engine_core.hpp"
+#include "settings.hpp"
 #include <sstream>
 
 std::unordered_map<uint32_t, BuildGrid> world_grids;
@@ -49,13 +50,14 @@ void LoadFoundationsData()
         if (iss >> mHp && mHp > 0) info.max_hp = mHp;
         if (iss >> arm && arm >= 0) info.armor = arm;
 
-        if (model_path != "none" && std::filesystem::exists(model_path))
+        std::string resolved_path = (model_path != "none") ? ResolveModAssetPath(model_path) : "none";
+        if (resolved_path != "none" && std::filesystem::exists(resolved_path))
         {
-            if (cache.count(model_path)) info.model = cache[model_path];
+            if (cache.count(resolved_path)) info.model = cache[resolved_path];
             else
             {
-                Model* m = new Model(LoadModel(model_path.c_str()));
-                cache[model_path] = m;
+                Model* m = new Model(LoadModel(resolved_path.c_str()));
+                cache[resolved_path] = m;
                 info.model = m;
             }
         }

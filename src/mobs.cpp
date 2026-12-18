@@ -2,6 +2,7 @@
 #include "buildings.hpp"
 #include "planets.hpp"
 #include "player.hpp"
+#include "settings.hpp"
 #include "turrets.hpp"
 #include "world_env.hpp"
 
@@ -417,13 +418,14 @@ Model* MobManager::GetOrLoadModel(const std::string& path)
     if (it != model_cache.end())
         return (it->second.meshCount > 0) ? &it->second : nullptr;
 
-    if (!FileExists(path.c_str()))
+    std::string resolvedPath = ResolveModAssetPath(path);
+    if (!FileExists(resolvedPath.c_str()))
     {
         model_cache[path] = Model{ 0 };
         return nullptr;
     }
 
-    Model mdl = LoadModel(path.c_str());
+    Model mdl = LoadModel(resolvedPath.c_str());
     model_cache[path] = mdl;
     return (model_cache[path].meshCount > 0) ? &model_cache[path] : nullptr;
 }
@@ -436,12 +438,13 @@ void MobManager::PlayCachedSound(const std::string& path)
     auto it = sound_cache.find(path);
     if (it == sound_cache.end())
     {
-        if (!FileExists(path.c_str()))
+        std::string resolvedPath = ResolveModAssetPath(path);
+        if (!FileExists(resolvedPath.c_str()))
         {
             sound_cache[path] = Sound{ 0 };
             return;
         }
-        sound_cache[path] = LoadSound(path.c_str());
+        sound_cache[path] = LoadSound(resolvedPath.c_str());
         it = sound_cache.find(path);
     }
 
@@ -484,19 +487,27 @@ bool MobManager::LoadConfig(const std::string& filepath)
             std::swap(current.spawn_config.spawn_group_size.min_val, current.spawn_config.spawn_group_size.max_val);
 
         GetOrLoadModel(current.model_path);
-        if (!current.hurt_sound_path.empty() && current.hurt_sound_path != "none")
+        if (!current.hurt_sound_path.empty() && current.hurt_sound_path != "none" && current.hurt_sound_path != "NONE")
         {
-            if (sound_cache.find(current.hurt_sound_path) == sound_cache.end() && FileExists(current.hurt_sound_path.c_str()))
-                sound_cache[current.hurt_sound_path] = LoadSound(current.hurt_sound_path.c_str());
+            if (sound_cache.find(current.hurt_sound_path) == sound_cache.end())
+            {
+                std::string resolvedHurt = ResolveModAssetPath(current.hurt_sound_path);
+                if (FileExists(resolvedHurt.c_str()))
+                    sound_cache[current.hurt_sound_path] = LoadSound(resolvedHurt.c_str());
+            }
         }
         for (const auto& atk : current.attacks)
         {
-            if (atk.enabled && !atk.shoot_sound_path.empty() && atk.shoot_sound_path != "none")
+            if (atk.enabled && !atk.shoot_sound_path.empty() && atk.shoot_sound_path != "none" && atk.shoot_sound_path != "NONE")
             {
-                if (sound_cache.find(atk.shoot_sound_path) == sound_cache.end() && FileExists(atk.shoot_sound_path.c_str()))
-sound_cache[atk.shoot_sound_path] = LoadSound(atk.shoot_sound_path.c_str());
-}
-}
+                if (sound_cache.find(atk.shoot_sound_path) == sound_cache.end())
+                {
+                    std::string resolvedShoot = ResolveModAssetPath(atk.shoot_sound_path);
+                    if (FileExists(resolvedShoot.c_str()))
+                        sound_cache[atk.shoot_sound_path] = LoadSound(resolvedShoot.c_str());
+                }
+            }
+        }
 mob_types[current.id] = current;
 type_id_list.push_back(current.id);
 };

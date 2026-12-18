@@ -393,9 +393,10 @@ void LoadPlanetBlocksData()
         if (bt.base_hp == 0) bt.base_hp = 1;
         bt.drop_count = (uint8_t)(dCnt > 255 ? 255 : dCnt);
 
-        if (bt.tex_path != "none" && std::filesystem::exists(bt.tex_path))
+        std::string resolvedTexPath = (bt.tex_path != "none") ? ResolveModAssetPath(bt.tex_path) : "none";
+        if (resolvedTexPath != "none" && std::filesystem::exists(resolvedTexPath))
         {
-            bt.tex = LoadTexture(bt.tex_path.c_str());
+            bt.tex = LoadTexture(resolvedTexPath.c_str());
             if (bt.tex.id != 0)
             {
                 GenTextureMipmaps(&bt.tex);
@@ -488,9 +489,10 @@ void LoadPlanetOresData()
             ot.tex_path = "none";
         }
 
-        if (ot.tex_path != "none" && std::filesystem::exists(ot.tex_path))
+        std::string resolvedOreTexPath = (ot.tex_path != "none") ? ResolveModAssetPath(ot.tex_path) : "none";
+        if (resolvedOreTexPath != "none" && std::filesystem::exists(resolvedOreTexPath))
         {
-            ot.tex = LoadTexture(ot.tex_path.c_str());
+            ot.tex = LoadTexture(resolvedOreTexPath.c_str());
             if (ot.tex.id != 0)
             {
                 GenTextureMipmaps(&ot.tex);
@@ -502,9 +504,10 @@ void LoadPlanetOresData()
             ot.tex = fallbackGrayTex;
         }
 
-        if (ot.model_path != "none" && std::filesystem::exists(ot.model_path))
+        std::string resolvedOreModelPath = (ot.model_path != "none") ? ResolveModAssetPath(ot.model_path) : "none";
+        if (resolvedOreModelPath != "none" && std::filesystem::exists(resolvedOreModelPath))
         {
-            ot.model = LoadModel(ot.model_path.c_str());
+            ot.model = LoadModel(resolvedOreModelPath.c_str());
             if (ot.model.meshCount > 0 && ot.model.materials != nullptr && ot.model.materialCount > 0 && ot.tex.id != 0)
             {
                 for (int m = 0; m < ot.model.materialCount; m++)
@@ -570,9 +573,10 @@ void LoadPlanetsData()
         if (pd.layer_height < 1.0f) pd.layer_height = 5.0f;
         pd.subdivisions = (int)Clamp((float)pd.subdivisions, 1.0f, 6.0f);
 
-        if (pd.far_2d_path != "none" && std::filesystem::exists(pd.far_2d_path))
+        std::string resolvedFar2dPath = (pd.far_2d_path != "none") ? ResolveModAssetPath(pd.far_2d_path) : "none";
+        if (resolvedFar2dPath != "none" && std::filesystem::exists(resolvedFar2dPath))
         {
-            Image tmpImg = LoadImage(pd.far_2d_path.c_str());
+            Image tmpImg = LoadImage(resolvedFar2dPath.c_str());
             if (tmpImg.data != nullptr)
             {
                 pd.map_avg_color = ComputeAverageImageColor(tmpImg);
@@ -610,7 +614,7 @@ static void RequestPlanetAssetsAsync(int planetIdx)
     if (pd.assets_loaded || pd.assets_loading) return;
 
     pd.assets_loading = true;
-    std::string farPath = pd.far_2d_path;
+    std::string farPath = (pd.far_2d_path != "none") ? ResolveModAssetPath(pd.far_2d_path) : "none";
 
     std::thread([planetIdx, farPath]() {
         AsyncPlanetPayload payload;
@@ -663,18 +667,20 @@ void UpdatePlanetsStreaming(const Vector3& playerPos)
                     p.far_img = { 0 };
                 }
 
-                if (pd.mid_3d_path != "none" && std::filesystem::exists(pd.mid_3d_path))
+                std::string resolvedMid3dPath = (pd.mid_3d_path != "none") ? ResolveModAssetPath(pd.mid_3d_path) : "none";
+                if (resolvedMid3dPath != "none" && std::filesystem::exists(resolvedMid3dPath))
                 {
-                    pd.mid_3d_model = LoadModel(pd.mid_3d_path.c_str());
+                    pd.mid_3d_model = LoadModel(resolvedMid3dPath.c_str());
                 }
 
                 // Получаем текстуру верхнего слоя (или серую заглушку) — на Этапе 2 здесь будет отрисовка по всем 5 типам блоков
                 const PlanetBlockType* topBlk = GetPlanetBlockTypeById(pd.layer_block_ids[0]);
                 Texture2D defaultBlockTex = (topBlk && topBlk->tex.id != 0) ? topBlk->tex : fallbackGrayTex;
 
-                if (pd.block_model_path != "none" && std::filesystem::exists(pd.block_model_path))
+                std::string resolvedBlockModelPath = (pd.block_model_path != "none") ? ResolveModAssetPath(pd.block_model_path) : "none";
+                if (resolvedBlockModelPath != "none" && std::filesystem::exists(resolvedBlockModelPath))
                 {
-                    pd.block_model = LoadModel(pd.block_model_path.c_str());
+                    pd.block_model = LoadModel(resolvedBlockModelPath.c_str());
                     if (pd.block_model.meshCount > 0 && pd.block_model.materials != nullptr && pd.block_model.materialCount > 0)
                     {
                         for (int m = 0; m < pd.block_model.materialCount; m++)

@@ -3,6 +3,8 @@
 #include "logistics.hpp"
 #include "mining_power.hpp"
 #include "player.hpp"
+#include "settings.hpp"
+
 
 extern std::ifstream OpenModConfig(const std::string& filename);
 
@@ -193,19 +195,21 @@ Model* TurretManager::GetOrLoadModel(const std::string& path)
     if (path.empty() || path == "none" || path == "NONE")
         return nullptr;
 
-    auto it = model_cache.find(path);
+    std::string resolvedPath = ResolveModAssetPath(path);
+
+    auto it = model_cache.find(resolvedPath);
     if (it != model_cache.end())
         return (it->second.meshCount > 0) ? &it->second : nullptr;
 
-    if (!FileExists(path.c_str()))
+    if (!FileExists(resolvedPath.c_str()))
     {
-        model_cache[path] = Model{ 0 };
+        model_cache[resolvedPath] = Model{ 0 };
         return nullptr;
     }
 
-    Model mdl = LoadModel(path.c_str());
-    model_cache[path] = mdl;
-    return (model_cache[path].meshCount > 0) ? &model_cache[path] : nullptr;
+    Model mdl = LoadModel(resolvedPath.c_str());
+    model_cache[resolvedPath] = mdl;
+    return (model_cache[resolvedPath].meshCount > 0) ? &model_cache[resolvedPath] : nullptr;
 }
 
 void TurretManager::PlayCachedSound(const std::string& path)
@@ -213,16 +217,18 @@ void TurretManager::PlayCachedSound(const std::string& path)
     if (path.empty() || path == "none" || path == "NONE")
         return;
 
-    auto it = sound_cache.find(path);
+    std::string resolvedPath = ResolveModAssetPath(path);
+
+    auto it = sound_cache.find(resolvedPath);
     if (it == sound_cache.end())
     {
-        if (!FileExists(path.c_str()))
+        if (!FileExists(resolvedPath.c_str()))
         {
-            sound_cache[path] = Sound{ 0 };
+            sound_cache[resolvedPath] = Sound{ 0 };
             return;
         }
-        sound_cache[path] = LoadSound(path.c_str());
-        it = sound_cache.find(path);
+        sound_cache[resolvedPath] = LoadSound(resolvedPath.c_str());
+        it = sound_cache.find(resolvedPath);
     }
 
     if (it != sound_cache.end() && it->second.frameCount > 0)
@@ -275,12 +281,13 @@ bool TurretManager::LoadConfig(const std::string& filepath)
         GetOrLoadModel(current.base_model_path);
         GetOrLoadModel(current.head_model_path);
 
-        if (!current.attack.shoot_sound_path.empty() && current.attack.shoot_sound_path != "none")
+        if (!current.attack.shoot_sound_path.empty() && current.attack.shoot_sound_path != "none" && current.attack.shoot_sound_path != "NONE")
         {
-            if (sound_cache.find(current.attack.shoot_sound_path) == sound_cache.end() &&
-                FileExists(current.attack.shoot_sound_path.c_str()))
+            std::string resolvedSoundPath = ResolveModAssetPath(current.attack.shoot_sound_path);
+            if (sound_cache.find(resolvedSoundPath) == sound_cache.end() &&
+                FileExists(resolvedSoundPath.c_str()))
             {
-                sound_cache[current.attack.shoot_sound_path] = LoadSound(current.attack.shoot_sound_path.c_str());
+                sound_cache[resolvedSoundPath] = LoadSound(resolvedSoundPath.c_str());
             }
         }
 
@@ -1102,9 +1109,9 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
 
         // 1. Неподвижное основание (GPU-инстансинг через g_instancedBatcher)
         Model* baseMdl = nullptr;
-        if (!type->base_model_path.empty() && type->base_model_path != "none")
+        if (!type->base_model_path.empty() && type->base_model_path != "none" && type->base_model_path != "NONE")
         {
-            auto it = model_cache.find(type->base_model_path);
+            auto it = model_cache.find(ResolveModAssetPath(type->base_model_path));
             if (it != model_cache.end() && it->second.meshCount > 0)
                 baseMdl = const_cast<Model*>(&it->second);
         }
@@ -1147,9 +1154,9 @@ void TurretManager::Draw3D(const Camera3D& cam, float maxRenderDist) const
         Quaternion headRot = QuaternionMultiply(baseRot, QuaternionMultiply(yawQ, pitchQ));
 
         Model* headMdl = nullptr;
-        if (!type->head_model_path.empty() && type->head_model_path != "none")
+        if (!type->head_model_path.empty() && type->head_model_path != "none" && type->head_model_path != "NONE")
         {
-            auto it = model_cache.find(type->head_model_path);
+            auto it = model_cache.find(ResolveModAssetPath(type->head_model_path));
             if (it != model_cache.end() && it->second.meshCount > 0)
                 headMdl = const_cast<Model*>(&it->second);
         }

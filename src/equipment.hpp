@@ -135,8 +135,50 @@ struct PassiveModuleDef
     float ammo_consume_sec = 0.0f;
     int durability_uses = 0;
     int durability_loss = 1;
+    int bonus_core_slots = 0;
+    int bonus_hand_slots = 0;
+    float player_scale_mult = 0.0f;
+    int max_equipped = 0; // 0 = без ограничения
     ModuleTriggerDef trigger;
     ModuleActionDef action;
+};
+
+struct UiThemeConfig
+{
+    std::string menu_title_text = "TEST SPACE";
+    std::string menu_title_image = "none";
+    std::string menu_bg_image = "none";
+    std::string button_tex_normal = "none";
+    std::string button_tex_hover = "none";
+    std::string button_tex_disabled = "none";
+
+    Color btn_text_normal = WHITE;
+    Color btn_text_hover = GOLD;
+    Color btn_text_disabled = GRAY;
+
+    std::string equip_panel_bg = "none";
+    std::string equip_tab_btn_tex = "none";
+    std::string equip_core_ring_tex = "none";
+    std::string equip_module_slot_tex = "none";
+    std::string equip_hand_slot_tex = "none";
+    std::string equip_bind_slot_tex = "none";
+    std::string equip_ammo_panel_bg = "none";
+    std::string equip_ammo_slot_tex = "none";
+
+    Texture2D tex_menu_title = { 0 };
+    Texture2D tex_menu_bg = { 0 };
+    Texture2D tex_btn_normal = { 0 };
+    Texture2D tex_btn_hover = { 0 };
+    Texture2D tex_btn_disabled = { 0 };
+
+    Texture2D tex_equip_panel_bg = { 0 };
+    Texture2D tex_equip_tab_btn = { 0 };
+    Texture2D tex_equip_core_ring = { 0 };
+    Texture2D tex_equip_module_slot = { 0 };
+    Texture2D tex_equip_hand_slot = { 0 };
+    Texture2D tex_equip_bind_slot = { 0 };
+    Texture2D tex_equip_ammo_panel_bg = { 0 };
+    Texture2D tex_equip_ammo_slot = { 0 };
 };
 
 struct EquippedHandSlot
@@ -200,6 +242,8 @@ struct EquipmentActionOutput
 class PlayerEquipmentSystem
 {
 public:
+    int base_core_slot_count = 1;
+    int base_hand_slot_count = 2;
     int core_slot_count = 1;
     int hand_slot_count = 2;
 
@@ -214,6 +258,7 @@ public:
     float bonus_speed_mult = 0.0f;
     float bonus_damage_mult = 0.0f;
     float bonus_craft_speed_mult = 0.0f;
+    float bonus_player_scale_mult = 0.0f;
 
     // Состояние выдвижной UI-панели «Руки и Модули»
     bool panel_open = false;
@@ -222,16 +267,18 @@ public:
     bool rebind_just_started = false;
 
     void InitFromGameRules();
-    void ResizeSlots(int newCoreCount, int newHandCount);
+    void ResizeSlots(int newCoreCount, int newHandCount, std::vector<slot>* outOverflow = nullptr);
     void SyncAmmoSlotsWithEquipment(std::vector<slot>& overflowDrops);
 
     bool IsCoreItemValid(unsigned itemId) const;
     bool IsHandItemValid(unsigned itemId) const;
+    int CountEquippedModuleId(unsigned itemId) const;
+    bool CanEquipModuleItem(unsigned itemId, unsigned replacingItemId = 0) const;
     int FindHandDefIndices(unsigned itemId, std::vector<size_t>& outIndices) const;
     int FindModuleDefIndices(unsigned itemId, std::vector<size_t>& outIndices) const;
 
     bool ConsumeAmmo(unsigned ammoItemId, unsigned count);
-    void RecalculateConstantModules();
+    void RecalculateConstantModules(std::vector<slot>* outOverflow = nullptr);
     void UpdateTimedBuffs(float dt);
 
     // Event-driven запуск триггеров пассивных модулей
@@ -253,6 +300,7 @@ public:
 };
 
 extern GameRulesConfig gamerules;
+extern UiThemeConfig ui_theme;
 extern std::vector<HandAbilityDef> hand_defs;
 extern std::vector<PassiveModuleDef> module_defs;
 extern PlayerEquipmentSystem player_equipment;
@@ -260,6 +308,7 @@ extern PlayerEquipmentSystem player_equipment;
 void LoadGameRulesConfig();
 void LoadHandsConfig();
 void LoadModulesConfig();
+void LoadUiThemeConfig();
 void ReloadEquipmentConfigs();
 void UnloadEquipmentResources();
 

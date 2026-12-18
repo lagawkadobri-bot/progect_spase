@@ -158,9 +158,11 @@ void RequestBiomeAssetsAsync(int biomeIdx)
     if (bt.is_loaded || bt.is_loading) return;
 
     bt.is_loading = true;
-    std::string skyPath = bt.skybox_path;
+    std::string skyPath = (!bt.skybox_path.empty() && bt.skybox_path != "none")
+        ? ResolveModAssetPath(bt.skybox_path)
+        : "none";
 
-    // Собираем список руд этого биома, чьи текстуры ещё не загружены
+    // Собираем список типов метеоров этого биома, чьи текстуры ещё не загружены
     std::vector<std::pair<size_t, std::string>> oresToLoad;
     for (const auto& rule : bt.meteors)
     {
@@ -168,7 +170,10 @@ void RequestBiomeAssetsAsync(int biomeIdx)
         if (oIdx < ore_types.size() && !ore_types[oIdx].tex_loaded && !ore_types[oIdx].tex_loading)
         {
             ore_types[oIdx].tex_loading = true;
-            oresToLoad.push_back({ oIdx, ore_types[oIdx].texture_path });
+            std::string resolvedOrePath = (!ore_types[oIdx].texture_path.empty() && ore_types[oIdx].texture_path != "none")
+                ? ResolveModAssetPath(ore_types[oIdx].texture_path)
+                : "";
+            oresToLoad.push_back({ oIdx, resolvedOrePath });
         }
     }
 
@@ -411,13 +416,18 @@ static bool TryStartRandomBiomeTrack(int biomeIdx)
 
     const BiomeType& bt = biome_types[biomeIdx];
     std::vector<int> validSlots;
+    std::array<std::string, 3> resolvedMusicPaths;
     validSlots.reserve(3);
 
     for (int i = 0; i < 3; i++)
     {
-        if (!bt.music_paths[i].empty() && bt.music_paths[i] != "none" && FileExists(bt.music_paths[i].c_str()))
+        if (!bt.music_paths[i].empty() && bt.music_paths[i] != "none")
         {
-            validSlots.push_back(i);
+            resolvedMusicPaths[i] = ResolveModAssetPath(bt.music_paths[i]);
+            if (!resolvedMusicPaths[i].empty() && FileExists(resolvedMusicPaths[i].c_str()))
+            {
+                validSlots.push_back(i);
+            }
         }
     }
 
@@ -430,7 +440,7 @@ static bool TryStartRandomBiomeTrack(int biomeIdx)
     }
 
     int chosenSlot = validSlots[GetRandomValue(0, (int)validSlots.size() - 1)];
-    Music stream = LoadMusicStream(bt.music_paths[chosenSlot].c_str());
+    Music stream = LoadMusicStream(resolvedMusicPaths[chosenSlot].c_str());
     if (stream.stream.buffer == nullptr) return false;
 
     stream.looping = false;

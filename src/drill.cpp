@@ -3,6 +3,7 @@
 #include "planets.hpp"
 #include "player.hpp"
 #include "engine_core.hpp"
+#include "settings.hpp"
 #include <sstream>
 
 std::vector<drill_const_data> drill_types;
@@ -49,7 +50,7 @@ void LoadDrillsData()
         iss >> work_snd;
 
         drill_const_data info;
-        info.work_sound_path = work_snd;
+        info.work_sound_path = (work_snd != "none" && !work_snd.empty()) ? ResolveModAssetPath(work_snd) : work_snd;
         info.power_usage = pwr_use;
         info.target_id = target_id;
         info.big = bloks_const_data::pack_size(sx, sy, sz);
@@ -64,10 +65,12 @@ void LoadDrillsData()
         info.max_stack = (uint16_t)(max_st < 1 ? 1 : max_st);
 
         auto loadCached = [&](const std::string& path) -> Model* {
-            if (path == "none" || !std::filesystem::exists(path)) return nullptr;
-            if (cache.count(path)) return cache[path];
-            Model* m = new Model(LoadModel(path.c_str()));
-            cache[path] = m;
+            if (path == "none" || path.empty()) return nullptr;
+            std::string resolvedPath = ResolveModAssetPath(path);
+            if (!std::filesystem::exists(resolvedPath)) return nullptr;
+            if (cache.count(resolvedPath)) return cache[resolvedPath];
+            Model* m = new Model(LoadModel(resolvedPath.c_str()));
+            cache[resolvedPath] = m;
             return m;
         };
 

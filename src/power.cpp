@@ -2,6 +2,7 @@
 #include "turrets.hpp"
 #include "player.hpp"
 #include "engine_core.hpp"
+#include "settings.hpp"
 #include <sstream>
 #include <queue>
 
@@ -60,14 +61,18 @@ void LoadPowerData()
         info.power_usage = pwr_use;
         info.requires_foundation = (req_found != 0);
 
-        if (model_path != "none" && std::filesystem::exists(model_path))
+        if (model_path != "none" && !model_path.empty())
         {
-            if (cache.count(model_path)) info.model = cache[model_path];
-            else
+            std::string resolvedModelPath = ResolveModAssetPath(model_path);
+            if (std::filesystem::exists(resolvedModelPath))
             {
-                Model* m = new Model(LoadModel(model_path.c_str()));
-                cache[model_path] = m;
-                info.model = m;
+                if (cache.count(resolvedModelPath)) info.model = cache[resolvedModelPath];
+                else
+                {
+                    Model* m = new Model(LoadModel(resolvedModelPath.c_str()));
+                    cache[resolvedModelPath] = m;
+                    info.model = m;
+                }
             }
         }
 

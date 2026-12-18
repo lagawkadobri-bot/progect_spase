@@ -1,4 +1,5 @@
 #include "structurs.hpp"
+#include "equipment.hpp"
 #include <sstream>
 
 std::vector<crawt> cr;
@@ -91,16 +92,8 @@ void PlayCraftSound(const std::string& rawPath)
     auto it = cached_craft_sounds.find(rawPath);
     if (it == cached_craft_sounds.end())
     {
-        std::string foundPath;
-        if (FileExists(rawPath.c_str())) foundPath = rawPath;
-        else if (!active_mod_dir.empty() && FileExists((active_mod_dir / rawPath).u8string().c_str()))
-            foundPath = (active_mod_dir / rawPath).u8string();
-        else if (FileExists((std::string("sounds/") + rawPath).c_str()))
-            foundPath = std::string("sounds/") + rawPath;
-        else if (FileExists((std::string("../") + rawPath).c_str()))
-            foundPath = std::string("../") + rawPath;
-        else if (FileExists((std::string("../sounds/") + rawPath).c_str()))
-            foundPath = std::string("../sounds/") + rawPath;
+        std::string foundPath = ResolveModAssetPath(rawPath);
+        if (foundPath.empty()) foundPath = ResolveModAssetPath(std::string("sounds/") + rawPath);
 
         if (foundPath.empty())
         {
@@ -248,9 +241,17 @@ int inventori::draw_craft_queue(const std::vector<potok_crawt>& queue, const std
     int invSlotSize = std::max(24, (int)std::round(60.0f * uiScale));
     int invPad = std::max(4, (int)std::round(10.0f * uiScale));
 
+    int barExtraH = std::max(8, (int)std::round(20.0f * uiScale));
+    int barBottomMargin = std::max(6, (int)std::round(15.0f * uiScale));
+    float hotbarTotalH = (float)(invSlotSize + barExtraH + barBottomMargin);
+    int invGridH = 5 * (invSlotSize + invPad);
+    float screenH = (float)GetScreenHeight();
+    float closedStartY = screenH / 3.0f;
+    float openStartY = std::max(closedStartY, screenH - hotbarTotalH - (float)invGridH - 18.0f);
+
     int invGridW = columns * (invSlotSize + invPad);
     int startX = (int)(GetScreenWidth() / 2.4f) - (invGridW / 3);
-    int startY = GetScreenHeight() / 3;
+    int startY = (int)std::round(Lerp(closedStartY, openStartY, player_equipment.panel_anim_t));
     int panelWidth = (int)std::round(390.0f * uiScale);
     int panelX = startX - panelWidth - (int)std::round(25.0f * uiScale);
     int qStartY = startY + 5 * (invSlotSize + invPad) + (int)std::round(12.0f * uiScale);

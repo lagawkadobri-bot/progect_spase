@@ -13,27 +13,16 @@ uint8_t build_conv_roll = 0;
 
 static std::unordered_set<unsigned> fluid_items;
 
-void LoadFluidsData()
+void ClearFluidItems()
 {
     fluid_items.clear();
-    std::ifstream file = OpenModConfig("fluids.txt");
-    if (!file.is_open()) return;
-
-    std::string line;
-    while (std::getline(file, line))
-    {
-        if (line.empty() || line.front() == '#' || line.rfind("//", 0) == 0) continue;
-        std::istringstream iss(line);
-        unsigned id = 0;
-        if (iss >> id && id > 0) fluid_items.insert(id);
-    }
-    file.close();
 }
 
 void RegisterFluidItem(unsigned item_id)
 {
     if (item_id > 0) fluid_items.insert(item_id);
 }
+
 
 bool is_fluid_item(unsigned item_id)
 {
@@ -99,16 +88,17 @@ void LoadConveyorsData()
             std::string mPath = "none";
             if (!(iss >> mPath)) mPath = "none";
 
-            if (mPath != "none" && std::filesystem::exists(mPath))
+            std::string resolvedPath = (mPath != "none") ? ResolveModAssetPath(mPath) : "none";
+            if (resolvedPath != "none" && std::filesystem::exists(resolvedPath))
             {
-                if (loadedModelsCache.count(mPath))
+                if (loadedModelsCache.count(resolvedPath))
                 {
-                    info.models[m] = loadedModelsCache[mPath];
+                    info.models[m] = loadedModelsCache[resolvedPath];
                 }
                 else
                 {
-                    Model* newModel = new Model(LoadModel(mPath.c_str()));
-                    loadedModelsCache[mPath] = newModel;
+                    Model* newModel = new Model(LoadModel(resolvedPath.c_str()));
+                    loadedModelsCache[resolvedPath] = newModel;
                     info.models[m] = newModel;
                 }
             }

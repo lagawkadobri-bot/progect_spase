@@ -111,6 +111,30 @@ std::ifstream OpenModConfig(const std::string& filename)
     return std::ifstream(filename);
 }
 
+std::string ResolveModAssetPath(const std::string& relPath)
+{
+    if (relPath.empty() || relPath == "none" || relPath == "NONE") return "";
+
+    std::filesystem::path rel = PathFromUtf8(relPath);
+
+    if (!active_mod_dir.empty())
+    {
+        std::filesystem::path modCandidate = active_mod_dir / rel;
+        std::string modStr = PathToUtf8(modCandidate);
+        if (FileExists(modStr.c_str())) return modStr;
+    }
+
+    if (FileExists(relPath.c_str())) return relPath;
+
+    std::string upOne = PathToUtf8(std::filesystem::path("..") / rel);
+    if (FileExists(upOne.c_str())) return upOne;
+
+    std::string upTwo = PathToUtf8(std::filesystem::path("../..") / rel);
+    if (FileExists(upTwo.c_str())) return upTwo;
+
+    return "";
+}
+
 static std::string BinaryToHex(const std::string& bin)
 {
     static const char hexChars[] = "0123456789ABCDEF";
@@ -989,8 +1013,8 @@ for (const auto& gPair : world_grids)
 }
 {
 std::vector<slot> equipOverflow;
+player_equipment.RecalculateConstantModules(&equipOverflow);
 player_equipment.SyncAmmoSlotsWithEquipment(equipOverflow);
-player_equipment.RecalculateConstantModules();
 for (const slot& ov : equipOverflow)
 {
 if (ov.id != 0 && ov.predmet > 0) droped.push_back(drop(player.data.xyz, ov));

@@ -29,12 +29,8 @@ static void PlayCachedInventorySound(const std::string& rawPath)
     auto it = cached_inv_sounds.find(rawPath);
     if (it == cached_inv_sounds.end())
     {
-        std::string foundPath;
-        if (FileExists(rawPath.c_str())) foundPath = rawPath;
-        else if (!active_mod_dir.empty() && FileExists((active_mod_dir / rawPath).u8string().c_str()))
-            foundPath = (active_mod_dir / rawPath).u8string();
-        else if (FileExists((std::string("../") + rawPath).c_str()))
-            foundPath = std::string("../") + rawPath;
+        std::string foundPath = ResolveModAssetPath(rawPath);
+        if (foundPath.empty()) foundPath = ResolveModAssetPath(std::string("sounds/") + rawPath);
 
         if (foundPath.empty())
         {
@@ -553,10 +549,19 @@ void inventori::draw(Vector3 dropPos)
         Rectangle toggleBtn = { tabX, tabY, tabW, tabH };
         bool hoverBtn = CheckCollisionPointRec(GetMousePosition(), toggleBtn);
 
-        Color fill = player_equipment.panel_open ? Color{ 38, 62, 96, 245 } : Color{ 22, 30, 46, 235 };
-        if (hoverBtn) fill = Color{ 48, 76, 118, 250 };
-        DrawRectangleRec(toggleBtn, fill);
-        DrawRectangleLinesEx(toggleBtn, 1.8f, hoverBtn ? GOLD : SKYBLUE);
+        if (ui_theme.tex_equip_tab_btn.id != 0)
+        {
+            DrawTexturePro(ui_theme.tex_equip_tab_btn,
+                           { 0, 0, (float)ui_theme.tex_equip_tab_btn.width, (float)ui_theme.tex_equip_tab_btn.height },
+                           toggleBtn, { 0, 0 }, 0.0f, hoverBtn ? Color{ 255, 245, 210, 255 } : WHITE);
+        }
+        else
+        {
+            Color fill = player_equipment.panel_open ? Color{ 38, 62, 96, 245 } : Color{ 22, 30, 46, 235 };
+            if (hoverBtn) fill = Color{ 48, 76, 118, 250 };
+            DrawRectangleRec(toggleBtn, fill);
+            DrawRectangleLinesEx(toggleBtn, 1.8f, hoverBtn ? GOLD : SKYBLUE);
+        }
 
         const char* btnLabel = player_equipment.panel_open ? "[ СКРЫТЬ РУКИ И МОДУЛИ ]" : "[ РУКИ И МОДУЛИ ]";
         int btnFont = std::max(11, (int)std::round(16.0f * uiScale));
