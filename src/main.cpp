@@ -9,6 +9,7 @@
 #include "planets.hpp"
 #include "player.hpp"
 #include "equipment.hpp"
+#include "mod_editor.hpp"
 #include "mobs.hpp"
 #include "turrets.hpp"
 #include "rlgl.h"
@@ -88,6 +89,10 @@ int locCamPos3D = -1, locCamDir3D = -1;
 Mesh farQuadMesh = { 0 };
 Shader farShader2D;
 int locCamPos2D = -1, locCamDir2D = -1, locCamRight2D = -1, locCamUp2D = -1;
+
+Shader mapShader = { 0 };
+Material mapMaterial = { 0 };
+static Vector3 last_biome_stream_pos = { 0.0f, 2.0f, 0.0f };
 
 // Шейдер ближнего 3D-слоя с отсечением за спиной на GPU
 const char* vsInstancing3D = R"(
@@ -242,7 +247,7 @@ void LoadGameFont()
     for (int i = 1024; i <= 1279; i++) codepoints[count++] = i;
 
     std::string resolvedFont = ResolveModAssetPath("assets/font.ttf");
-    const char* fontPath = (!resolvedFont.empty() && std::filesystem::exists(resolvedFont))
+    const char* fontPath = (!resolvedFont.empty() && FileExistsUtf8(resolvedFont))
         ? resolvedFont.c_str()
         : "C:/Windows/Fonts/arial.ttf";
 
@@ -260,9 +265,10 @@ void LoadMeteorTextures()
     meteor_textures.push_back({ 0 });
 
     std::string folderPath = ResolveModAssetPath("assets/meteor");
-    if (folderPath.empty() || !std::filesystem::exists(folderPath)) return;
+    std::error_code ec;
+    if (folderPath.empty() || !std::filesystem::exists(std::filesystem::u8path(folderPath), ec)) return;
 
-    for (const auto& entry : std::filesystem::directory_iterator(folderPath))
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::u8path(folderPath)))
     {
         if (entry.is_regular_file())
         {
@@ -276,7 +282,7 @@ void LoadMeteorTextures()
                     {
                         meteor_textures.resize(id + 1, { 0 });
                     }
-                    meteor_textures[id] = LoadTexture(entry.path().string().c_str());
+                    meteor_textures[id] = LoadTextureUtf8Safe(entry.path().u8string(), false, TEXTURE_FILTER_BILINEAR);
                 }
             }
             catch (...) {}
@@ -294,9 +300,10 @@ void LoadDropTextures()
     drop_textures.push_back({ 0 });
 
     std::string folderPath = ResolveModAssetPath("assets/drop");
-    if (folderPath.empty() || !std::filesystem::exists(folderPath)) return;
+    std::error_code ec;
+    if (folderPath.empty() || !std::filesystem::exists(std::filesystem::u8path(folderPath), ec)) return;
 
-    for (const auto& entry : std::filesystem::directory_iterator(folderPath))
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::u8path(folderPath)))
     {
         if (entry.is_regular_file())
         {
@@ -310,12 +317,7 @@ void LoadDropTextures()
                     {
                         drop_textures.resize(id + 1, { 0 });
                     }
-                    drop_textures[id] = LoadTexture(entry.path().string().c_str());
-                    if (drop_textures[id].id != 0)
-                    {
-                        GenTextureMipmaps(&drop_textures[id]);
-                        SetTextureFilter(drop_textures[id], TEXTURE_FILTER_BILINEAR);
-                    }
+                    drop_textures[id] = LoadTextureUtf8Safe(entry.path().u8string(), true, TEXTURE_FILTER_BILINEAR);
                 }
             }
             catch (...) {}
@@ -422,32 +424,9 @@ void LoadItemsData()
         }
         item_names[id] = displayName;
 
-        if (!resolvedTexPath.empty() && std::filesystem::exists(p))
+        if (!resolvedTexPath.empty())
         {
-            // Читаем байты файла через std::ifstream(p) — он корректно открывает русские пути в UTF-8 на Windows!
-            std::ifstream imgFile(p, std::ios::binary | std::ios::ate);
-            if (imgFile.is_open())
-            {
-                std::streamsize size = imgFile.tellg();
-                imgFile.seekg(0, std::ios::beg);
-                std::vector<unsigned char> buffer((size_t)size);
-                if (imgFile.read((char*)buffer.data(), size))
-                {
-                    std::string ext = p.extension().string();
-                    Image img = LoadImageFromMemory(ext.c_str(), buffer.data(), (int)size);
-                    if (img.data != nullptr)
-                    {
-                        item_textures[id] = LoadTextureFromImage(img);
-                        UnloadImage(img);
-                        if (item_textures[id].id != 0)
-                        {
-                            GenTextureMipmaps(&item_textures[id]);
-                            SetTextureFilter(item_textures[id], TEXTURE_FILTER_BILINEAR);
-                        }
-                    }
-
-                }
-            }
+            item_textures[id] = LoadTextureUtf8Safe(resolvedTexPath, true, TEXTURE_FILTER_BILINEAR);
         }
     }
     file.close();
@@ -575,10 +554,10 @@ static void ReloadGameplayVisualAssets()
     if (laserModel.meshCount > 0) { UnloadModel(laserModel); laserModel = { 0 }; }
     if (laserBoomModel.meshCount > 0) { UnloadModel(laserBoomModel); laserBoomModel = { 0 }; }
 
-    inventori_texture = LoadTexture(ResolveModAssetPath("assets/inventori.png").c_str());
-    inventori_crawt = LoadTexture(ResolveModAssetPath("assets/inventori_crawt.png").c_str());
-    inventori_crawt_slot = LoadTexture(ResolveModAssetPath("assets/inventori_crawt_slot.png").c_str());
-    hot = LoadTexture(ResolveModAssetPath("assets/hot.png").c_str());
+    inventori_texture = LoadTextureUtf8Safe(ResolveModAssetPath("assets/inventori.png"));
+    inventori_crawt = LoadTextureUtf8Safe(ResolveModAssetPath("assets/inventori_crawt.png"));
+    inventori_crawt_slot = LoadTextureUtf8Safe(ResolveModAssetPath("assets/inventori_crawt_slot.png"));
+    hot = LoadTextureUtf8Safe(ResolveModAssetPath("assets/hot.png"));
 
     LoadDropTextures();
     LoadLabTextures();
@@ -587,7 +566,7 @@ static void ReloadGameplayVisualAssets()
     dropModel = LoadModel(ResolveModAssetPath("assets/meteor.glb").c_str());
     meteor3d = LoadModel(ResolveModAssetPath("assets/meteor.glb").c_str());
 
-    laser_texture = LoadTexture(ResolveModAssetPath("assets/laser.png").c_str());
+    laser_texture = LoadTextureUtf8Safe(ResolveModAssetPath("assets/laser.png"));
     laserModel = LoadModel(ResolveModAssetPath("assets/laser.glb").c_str());
     if (laser_texture.id != 0)
     {
@@ -690,9 +669,7 @@ void LoadUiTextures()
 {
     UnloadUiTextures();
     auto tryLoad = [](const char* path) -> Texture2D {
-        std::string resolved = ResolveModAssetPath(path);
-        if (!resolved.empty() && std::filesystem::exists(resolved)) return LoadTexture(resolved.c_str());
-        return { 0 };
+        return LoadTextureUtf8Safe(ResolveModAssetPath(path));
     };
     ui_textures.panel_factory  = tryLoad("assets/ui/panel_factory.png");
     ui_textures.panel_lab      = tryLoad("assets/ui/panel_lab.png");
@@ -881,7 +858,6 @@ void ReloadAllModConfigs()
     ApplyGameRulesLocksToSettings();
     RegisterMiningPowerBlueprintHooks();
 
-
     meteorMaterials.resize(ore_types.size());
     farMeteorMaterials.resize(ore_types.size());
     for (size_t i = 0; i < ore_types.size(); i++)
@@ -895,6 +871,12 @@ void ReloadAllModConfigs()
         farMeteorMaterials[i].shader = farShader2D;
         if (ore_types[i].tex2d.id != 0) farMeteorMaterials[i].maps[MATERIAL_MAP_DIFFUSE].texture = ore_types[i].tex2d;
         else farMeteorMaterials[i].maps[MATERIAL_MAP_DIFFUSE].color = GRAY;
+    }
+
+    if (!biome_types.empty())
+    {
+        current_biome_idx = -1;
+        UpdateBiomeStreamingAndSkybox(last_biome_stream_pos);
     }
 }
 // Полноэкранная 3D-карта разведки (открывается на KEY_M)
@@ -910,26 +892,27 @@ void DrawSpaceMap3D(const gg& player)
     static bool mapInit = false;
 
     static int editingMarkerIdx = -1;
-    static Shader mapShader = { 0 };
     static int locMapRight = -1, locMapUp = -1;
-    static Material mapMaterial = { 0 };
 
     if (!mapInit)
     {
         mapCam.target = player.data.xyz;
         mapInit = true;
 
-        mapShader = LoadShaderFromMemory(vsMapInstancing, fsMapInstancing);
-        mapShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(mapShader, "mvp");
-        *(mapShader.locs + 10) = GetShaderLocationAttrib(mapShader, "instanceTransform");
-        locMapRight = GetShaderLocation(mapShader, "camRight");
-        locMapUp = GetShaderLocation(mapShader, "camUp");
+        if (mapShader.id == 0)
+        {
+            mapShader = LoadShaderFromMemory(vsMapInstancing, fsMapInstancing);
+            mapShader.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(mapShader, "mvp");
+            *(mapShader.locs + 10) = GetShaderLocationAttrib(mapShader, "instanceTransform");
+            locMapRight = GetShaderLocation(mapShader, "camRight");
+            locMapUp = GetShaderLocation(mapShader, "camUp");
 
-        mapMaterial = LoadMaterialDefault();
-        mapMaterial.shader = mapShader;
-        mapMaterial.maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
-        if (!ore_types.empty() && ore_types.front().tex2d.id != 0)
-            mapMaterial.maps[MATERIAL_MAP_DIFFUSE].texture = ore_types.front().tex2d;
+            mapMaterial = LoadMaterialDefault();
+            mapMaterial.shader = mapShader;
+            mapMaterial.maps[MATERIAL_MAP_DIFFUSE].color = WHITE;
+            if (!ore_types.empty() && ore_types.front().tex2d.id != 0)
+                mapMaterial.maps[MATERIAL_MAP_DIFFUSE].texture = ore_types.front().tex2d;
+        }
     }
 
     static size_t lastVisitedCount = 0;
@@ -1457,6 +1440,7 @@ void DrawSpaceMap3D(const gg& player)
 
 void UpdateWorld(gg& player)
 {
+    last_biome_stream_pos = player.data.xyz;
     UpdateAutoSaveTimer(player);
     UpdateBiomeStreamingAndSkybox(player.data.xyz);
     UpdatePlanetsStreaming(player.data.xyz);
@@ -3205,6 +3189,17 @@ int main()
                 hasActiveSession = true;
             }
         }
+        else if (menuChoice == 4)
+        {
+            int edRes = RunModEditorLoop();
+            ReloadAllModConfigs();
+            if (edRes == 3 || WindowShouldClose())
+            {
+                exitApp = true;
+                break;
+            }
+            continue;
+        }
         if (menuChoice == 3 || WindowShouldClose())
         {
             exitApp = true;
@@ -3298,6 +3293,11 @@ int main()
         gameFont = { 0 };
     }
     UnloadMesh(farQuadMesh);
+    if (mapShader.id != 0)
+    {
+        UnloadShader(mapShader);
+        mapShader = { 0 };
+    }
     UnloadShader(farShader2D);
     UnloadShader(instancingShader);
     UnloadModel(laserModel);

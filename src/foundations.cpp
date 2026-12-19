@@ -51,7 +51,7 @@ void LoadFoundationsData()
         if (iss >> arm && arm >= 0) info.armor = arm;
 
         std::string resolved_path = (model_path != "none") ? ResolveModAssetPath(model_path) : "none";
-        if (resolved_path != "none" && std::filesystem::exists(resolved_path))
+        if (resolved_path != "none" && FileExistsUtf8(resolved_path))
         {
             if (cache.count(resolved_path)) info.model = cache[resolved_path];
             else

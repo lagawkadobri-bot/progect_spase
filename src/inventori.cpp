@@ -581,16 +581,17 @@ void inventori::draw(Vector3 dropPos)
         player_equipment.panel_anim_t = 0.0f;
     }
 
-    if (inventori_texture.id != 0)
+    Texture2D activeInvBg = (ui_theme.tex_inv_bg.id != 0) ? ui_theme.tex_inv_bg : inventori_texture;
+    if (activeInvBg.id != 0)
     {
-        Rectangle source = { 0.0f, 0.0f, (float)inventori_texture.width, (float)inventori_texture.height };
+        Rectangle source = { 0.0f, 0.0f, (float)activeInvBg.width, (float)activeInvBg.height };
         Rectangle dest = {
             (float)(startX - bgPad),
             (float)(startY - bgPad),
             (float)(columns * (slotSize + padding) + bgPad),
             (float)(rows * (slotSize + padding) + bgPad)
         };
-        DrawTexturePro(inventori_texture, source, dest, { 0.0f, 0.0f }, 0.0f, WHITE);
+        DrawTexturePro(activeInvBg, source, dest, { 0.0f, 0.0f }, 0.0f, WHITE);
     }
 
     int idFontSize = std::max(12, (int)std::round(30.0f * uiScale));
@@ -1075,16 +1076,17 @@ void inventori::draw_hot_bar()
     int startY = GetScreenHeight() - barHeight - barBottomMargin;
 
     // 1. Отрисовка фоновой текстуры hot
-    if (hot.id != 0)
+    Texture2D activeHotBg = (ui_theme.tex_hotbar_bg.id != 0) ? ui_theme.tex_hotbar_bg : hot;
+    if (activeHotBg.id != 0)
     {
-        Rectangle src = { 0.0f, 0.0f, (float)hot.width, (float)hot.height };
+        Rectangle src = { 0.0f, 0.0f, (float)activeHotBg.width, (float)activeHotBg.height };
         Rectangle dst = {
             (float)(startX - barPad),
             (float)(startY - barPad),
             (float)barWidth,
             (float)barHeight
         };
-        DrawTexturePro(hot, src, dst, { 0.0f, 0.0f }, 0.0f, WHITE);
+        DrawTexturePro(activeHotBg, src, dst, { 0.0f, 0.0f }, 0.0f, WHITE);
     }
     else
     {

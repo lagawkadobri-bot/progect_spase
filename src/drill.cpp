@@ -67,7 +67,7 @@ void LoadDrillsData()
         auto loadCached = [&](const std::string& path) -> Model* {
             if (path == "none" || path.empty()) return nullptr;
             std::string resolvedPath = ResolveModAssetPath(path);
-            if (!std::filesystem::exists(resolvedPath)) return nullptr;
+            if (!FileExistsUtf8(resolvedPath)) return nullptr;
             if (cache.count(resolvedPath)) return cache[resolvedPath];
             Model* m = new Model(LoadModel(resolvedPath.c_str()));
             cache[resolvedPath] = m;

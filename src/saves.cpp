@@ -111,6 +111,14 @@ std::ifstream OpenModConfig(const std::string& filename)
     return std::ifstream(filename);
 }
 
+bool FileExistsUtf8(const std::string& utf8Path)
+{
+    if (utf8Path.empty()) return false;
+    std::error_code ec;
+    std::filesystem::path p = PathFromUtf8(utf8Path);
+    return std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec);
+}
+
 std::string ResolveModAssetPath(const std::string& relPath)
 {
     if (relPath.empty() || relPath == "none" || relPath == "NONE") return "";
@@ -121,18 +129,82 @@ std::string ResolveModAssetPath(const std::string& relPath)
     {
         std::filesystem::path modCandidate = active_mod_dir / rel;
         std::string modStr = PathToUtf8(modCandidate);
-        if (FileExists(modStr.c_str())) return modStr;
+        if (FileExistsUtf8(modStr)) return modStr;
     }
 
-    if (FileExists(relPath.c_str())) return relPath;
+    if (FileExistsUtf8(relPath)) return relPath;
 
     std::string upOne = PathToUtf8(std::filesystem::path("..") / rel);
-    if (FileExists(upOne.c_str())) return upOne;
+    if (FileExistsUtf8(upOne)) return upOne;
 
     std::string upTwo = PathToUtf8(std::filesystem::path("../..") / rel);
-    if (FileExists(upTwo.c_str())) return upTwo;
+    if (FileExistsUtf8(upTwo)) return upTwo;
 
     return "";
+}
+
+Texture2D LoadTextureUtf8Safe(const std::string& path, bool genMipmaps, int filter)
+{
+    if (!FileExistsUtf8(path)) return Texture2D{ 0 };
+
+    std::filesystem::path u8p = PathFromUtf8(path);
+    std::ifstream in(u8p, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return Texture2D{ 0 };
+
+    std::streamsize sz = in.tellg();
+    if (sz <= 0 || sz > 64 * 1024 * 1024) return Texture2D{ 0 };
+    in.seekg(0, std::ios::beg);
+
+    std::vector<unsigned char> buf((size_t)sz);
+    if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) return Texture2D{ 0 };
+
+    // Определяем реальный формат по магическим байтам в начале файла
+    const char* detectedExt = nullptr;
+    if (buf.size() >= 4 && buf[0] == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47)
+        detectedExt = ".png";
+    else if (buf.size() >= 4 && buf[0] == 0x47 && buf[1] == 0x49 && buf[2] == 0x46 && buf[3] == 0x38)
+        detectedExt = ".gif";
+    else if (buf.size() >= 2 && buf[0] == 0x42 && buf[1] == 0x4D)
+        detectedExt = ".bmp";
+    else if (buf.size() >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF)
+        detectedExt = ".jpg";
+
+    Image img = { 0 };
+    if (detectedExt != nullptr)
+    {
+        img = LoadImageFromMemory(detectedExt, buf.data(), (int)buf.size());
+    }
+
+    if (img.data == nullptr)
+    {
+        std::string ext = u8p.extension().u8string();
+        for (size_t i = 0; i < ext.size(); i++) ext[i] = (char)std::tolower((unsigned char)ext[i]);
+        if (!ext.empty()) img = LoadImageFromMemory(ext.c_str(), buf.data(), (int)buf.size());
+    }
+
+    if (img.data == nullptr)
+    {
+        static const char* fallbackExts[5] = { ".png", ".jpg", ".bmp", ".tga", ".gif" };
+        for (int k = 0; k < 5 && img.data == nullptr; k++)
+        {
+            img = LoadImageFromMemory(fallbackExts[k], buf.data(), (int)buf.size());
+        }
+    }
+
+    if (img.data == nullptr) return Texture2D{ 0 };
+
+    Texture2D tex = LoadTextureFromImage(img);
+    UnloadImage(img);
+
+    if (tex.id != 0)
+    {
+        if (genMipmaps)
+        {
+            GenTextureMipmaps(&tex);
+        }
+        SetTextureFilter(tex, filter);
+    }
+    return tex;
 }
 
 static std::string BinaryToHex(const std::string& bin)
@@ -1011,6 +1083,7 @@ for (const auto& gPair : world_grids)
 {
     turret_manager.SyncPowerWithGrid(gPair.first);
 }
+sync_unlocked_recipes();
 {
 std::vector<slot> equipOverflow;
 player_equipment.RecalculateConstantModules(&equipOverflow);
@@ -1020,7 +1093,6 @@ for (const slot& ov : equipOverflow)
 if (ov.id != 0 && ov.predmet > 0) droped.push_back(drop(player.data.xyz, ov));
 }
 }
-sync_unlocked_recipes();
 player.reset_physics();
 
 if (std::isnan(player.data.xyz.x) || std::isnan(player.data.xyz.y) || std::isnan(player.data.xyz.z) ||

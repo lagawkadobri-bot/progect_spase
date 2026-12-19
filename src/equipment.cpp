@@ -48,7 +48,7 @@ static Texture2D LoadThemeTextureSafe(const std::string& relPath)
 {
     std::string resolved = ResolveModAssetPath(relPath);
     if (resolved.empty()) return Texture2D{ 0 };
-    return LoadTexture(resolved.c_str());
+    return LoadTextureUtf8Safe(resolved);
 }
 
 void UnloadEquipmentResources()
@@ -58,6 +58,8 @@ void UnloadEquipmentResources()
     SafeUnloadTexture(ui_theme.tex_btn_normal);
     SafeUnloadTexture(ui_theme.tex_btn_hover);
     SafeUnloadTexture(ui_theme.tex_btn_disabled);
+    SafeUnloadTexture(ui_theme.tex_inv_bg);
+    SafeUnloadTexture(ui_theme.tex_hotbar_bg);
     SafeUnloadTexture(ui_theme.tex_equip_panel_bg);
     SafeUnloadTexture(ui_theme.tex_equip_tab_btn);
     SafeUnloadTexture(ui_theme.tex_equip_core_ring);
@@ -153,6 +155,151 @@ void PlayEquipmentConfigSound(const std::string& rawPath)
     if (it->second.frameCount > 0)
     {
         PlaySound(it->second);
+    }
+}
+
+static void DrawPlayerFallback3D(Vector3 pos, Vector3 forward, Vector3 right, Vector3 up, float scale, Color bodyTint)
+{
+    float bodyRadius = 0.72f * scale;
+    float bodyLen = 1.45f * scale;
+
+    Vector3 pBack = Vector3Subtract(pos, Vector3Scale(forward, bodyLen * 0.45f));
+    Vector3 pFront = Vector3Add(pos, Vector3Scale(forward, bodyLen * 0.45f));
+
+    // Основной корпус (капсула + проволочный каркас)
+    DrawCapsule(pBack, pFront, bodyRadius, 12, 8, Fade(bodyTint, 0.88f));
+    DrawCapsuleWires(pBack, pFront, bodyRadius * 1.02f, 12, 8, WHITE);
+
+    // Золотой конус носа впереди по view_dir
+    Vector3 noseBase = Vector3Add(pos, Vector3Scale(forward, bodyLen * 0.75f));
+    Vector3 noseTip = Vector3Add(pos, Vector3Scale(forward, bodyLen * 1.45f));
+    DrawCylinderEx(noseBase, noseTip, bodyRadius * 0.62f, 0.02f, 12, GOLD);
+    DrawCylinderWiresEx(noseBase, noseTip, bodyRadius * 0.64f, 0.02f, 12, ORANGE);
+
+    // Боковые стабилизаторы / крылья по оси right
+    float wingSpan = 1.65f * scale;
+    float wingThick = 0.14f * scale;
+    Vector3 leftWingTip = Vector3Subtract(pos, Vector3Scale(right, wingSpan));
+    Vector3 rightWingTip = Vector3Add(pos, Vector3Scale(right, wingSpan));
+    DrawCylinderEx(leftWingTip, rightWingTip, wingThick, wingThick, 8, SKYBLUE);
+    DrawCylinderWiresEx(leftWingTip, rightWingTip, wingThick * 1.05f, wingThick * 1.05f, 8, WHITE);
+
+    // Верхний киль для визуального контроля крена (roll)
+    Vector3 finBase = Vector3Add(pos, Vector3Scale(up, bodyRadius * 0.7f));
+    Vector3 finTip = Vector3Add(pos, Vector3Scale(up, bodyRadius * 1.55f));
+    DrawCylinderEx(finBase, finTip, 0.16f * scale, 0.03f * scale, 6, GOLD);
+}
+
+void DrawPlayerEquipment3D(Vector3 playerPos, Vector3 viewDir, Vector3 camUp, Vector3 velocity, Vector3 camPos,
+                           CameraViewMode viewMode, bool isHurt, float scaleMult, float& playerAnimTimeAccum)
+{
+    Vector3 forward = (Vector3LengthSqr(viewDir) > 0.0001f) ? Vector3Normalize(viewDir) : Vector3{ 0.0f, 0.0f, 1.0f };
+    Vector3 upRef = (Vector3LengthSqr(camUp) > 0.0001f) ? Vector3Normalize(camUp) : Vector3{ 0.0f, 1.0f, 0.0f };
+    Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, upRef));
+    if (Vector3LengthSqr(right) <= 0.0001f) right = { 1.0f, 0.0f, 0.0f };
+    Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
+
+    float safeScale = std::max(0.25f, scaleMult);
+
+    // 1. Модель / 3D-заглушка персонажа во всех режимах вида от 3-го лица
+    if (viewMode != CameraViewMode::FIRST_PERSON)
+    {
+        std::string chosenModel = gamerules.model_idle;
+        Color stateColor = SKYBLUE;
+
+        float speed = Vector3Length(velocity);
+        if (isHurt)
+        {
+            stateColor = RED;
+            if (gamerules.model_hurt != "none") chosenModel = gamerules.model_hurt;
+        }
+        else if (speed > 0.45f)
+        {
+            Vector3 moveDir = Vector3Scale(velocity, 1.0f / speed);
+            float fDot = Vector3DotProduct(moveDir, forward);
+            float rDot = Vector3DotProduct(moveDir, right);
+            bool isSprint = IsActionDown(ACT_SPRINT) && speed > gamerules.base_speed * 1.05f;
+
+            if (isSprint)
+            {
+                stateColor = ORANGE;
+                if (gamerules.model_move_sprint != "none") chosenModel = gamerules.model_move_sprint;
+            }
+            else
+            {
+                stateColor = Color{ 130, 225, 255, 255 };
+                if (fDot > 0.45f && rDot > 0.45f && gamerules.model_move_fr != "none") chosenModel = gamerules.model_move_fr;
+                else if (fDot > 0.45f && rDot < -0.45f && gamerules.model_move_fl != "none") chosenModel = gamerules.model_move_fl;
+                else if (fDot < -0.45f && rDot > 0.45f && gamerules.model_move_br != "none") chosenModel = gamerules.model_move_br;
+                else if (fDot < -0.45f && rDot < -0.45f && gamerules.model_move_bl != "none") chosenModel = gamerules.model_move_bl;
+                else if (fDot >= 0.45f && gamerules.model_move_fwd != "none") chosenModel = gamerules.model_move_fwd;
+                else if (fDot <= -0.45f && gamerules.model_move_back != "none") chosenModel = gamerules.model_move_back;
+                else if (rDot >= 0.45f && gamerules.model_move_right != "none") chosenModel = gamerules.model_move_right;
+                else if (rDot <= -0.45f && gamerules.model_move_left != "none") chosenModel = gamerules.model_move_left;
+            }
+        }
+
+        AnimatedGlbModel* charMdl = GetOrLoadAnimatedGlb(chosenModel);
+        if (charMdl == nullptr && chosenModel != gamerules.model_idle)
+        {
+            charMdl = GetOrLoadAnimatedGlb(gamerules.model_idle);
+        }
+
+        if (charMdl != nullptr)
+        {
+            Matrix scaleMat = MatrixScale(safeScale, safeScale, safeScale);
+            Matrix rotMat = MatrixInvert(MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up));
+            Matrix transMat = MatrixTranslate(playerPos.x, playerPos.y, playerPos.z);
+            Matrix worldMat = MatrixMultiply(MatrixMultiply(scaleMat, rotMat), transMat);
+            UpdateAndDrawAnimatedGlb(charMdl, playerAnimTimeAccum, 1.0f, worldMat, WHITE);
+        }
+        else
+        {
+            DrawPlayerFallback3D(playerPos, forward, right, up, safeScale, stateColor);
+        }
+    }
+
+    // 2. Отрисовка экипированных 3D-моделей рук со смещением согласно углу слота на круге и face_fx перед камерой
+    std::vector<size_t> hDefs;
+    for (size_t h = 0; h < player_equipment.hand_slots.size(); h++)
+    {
+        EquippedHandSlot& hs = player_equipment.hand_slots[h];
+        if (hs.item.id == 0 || hs.item.predmet == 0) continue;
+        if (player_equipment.FindHandDefIndices((unsigned)hs.item.id, hDefs) == 0) continue;
+
+        const HandAbilityDef& def = hand_defs[hDefs[0]];
+        float angleRad = PI;
+        if (player_equipment.hand_slot_count == 2) angleRad = (h == 0) ? PI : 0.0f;
+        else if (player_equipment.hand_slot_count >= 3) angleRad = -PI * 0.5f + (2.0f * PI * (float)h) / (float)player_equipment.hand_slot_count;
+
+        Vector3 handScreenOffset = Vector3Add(
+            Vector3Scale(right, std::cos(angleRad) * 0.48f * safeScale),
+            Vector3Scale(up, (-std::sin(angleRad) * 0.34f - 0.14f) * safeScale)
+        );
+        Vector3 handWorldPos = Vector3Add(Vector3Add(playerPos, Vector3Scale(forward, 0.65f * safeScale)), handScreenOffset);
+
+        const std::string& handModelPath = (hs.fire_anim_timer > 0.0f && def.model_fire != "none") ? def.model_fire : def.model_idle;
+        AnimatedGlbModel* handMdl = GetOrLoadAnimatedGlb(handModelPath);
+        if (handMdl != nullptr)
+        {
+            Matrix scaleMat = MatrixScale(safeScale, safeScale, safeScale);
+            Matrix rotMat = MatrixInvert(MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up));
+            Matrix transMat = MatrixTranslate(handWorldPos.x, handWorldPos.y, handWorldPos.z);
+            UpdateAndDrawAnimatedGlb(handMdl, hs.model_anim_time, 1.2f, MatrixMultiply(MatrixMultiply(scaleMat, rotMat), transMat), WHITE);
+        }
+
+        if (hs.face_fx_timer > 0.0f && def.model_face_fx != "none")
+        {
+            AnimatedGlbModel* fxMdl = GetOrLoadAnimatedGlb(def.model_face_fx);
+            if (fxMdl != nullptr)
+            {
+                Vector3 fxPos = Vector3Add(camPos, Vector3Scale(forward, 0.52f));
+                Matrix rotMat = MatrixInvert(MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up));
+                Matrix transMat = MatrixTranslate(fxPos.x, fxPos.y, fxPos.z);
+                float fxTime = 0.0f;
+                UpdateAndDrawAnimatedGlb(fxMdl, fxTime, 1.5f, MatrixMultiply(rotMat, transMat), WHITE);
+            }
+        }
     }
 }
 
@@ -512,6 +659,8 @@ void LoadUiThemeConfig()
             else if (key == "btn_text_normal") ui_theme.btn_text_normal = ParseThemeColor(vss, WHITE);
             else if (key == "btn_text_hover") ui_theme.btn_text_hover = ParseThemeColor(vss, GOLD);
             else if (key == "btn_text_disabled") ui_theme.btn_text_disabled = ParseThemeColor(vss, GRAY);
+            else if (key == "inv_bg_tex") ui_theme.inv_bg_tex = val;
+            else if (key == "hotbar_bg_tex") ui_theme.hotbar_bg_tex = val;
             else if (key == "equip_panel_bg") ui_theme.equip_panel_bg = val;
             else if (key == "equip_tab_btn_tex") ui_theme.equip_tab_btn_tex = val;
             else if (key == "equip_core_ring_tex") ui_theme.equip_core_ring_tex = val;
@@ -532,6 +681,8 @@ void LoadUiThemeConfig()
         ui_theme.tex_btn_hover = LoadThemeTextureSafe(ui_theme.button_tex_hover);
         ui_theme.tex_btn_disabled = LoadThemeTextureSafe(ui_theme.button_tex_disabled);
 
+        ui_theme.tex_inv_bg = LoadThemeTextureSafe(ui_theme.inv_bg_tex);
+        ui_theme.tex_hotbar_bg = LoadThemeTextureSafe(ui_theme.hotbar_bg_tex);
         ui_theme.tex_equip_panel_bg = LoadThemeTextureSafe(ui_theme.equip_panel_bg);
         ui_theme.tex_equip_tab_btn = LoadThemeTextureSafe(ui_theme.equip_tab_btn_tex);
         ui_theme.tex_equip_core_ring = LoadThemeTextureSafe(ui_theme.equip_core_ring_tex);

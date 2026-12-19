@@ -1,4 +1,5 @@
 #include "turrets.hpp"
+#include "core_types.hpp"
 #include "engine_core.hpp"
 #include "logistics.hpp"
 #include "mining_power.hpp"
@@ -201,7 +202,7 @@ Model* TurretManager::GetOrLoadModel(const std::string& path)
     if (it != model_cache.end())
         return (it->second.meshCount > 0) ? &it->second : nullptr;
 
-    if (!FileExists(resolvedPath.c_str()))
+    if (!FileExistsUtf8(resolvedPath))
     {
         model_cache[resolvedPath] = Model{ 0 };
         return nullptr;
@@ -222,7 +223,7 @@ void TurretManager::PlayCachedSound(const std::string& path)
     auto it = sound_cache.find(resolvedPath);
     if (it == sound_cache.end())
     {
-        if (!FileExists(resolvedPath.c_str()))
+        if (!FileExistsUtf8(resolvedPath))
         {
             sound_cache[resolvedPath] = Sound{ 0 };
             return;
@@ -285,7 +286,7 @@ bool TurretManager::LoadConfig(const std::string& filepath)
         {
             std::string resolvedSoundPath = ResolveModAssetPath(current.attack.shoot_sound_path);
             if (sound_cache.find(resolvedSoundPath) == sound_cache.end() &&
-                FileExists(resolvedSoundPath.c_str()))
+                FileExistsUtf8(resolvedSoundPath))
             {
                 sound_cache[resolvedSoundPath] = LoadSound(resolvedSoundPath.c_str());
             }

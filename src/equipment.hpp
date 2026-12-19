@@ -156,6 +156,8 @@ struct UiThemeConfig
     Color btn_text_hover = GOLD;
     Color btn_text_disabled = GRAY;
 
+    std::string inv_bg_tex = "none";
+    std::string hotbar_bg_tex = "none";
     std::string equip_panel_bg = "none";
     std::string equip_tab_btn_tex = "none";
     std::string equip_core_ring_tex = "none";
@@ -171,6 +173,8 @@ struct UiThemeConfig
     Texture2D tex_btn_hover = { 0 };
     Texture2D tex_btn_disabled = { 0 };
 
+    Texture2D tex_inv_bg = { 0 };
+    Texture2D tex_hotbar_bg = { 0 };
     Texture2D tex_equip_panel_bg = { 0 };
     Texture2D tex_equip_tab_btn = { 0 };
     Texture2D tex_equip_core_ring = { 0 };
@@ -318,3 +322,5 @@ bool IsSettingLockedByRules(const char* settingKey);
 AnimatedGlbModel* GetOrLoadAnimatedGlb(const std::string& rawPath);
 void UpdateAndDrawAnimatedGlb(AnimatedGlbModel* mdl, float& animTimeAccum, float animSpeed, Matrix transform, Color tint);
 void PlayEquipmentConfigSound(const std::string& rawPath);
+void DrawPlayerEquipment3D(Vector3 playerPos, Vector3 viewDir, Vector3 camUp, Vector3 velocity, Vector3 camPos,
+                           CameraViewMode viewMode, bool isHurt, float scaleMult, float& playerAnimTimeAccum);

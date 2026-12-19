@@ -64,7 +64,7 @@ void LoadPowerData()
         if (model_path != "none" && !model_path.empty())
         {
             std::string resolvedModelPath = ResolveModAssetPath(model_path);
-            if (std::filesystem::exists(resolvedModelPath))
+            if (FileExistsUtf8(resolvedModelPath))
             {
                 if (cache.count(resolvedModelPath)) info.model = cache[resolvedModelPath];
                 else

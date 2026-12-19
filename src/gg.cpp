@@ -547,80 +547,9 @@ void gg::shoot()
         }
     }
 
-    if (!anyHandTriggered && !IsEquippedMiningToolActive())
+    if (!anyHandTriggered && !IsEquippedMiningToolActive() && !anyMenuOpen)
     {
         data.heat_idle_timer += dt;
-    }
-
-    for (int i = (int)shots.size() - 1; i >= 0; i--)
-    {
-        float step = shots[i].speed * dt;
-        shots[i].pos = Vector3Add(shots[i].pos, Vector3Scale(shots[i].dir, step));
-        shots[i].dist_traveled += step;
-    }
-
-    if (!shots.empty())
-    {
-        MobUpdateResult mobRes;
-        int weaponDamage = (cannon_damage > 0) ? cannon_damage : 7;
-        mob_manager.ProcessPlayerLaserShots(shots, weaponDamage, mobRes);
-        apply_mob_events(mobRes);
-    }
-
-    GridPos shotBaseChunk = WorldToChunkCoord(data.xyz);
-
-    for (int i = (int)shots.size() - 1; i >= 0; i--)
-    {
-        Vector3 sPos = shots[i].pos;
-        bool hitMeteor = false;
-
-        for (int dxCh = -1; dxCh <= 1 && !hitMeteor; dxCh++)
-        {
-            for (int dyCh = -1; dyCh <= 1 && !hitMeteor; dyCh++)
-            {
-                for (int dzCh = -1; dzCh <= 1 && !hitMeteor; dzCh++)
-                {
-                    GridPos checkChunk = { shotBaseChunk.x + dxCh, shotBaseChunk.y + dyCh, shotBaseChunk.z + dzCh };
-                    int sIdx = GetShardIndexForChunk(checkChunk);
-
-                    auto chunkIt = shards[sIdx].chunks.find(checkChunk);
-                    if (chunkIt == shards[sIdx].chunks.end()) continue;
-
-                    const auto& mList = chunkIt->second.meteors;
-                    for (size_t m = 0; m < mList.size(); m++)
-                    {
-                        const meteor& met = mList[m];
-                        if (met.radius == 0 || met.hp == 0) continue;
-
-                        float r = (float)met.radius * (float)radius_m;
-                        Vector3 mPos = met.spawn_grid.toWorld();
-
-                        // 1. Сверхбыстрое отсечение по осям (AABB) без квадратных корней
-                        float dx = sPos.x - mPos.x;
-                        if (std::fabs(dx) > r) continue;
-
-                        float dy = sPos.y - mPos.y;
-                        if (std::fabs(dy) > r) continue;
-
-                        float dz = sPos.z - mPos.z;
-                        if (std::fabs(dz) > r) continue;
-
-                        // 2. Проверка попадания через квадрат расстояния (без sqrtf)
-                        if ((dx * dx + dy * dy + dz * dz) <= (r * r))
-                        {
-                            hitMeteor = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (shots[i].dist_traveled >= 100.0f || hitMeteor)
-        {
-            shots[i] = shots.back();
-            shots.pop_back();
-        }
     }
 }
 
@@ -2023,98 +1952,12 @@ void gg::draw(const Model& laser_m, const Model& boom_m) const
     Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, camUp));
     Vector3 up = Vector3Normalize(Vector3CrossProduct(right, forward));
 
-    // 1. Отрисовка 3D-модели персонажа с анимацией из .glb (в режимах от 3-го лица)
-    if (view_mode != CameraViewMode::FIRST_PERSON)
-    {
-        std::string chosenModel = gamerules.model_idle;
-        float speed = Vector3Length(data.speed_enertion);
-        if (hurt_anim_timer > 0.0f && gamerules.model_hurt != "none")
-        {
-            chosenModel = gamerules.model_hurt;
-        }
-        else if (speed > 0.45f)
-        {
-            Vector3 moveDir = Vector3Scale(data.speed_enertion, 1.0f / speed);
-            float fDot = Vector3DotProduct(moveDir, forward);
-            float rDot = Vector3DotProduct(moveDir, right);
-            bool isSprint = IsActionDown(ACT_SPRINT) && speed > gamerules.base_speed * 1.1f;
-
-            if (isSprint && gamerules.model_move_sprint != "none") chosenModel = gamerules.model_move_sprint;
-            else if (fDot > 0.45f && rDot > 0.45f && gamerules.model_move_fr != "none") chosenModel = gamerules.model_move_fr;
-            else if (fDot > 0.45f && rDot < -0.45f && gamerules.model_move_fl != "none") chosenModel = gamerules.model_move_fl;
-            else if (fDot < -0.45f && rDot > 0.45f && gamerules.model_move_br != "none") chosenModel = gamerules.model_move_br;
-            else if (fDot < -0.45f && rDot < -0.45f && gamerules.model_move_bl != "none") chosenModel = gamerules.model_move_bl;
-            else if (fDot >= 0.45f && gamerules.model_move_fwd != "none") chosenModel = gamerules.model_move_fwd;
-            else if (fDot <= -0.45f && gamerules.model_move_back != "none") chosenModel = gamerules.model_move_back;
-            else if (rDot >= 0.45f && gamerules.model_move_right != "none") chosenModel = gamerules.model_move_right;
-            else if (rDot <= -0.45f && gamerules.model_move_left != "none") chosenModel = gamerules.model_move_left;
-        }
-
-        AnimatedGlbModel* charMdl = GetOrLoadAnimatedGlb(chosenModel);
-        if (charMdl != nullptr)
-        {
-            float pScale = GetPlayerScaleMult();
-            Matrix scaleMat = MatrixScale(pScale, pScale, pScale);
-            Matrix rotMat = MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up);
-            rotMat = MatrixInvert(rotMat);
-            Matrix transMat = MatrixTranslate(data.xyz.x, data.xyz.y, data.xyz.z);
-            Matrix worldMat = MatrixMultiply(MatrixMultiply(scaleMat, rotMat), transMat);
-            UpdateAndDrawAnimatedGlb(charMdl, player_model_anim_time, 1.0f, worldMat, WHITE);
-        }
-    }
-
-    // 2. Отрисовка экипированных 3D-моделей рук со смещением согласно углу слота на круге и face_fx перед камерой
-    std::vector<size_t> hDefs;
-    for (size_t h = 0; h < player_equipment.hand_slots.size(); h++)
-    {
-        EquippedHandSlot& hs = player_equipment.hand_slots[h];
-        if (hs.item.id == 0 || hs.item.predmet == 0) continue;
-        if (player_equipment.FindHandDefIndices((unsigned)hs.item.id, hDefs) == 0) continue;
-
-        const HandAbilityDef& def = hand_defs[hDefs[0]];
-        float angleRad = PI;
-        if (player_equipment.hand_slot_count == 2) angleRad = (h == 0) ? PI : 0.0f;
-        else if (player_equipment.hand_slot_count >= 3) angleRad = -PI * 0.5f + (2.0f * PI * (float)h) / (float)player_equipment.hand_slot_count;
-
-        Vector3 handScreenOffset = Vector3Add(
-            Vector3Scale(right, std::cos(angleRad) * 0.48f),
-            Vector3Scale(up, -std::sin(angleRad) * 0.34f - 0.14f)
-        );
-        Vector3 handWorldPos = Vector3Add(Vector3Add(data.xyz, Vector3Scale(forward, 0.65f)), handScreenOffset);
-
-        const std::string& handModelPath = (hs.fire_anim_timer > 0.0f && def.model_fire != "none") ? def.model_fire : def.model_idle;
-        AnimatedGlbModel* handMdl = GetOrLoadAnimatedGlb(handModelPath);
-        if (handMdl != nullptr)
-        {
-            Matrix rotMat = MatrixInvert(MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up));
-            Matrix transMat = MatrixTranslate(handWorldPos.x, handWorldPos.y, handWorldPos.z);
-            UpdateAndDrawAnimatedGlb(handMdl, hs.model_anim_time, 1.2f, MatrixMultiply(rotMat, transMat), WHITE);
-        }
-
-        if (hs.face_fx_timer > 0.0f && def.model_face_fx != "none")
-        {
-            AnimatedGlbModel* fxMdl = GetOrLoadAnimatedGlb(def.model_face_fx);
-            if (fxMdl != nullptr)
-            {
-                Vector3 fxPos = Vector3Add(data.camera.position, Vector3Scale(forward, 0.52f));
-                Matrix rotMat = MatrixInvert(MatrixLookAt({ 0.0f, 0.0f, 0.0f }, Vector3Negate(forward), up));
-                Matrix transMat = MatrixTranslate(fxPos.x, fxPos.y, fxPos.z);
-                float fxTime = 0.0f;
-                UpdateAndDrawAnimatedGlb(fxMdl, fxTime, 1.5f, MatrixMultiply(rotMat, transMat), WHITE);
-            }
-        }
-    }
+    DrawPlayerEquipment3D(data.xyz, forward, up, data.speed_enertion, data.camera.position,
+                          view_mode, hurt_anim_timer > 0.0f, GetPlayerScaleMult(), player_model_anim_time);
 
     Vector3 gunPos = Vector3Add(data.camera.position, Vector3Scale(forward, 0.6f));
     gunPos = Vector3Add(gunPos, Vector3Scale(right, -0.45f));
     gunPos = Vector3Add(gunPos, Vector3Scale(up, -0.15f));
-
-    for (size_t i = 0; i < shots.size(); i++)
-    {
-        Vector3 tailPos = shots[i].pos;
-        Vector3 headPos = Vector3Add(shots[i].pos, Vector3Scale(shots[i].dir, 3.5f));
-        DrawLaserModelBeam(laser_m, tailPos, headPos, 0.25f, WHITE);
-    }
 
     // Не рисуем луч добычи и сканер, если открыто любое меню
     if (data.open || has_opened_block || has_opened_inserter || has_opened_drill || has_opened_lab || has_opened_tech_tree || has_opened_map) return;

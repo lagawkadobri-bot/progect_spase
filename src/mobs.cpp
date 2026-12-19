@@ -419,7 +419,7 @@ Model* MobManager::GetOrLoadModel(const std::string& path)
         return (it->second.meshCount > 0) ? &it->second : nullptr;
 
     std::string resolvedPath = ResolveModAssetPath(path);
-    if (!FileExists(resolvedPath.c_str()))
+    if (!FileExistsUtf8(resolvedPath))
     {
         model_cache[path] = Model{ 0 };
         return nullptr;
@@ -439,7 +439,7 @@ void MobManager::PlayCachedSound(const std::string& path)
     if (it == sound_cache.end())
     {
         std::string resolvedPath = ResolveModAssetPath(path);
-        if (!FileExists(resolvedPath.c_str()))
+        if (!FileExistsUtf8(resolvedPath))
         {
             sound_cache[path] = Sound{ 0 };
             return;
@@ -492,7 +492,7 @@ bool MobManager::LoadConfig(const std::string& filepath)
             if (sound_cache.find(current.hurt_sound_path) == sound_cache.end())
             {
                 std::string resolvedHurt = ResolveModAssetPath(current.hurt_sound_path);
-                if (FileExists(resolvedHurt.c_str()))
+                if (FileExistsUtf8(resolvedHurt))
                     sound_cache[current.hurt_sound_path] = LoadSound(resolvedHurt.c_str());
             }
         }
@@ -503,7 +503,7 @@ bool MobManager::LoadConfig(const std::string& filepath)
                 if (sound_cache.find(atk.shoot_sound_path) == sound_cache.end())
                 {
                     std::string resolvedShoot = ResolveModAssetPath(atk.shoot_sound_path);
-                    if (FileExists(resolvedShoot.c_str()))
+                    if (FileExistsUtf8(resolvedShoot))
                         sound_cache[atk.shoot_sound_path] = LoadSound(resolvedShoot.c_str());
                 }
             }

@@ -394,13 +394,12 @@ void LoadPlanetBlocksData()
         bt.drop_count = (uint8_t)(dCnt > 255 ? 255 : dCnt);
 
         std::string resolvedTexPath = (bt.tex_path != "none") ? ResolveModAssetPath(bt.tex_path) : "none";
-        if (resolvedTexPath != "none" && std::filesystem::exists(resolvedTexPath))
+        if (resolvedTexPath != "none")
         {
-            bt.tex = LoadTexture(resolvedTexPath.c_str());
-            if (bt.tex.id != 0)
+            bt.tex = LoadTextureUtf8Safe(resolvedTexPath, true, TEXTURE_FILTER_TRILINEAR);
+            if (bt.tex.id == 0)
             {
-                GenTextureMipmaps(&bt.tex);
-                SetTextureFilter(bt.tex, TEXTURE_FILTER_TRILINEAR);
+                bt.tex = fallbackGrayTex;
             }
         }
         else
@@ -490,13 +489,12 @@ void LoadPlanetOresData()
         }
 
         std::string resolvedOreTexPath = (ot.tex_path != "none") ? ResolveModAssetPath(ot.tex_path) : "none";
-        if (resolvedOreTexPath != "none" && std::filesystem::exists(resolvedOreTexPath))
+        if (resolvedOreTexPath != "none")
         {
-            ot.tex = LoadTexture(resolvedOreTexPath.c_str());
-            if (ot.tex.id != 0)
+            ot.tex = LoadTextureUtf8Safe(resolvedOreTexPath, true, TEXTURE_FILTER_TRILINEAR);
+            if (ot.tex.id == 0)
             {
-                GenTextureMipmaps(&ot.tex);
-                SetTextureFilter(ot.tex, TEXTURE_FILTER_TRILINEAR);
+                ot.tex = fallbackGrayTex;
             }
         }
         else

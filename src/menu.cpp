@@ -1,5 +1,6 @@
 #include "structurs.hpp"
 #include "equipment.hpp"
+#include "mod_editor.hpp"
 
 // Возвращает: 0 = продолжаем в меню, 1 = новая игра, 2 = продолжить/загрузить, 3 = выход
 static std::filesystem::path selected_save_to_load;
@@ -66,6 +67,8 @@ int RunMainMenuLoop(bool hasActiveSession)
     std::vector<SaveFileInfo> savesList;
     std::vector<std::string> modsList;
     int mismatchConfirmIdx = -1;
+    bool newModModalOpen = false;
+    std::string newModNameBuf;
 
     while (!WindowShouldClose())
     {
@@ -74,7 +77,8 @@ int RunMainMenuLoop(bool hasActiveSession)
 
         if (!settingsOpen && IsKeyPressed(KEY_ESCAPE) && subScreen != 0)
         {
-            if (mismatchConfirmIdx != -1) mismatchConfirmIdx = -1;
+            if (newModModalOpen) { newModModalOpen = false; newModNameBuf.clear(); }
+            else if (mismatchConfirmIdx != -1) mismatchConfirmIdx = -1;
             else subScreen = 0;
         }
 
@@ -255,22 +259,29 @@ int RunMainMenuLoop(bool hasActiveSession)
             else if (subScreen == 2)
             {
                 // ЭКРАН ВЫБОРА СБОРКИ (из папки mods/)
-                float panelW = 540.0f;
-                float panelH = 480.0f;
+                float panelW = 620.0f;
+                float panelH = 520.0f;
                 float px = (screenW - panelW) * 0.5f;
                 float py = (screenH - panelH) * 0.5f;
 
                 DrawRectangleRec({ px, py, panelW, panelH }, Color{ 16, 20, 30, 245 });
                 DrawRectangleLinesEx({ px, py, panelW, panelH }, 2.0f, SKYBLUE);
-                DrawTextRu("ВЫБОР СБОРКИ (папка mods)", (int)px + 20, (int)py + 18, 22, GOLD);
+                DrawTextRu("ВЫБОР СБОРКИ (папка mods)", (int)px + 20, (int)py + 22, 22, GOLD);
+
+                // Кнопка входа в визуальный редактор активной сборки в шапке справа
+                if (DrawMenuButton({ px + panelW - 185.0f, py + 14.0f, 165.0f, 38.0f }, "Редактор", !newModModalOpen && !settingsOpen))
+                {
+                    EndDrawing();
+                    return 4;
+                }
 
                 for (int i = 0; i < (int)modsList.size() && i < 6; i++)
                 {
                     bool isCur = (modsList[i] == active_mod_name);
                     std::string label = isCur ? TextFormat("[АКТИВНА] %s", modsList[i].c_str()) : modsList[i];
-                    Rectangle r = { px + 20, py + 64 + i * 54.0f, panelW - 40, 46.0f };
+                    Rectangle r = { px + 20, py + 66 + i * 54.0f, panelW - 40, 46.0f };
 
-                    if (DrawMenuButton(r, label.c_str(), true))
+                    if (DrawMenuButton(r, label.c_str(), !newModModalOpen && !settingsOpen))
                     {
                         SelectMod(modsList[i]);
                         ReloadAllModConfigs();
@@ -278,9 +289,85 @@ int RunMainMenuLoop(bool hasActiveSession)
                     }
                 }
 
-                if (DrawMenuButton({ px + 20, py + panelH - 58, 180, 42 }, "Назад", true))
+                if (DrawMenuButton({ px + 20, py + panelH - 58, 170, 42 }, "Назад", !newModModalOpen && !settingsOpen))
                 {
                     subScreen = 0;
+                }
+
+                if (DrawMenuButton({ px + panelW - 240.0f, py + panelH - 58.0f, 220.0f, 42.0f }, "+ Новая сборка", !newModModalOpen && !settingsOpen))
+                {
+                    newModModalOpen = true;
+                    newModNameBuf.clear();
+                }
+
+                // Модальное окно ввода имени новой сборки
+                if (newModModalOpen)
+                {
+                    DrawRectangle(0, 0, screenW, screenH, Fade(BLACK, 0.74f));
+                    float mw = 520.0f, mh = 220.0f;
+                    float mx = (screenW - mw) * 0.5f, my = (screenH - mh) * 0.5f;
+
+                    DrawRectangleRec({ mx, my, mw, mh }, Color{ 20, 26, 38, 252 });
+                    DrawRectangleLinesEx({ mx, my, mw, mh }, 2.0f, GOLD);
+
+                    DrawTextRu("СОЗДАНИЕ НОВОЙ СБОРКИ", (int)mx + 22, (int)my + 18, 22, GOLD);
+                    DrawTextRu("Введите название папки мода (буквы, цифры, пробел, _):", (int)mx + 22, (int)my + 52, 16, LIGHTGRAY);
+
+                    int cp = GetCharPressed();
+                    while (cp > 0)
+                    {
+                        bool okChar = (cp >= '0' && cp <= '9') ||
+                                      (cp >= 'A' && cp <= 'Z') ||
+                                      (cp >= 'a' && cp <= 'z') ||
+                                      (cp == ' ' || cp == '_') ||
+                                      (cp >= 0x0410 && cp <= 0x044F) ||
+                                      (cp == 0x0401 || cp == 0x0451);
+                        if (okChar && newModNameBuf.size() < 48)
+                        {
+                            if (cp < 0x80)
+                            {
+                                newModNameBuf.push_back((char)cp);
+                            }
+                            else
+                            {
+                                int utfLen = 0;
+                                const char* u8 = CodepointToUTF8(cp, &utfLen);
+                                if (u8 && utfLen > 0) newModNameBuf.append(u8, (size_t)utfLen);
+                            }
+                        }
+                        cp = GetCharPressed();
+                    }
+                    if (IsKeyPressed(KEY_BACKSPACE) && !newModNameBuf.empty())
+                    {
+                        while (!newModNameBuf.empty() && ((unsigned char)newModNameBuf.back() & 0xC0) == 0x80)
+                            newModNameBuf.pop_back();
+                        if (!newModNameBuf.empty()) newModNameBuf.pop_back();
+                    }
+
+                    Rectangle inputBox = { mx + 22, my + 82, mw - 44, 40 };
+                    DrawRectangleRec(inputBox, Color{ 12, 16, 24, 255 });
+                    DrawRectangleLinesEx(inputBox, 2.0f, SKYBLUE);
+                    std::string shownName = newModNameBuf + "_";
+                    DrawTextRu(shownName.c_str(), (int)inputBox.x + 10, (int)inputBox.y + 9, 19, WHITE);
+
+                    bool canCreate = !newModNameBuf.empty();
+                    if ((DrawMenuButton({ mx + 22, my + mh - 58, 230, 42 }, "Создать и открыть", canCreate) ||
+                         (canCreate && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)))))
+                    {
+                        if (CreateNewModTemplate(newModNameBuf))
+                        {
+                            SelectMod(newModNameBuf);
+                            ReloadAllModConfigs();
+                            newModModalOpen = false;
+                            EndDrawing();
+                            return 4;
+                        }
+                    }
+                    if (DrawMenuButton({ mx + mw - 192, my + mh - 58, 170, 42 }, "Отмена", true))
+                    {
+                        newModModalOpen = false;
+                        newModNameBuf.clear();
+                    }
                 }
             }
 

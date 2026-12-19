@@ -49,7 +49,7 @@ void LoadInsertersData()
         info.arc_height = arc_h;
 
         std::string resolved_path = (model_path != "none") ? ResolveModAssetPath(model_path) : "none";
-        if (resolved_path != "none" && std::filesystem::exists(resolved_path))
+        if (resolved_path != "none" && FileExistsUtf8(resolved_path))
         {
             auto cacheIt = loadedModelsCache.find(resolved_path);
             if (cacheIt != loadedModelsCache.end())

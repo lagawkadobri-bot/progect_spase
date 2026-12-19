@@ -51,7 +51,7 @@ namespace
             if (g_buildSoundsLoaded[i]) continue;
             std::string rawPath = TextFormat("sounds/build_%d.wav", i + 1);
             std::string resolvedPath = ResolveModAssetPath(rawPath);
-            if (FileExists(resolvedPath.c_str()))
+            if (FileExistsUtf8(resolvedPath))
             {
                 g_buildSounds[i] = LoadSound(resolvedPath.c_str());
                 g_buildSoundsLoaded[i] = true;
@@ -109,7 +109,7 @@ void RegisterActiveSoundEmitter(const std::string& soundPath, Vector3 pos)
     if (it == g_loopSounds.end())
     {
         LoopSoundEntry entry;
-        if (FileExists(resolvedPath.c_str()))
+        if (FileExistsUtf8(resolvedPath))
         {
             entry.sound = LoadSound(resolvedPath.c_str());
             entry.loaded = true;
@@ -264,7 +264,7 @@ void LoadBlocksData()
         info.auto_output = (auto_out != 0);
 
         std::string resolved_path = (model_path != "none") ? ResolveModAssetPath(model_path) : "none";
-        if (resolved_path != "none" && std::filesystem::exists(resolved_path))
+        if (resolved_path != "none" && FileExistsUtf8(resolved_path))
         {
             if (loadedModelsCache.count(resolved_path))
             {

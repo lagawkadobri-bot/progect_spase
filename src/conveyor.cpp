@@ -89,7 +89,7 @@ void LoadConveyorsData()
             if (!(iss >> mPath)) mPath = "none";
 
             std::string resolvedPath = (mPath != "none") ? ResolveModAssetPath(mPath) : "none";
-            if (resolvedPath != "none" && std::filesystem::exists(resolvedPath))
+            if (resolvedPath != "none" && FileExistsUtf8(resolvedPath))
             {
                 if (loadedModelsCache.count(resolvedPath))
                 {

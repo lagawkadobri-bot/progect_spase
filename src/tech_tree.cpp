@@ -12,12 +12,12 @@ static void EnsureTechSoundsLoaded()
 {
     if (tech_sounds_loaded || !IsAudioDeviceReady()) return;
     std::string queueSoundPath = ResolveModAssetPath("sounds/tech_queue.wav");
-    if (FileExists(queueSoundPath.c_str()))
+    if (FileExistsUtf8(queueSoundPath))
     {
         snd_tech_queue = LoadSound(queueSoundPath.c_str());
     }
     std::string completeSoundPath = ResolveModAssetPath("sounds/tech_complete.wav");
-    if (FileExists(completeSoundPath.c_str()))
+    if (FileExistsUtf8(completeSoundPath))
     {
         snd_tech_complete = LoadSound(completeSoundPath.c_str());
     }
@@ -591,6 +591,46 @@ void draw_tech_tree_gui(inventori& inv)
         if (techCam.zoom > 2.5f) techCam.zoom = 2.5f;
     }
 
+    // Ограничиваем максимальный уход камеры от карточек древа
+    float minX = -1000.0f;
+    float minY = -1000.0f;
+    float maxX = 1000.0f;
+    float maxY = 1000.0f;
+    if (!tech_tree.empty())
+    {
+        minX = 1e30f;
+        minY = 1e30f;
+        maxX = -1e30f;
+        maxY = -1e30f;
+        for (size_t i = 0; i < tech_tree.size(); i++)
+        {
+            const TechNode& n = tech_tree[i];
+            float sc = (n.scale_mult > 0.2f) ? n.scale_mult : 1.0f;
+            float cW = 360.0f * sc;
+            float topH = 44.0f * sc;
+            float rowH = 30.0f * sc;
+            float midH = (n.req_lines.empty() ? 24.0f : (float)n.req_lines.size() * rowH + 8.0f * sc);
+            float sqSize = 26.0f * sc;
+            float botH = (sqSize * 2.0f) + 14.0f * sc;
+            float cH = topH + midH + botH;
+
+            float padX = cW * 2.0f;
+            float padY = cH * 2.0f;
+
+            float nMinX = (float)n.pos_x - cW * 0.5f - padX;
+            float nMaxX = (float)n.pos_x + cW * 0.5f + padX;
+            float nMinY = (float)n.pos_y - cH * 0.5f - padY;
+            float nMaxY = (float)n.pos_y + cH * 0.5f + padY;
+
+            if (nMinX < minX) minX = nMinX;
+            if (nMaxX > maxX) maxX = nMaxX;
+            if (nMinY < minY) minY = nMinY;
+            if (nMaxY > maxY) maxY = nMaxY;
+        }
+    }
+    techCam.target.x = std::clamp(techCam.target.x, minX, maxX);
+    techCam.target.y = std::clamp(techCam.target.y, minY, maxY);
+
     DrawUiPanelBg(ui_textures.tech_bg, { 0.0f, 0.0f, (float)screenW, (float)screenH }, WHITE, Fade(Color{ 10, 14, 22, 255 }, 0.94f), DARKGRAY);
 
     Vector2 mouseScreen = GetMousePosition();
@@ -946,4 +986,60 @@ DrawRectangleLinesEx(qRect, 1.0f, DARKGRAY);
 DrawTextRu(TextFormat("%d. [Empty]", q + 1), (int)qRect.x + 8, (int)qRect.y + 8, 12, GRAY);
 }
 }
+
+    // Стрелка-указатель в сторону центра (0, 0) древа, если он за пределами видимой области
+    Vector2 originScreen = GetWorldToScreen2D({ 0.0f, 0.0f }, techCam);
+    float viewLeft = 18.0f;
+    float viewTop = 52.0f;
+    float viewRight = (float)screenW - 18.0f;
+    float viewBottom = (float)screenH - 18.0f;
+
+    if (viewRight > viewLeft && viewBottom > viewTop &&
+        (originScreen.x < viewLeft || originScreen.x > viewRight ||
+         originScreen.y < viewTop || originScreen.y > viewBottom))
+    {
+        Vector2 screenCenter = { (float)screenW * 0.5f, (float)screenH * 0.5f };
+        Vector2 dir = { originScreen.x - screenCenter.x, originScreen.y - screenCenter.y };
+        float len = std::sqrt(dir.x * dir.x + dir.y * dir.y);
+        if (len > 0.001f)
+        {
+            dir.x /= len;
+            dir.y /= len;
+
+            float padEdge = 36.0f;
+            float boundLeft = viewLeft + padEdge;
+            float boundRight = viewRight - padEdge;
+            float boundTop = viewTop + padEdge;
+            float boundBottom = viewBottom - padEdge;
+
+            float tMax = 1e30f;
+            if (dir.x > 0.0001f)  tMax = std::min(tMax, (boundRight - screenCenter.x) / dir.x);
+            if (dir.x < -0.0001f) tMax = std::min(tMax, (boundLeft - screenCenter.x) / dir.x);
+            if (dir.y > 0.0001f)  tMax = std::min(tMax, (boundBottom - screenCenter.y) / dir.y);
+            if (dir.y < -0.0001f) tMax = std::min(tMax, (boundTop - screenCenter.y) / dir.y);
+
+            Vector2 tip = { screenCenter.x + dir.x * tMax, screenCenter.y + dir.y * tMax };
+            Vector2 perp = { -dir.y, dir.x };
+
+            float arrowLen = 18.0f;
+            float arrowHalfW = 9.0f;
+            Vector2 baseCenter = { tip.x - dir.x * arrowLen, tip.y - dir.y * arrowLen };
+            Vector2 pLeft = { baseCenter.x + perp.x * arrowHalfW, baseCenter.y + perp.y * arrowHalfW };
+            Vector2 pRight = { baseCenter.x - perp.x * arrowHalfW, baseCenter.y - perp.y * arrowHalfW };
+
+            DrawTriangle(tip, pRight, pLeft, GOLD);
+            DrawTriangleLines(tip, pRight, pLeft, SKYBLUE);
+
+            const char* centerLabel = "Центр (0, 0)";
+            int labelFont = 13;
+            int labelW = MeasureText(centerLabel, labelFont);
+            Vector2 textAnchor = { tip.x - dir.x * 26.0f, tip.y - dir.y * 26.0f };
+            float tx = std::clamp(textAnchor.x - labelW * 0.5f, viewLeft + 4.0f, viewRight - (float)labelW - 4.0f);
+            float ty = std::clamp(textAnchor.y - labelFont * 0.5f, viewTop + 4.0f, viewBottom - (float)labelFont - 4.0f);
+
+            DrawRectangle((int)tx - 5, (int)ty - 3, labelW + 10, labelFont + 6, Fade(Color{ 14, 18, 28, 255 }, 0.88f));
+            DrawRectangleLines((int)tx - 5, (int)ty - 3, labelW + 10, labelFont + 6, SKYBLUE);
+            DrawTextRu(centerLabel, (int)tx, (int)ty, labelFont, GOLD);
+        }
+    }
 }

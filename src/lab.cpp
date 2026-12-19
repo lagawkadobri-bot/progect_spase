@@ -35,22 +35,25 @@ void LoadLabTextures()
         {
             if (entry.is_regular_file(ec))
             {
-                std::string stem = entry.path().stem().string();
+                std::string stem = entry.path().stem().u8string();
                 try
                 {
                     int id = std::stoi(stem);
                     if (id > 0)
                     {
-                        if ((size_t)id >= lab_textures.size())
+                        Texture2D newTex = LoadTextureUtf8Safe(entry.path().u8string());
+                        if (newTex.id != 0)
                         {
-                            lab_textures.resize(id + 1, { 0 });
+                            if ((size_t)id >= lab_textures.size())
+                            {
+                                lab_textures.resize(id + 1, { 0 });
+                            }
+                            if (lab_textures[id].id != 0)
+                            {
+                                UnloadTexture(lab_textures[id]);
+                            }
+                            lab_textures[id] = newTex;
                         }
-                        if (lab_textures[id].id != 0)
-                        {
-                            UnloadTexture(lab_textures[id]);
-                            lab_textures[id] = { 0 };
-                        }
-                        lab_textures[id] = LoadTexture(entry.path().string().c_str());
                     }
                 }
                 catch (...) {}
@@ -168,7 +171,7 @@ void LoadLabsData()
 
         LabModelNormCache normEntry;
         std::string resolvedModelPath = (model_path != "none" && !model_path.empty()) ? ResolveModAssetPath(model_path) : "";
-        if (!resolvedModelPath.empty() && std::filesystem::exists(resolvedModelPath))
+        if (!resolvedModelPath.empty() && FileExistsUtf8(resolvedModelPath))
         {
             if (cache.count(resolvedModelPath))
             {

@@ -16,8 +16,20 @@ static int playing_music_biome_idx = -1;
 static int last_played_track_slot = -1;
 static bool music_biome_fading_out = false;
 static float music_biome_fade_timer = 0.0f;
-static constexpr float BIOME_SWITCH_FADE_SEC = 1.5f;
+static constexpr float BIOME_SWITCH_FADE_SEC = 8.0f;
+static constexpr float NORMAL_FADE_IN_SEC = 8.0f;
+static constexpr float RESUME_FADE_IN_SEC = 4.0f;
+static constexpr float FADE_OUT_EDGE_SEC = 8.0f;
+static float active_track_elapsed_sec = 0.0f;
+static float active_track_fade_in_sec = NORMAL_FADE_IN_SEC;
 static float music_delay_timer = 0.0f;
+
+struct BiomeMusicResumeState
+{
+    int saved_track_slot = -1;
+    float saved_track_time = 0.0f;
+};
+static std::vector<BiomeMusicResumeState> biome_music_resume_states;
 
 extern float Perlin3D(float x, float y, float z, int seed);
 extern std::vector< Material > meteorMaterials;
@@ -37,6 +49,7 @@ void LoadBiomesData()
 {
     UnloadBiomeMusic();
     biome_types.clear();
+    biome_music_resume_states.clear();
     current_biome_idx = -1;
     prev_biome_idx = -1;
     skybox_blend = 1.0f;
@@ -85,6 +98,7 @@ void LoadBiomesData()
         biome_types.push_back(bt);
     }
     file.close();
+    biome_music_resume_states.assign(biome_types.size(), BiomeMusicResumeState{});
 }
 
 void UnloadBiomeMusic()
@@ -103,7 +117,14 @@ void UnloadBiomeMusic()
     last_played_track_slot = -1;
     music_biome_fading_out = false;
     music_biome_fade_timer = 0.0f;
+    active_track_elapsed_sec = 0.0f;
+    active_track_fade_in_sec = NORMAL_FADE_IN_SEC;
     music_delay_timer = 0.0f;
+    for (auto& st : biome_music_resume_states)
+    {
+        st.saved_track_slot = -1;
+        st.saved_track_time = 0.0f;
+    }
 }
 
 void UnloadAllBiomesAndOres()
@@ -181,7 +202,7 @@ void RequestBiomeAssetsAsync(int biomeIdx)
         AsyncImagePayload payload;
         payload.biome_idx = biomeIdx;
 
-        if (!skyPath.empty() && skyPath != "none" && std::filesystem::exists(skyPath))
+        if (!skyPath.empty() && skyPath != "none" && FileExistsUtf8(skyPath))
         {
             payload.sky_img = LoadImage(skyPath.c_str());
         }
@@ -189,14 +210,15 @@ void RequestBiomeAssetsAsync(int biomeIdx)
         for (const auto& item : oresToLoad)
         {
             AsyncImagePayload::OreImgPair op{ item.first, { 0 }, { 0 } };
-            if (!item.second.empty() && std::filesystem::exists(item.second))
+            if (!item.second.empty() && FileExistsUtf8(item.second))
             {
                 op.img3d = LoadImage(item.second.c_str());
-                std::filesystem::path p(item.second);
-                std::filesystem::path minPath = p.parent_path() / ("min" + p.filename().string());
-                if (std::filesystem::exists(minPath))
+                std::filesystem::path p = std::filesystem::u8path(item.second);
+                std::filesystem::path minPath = p.parent_path() / std::filesystem::u8path("min" + p.filename().u8string());
+                std::string minPathUtf8 = minPath.u8string();
+                if (FileExistsUtf8(minPathUtf8))
                 {
-                    op.img2d = LoadImage(minPath.string().c_str());
+                    op.img2d = LoadImage(minPathUtf8.c_str());
                 }
             }
             payload.ore_imgs.push_back(op);
@@ -292,7 +314,7 @@ void UpdateBiomeStreamingAndSkybox(const Vector3& playerPos)
         }
     }
 
-    // Предзагрузка соседних биомов и выгрузка далёких скайбоксов (не чаще раза в 0.5 сек или при смещении > 200 м)
+    // Предзагрузка биомов в зоне прогрузки (max_render_dist) и выгрузка далёких скайбоксов (раз в 0.5 сек или при смещении > 200 м)
     static float neighborBiomeCheckTimer = 0.0f;
     static Vector3 lastNeighborCheckPos = { 999999.0f, 999999.0f, 999999.0f };
     neighborBiomeCheckTimer += GetFrameTime();
@@ -302,34 +324,63 @@ void UpdateBiomeStreamingAndSkybox(const Vector3& playerPos)
         neighborBiomeCheckTimer = 0.0f;
         lastNeighborCheckPos = playerPos;
 
-        const float probe = 1500.0f;
-        static const Vector3 offsets[6] = {
-            { probe, 0, 0 }, { -probe, 0, 0 }, { 0, probe, 0 }, { 0, -probe, 0 }, { 0, 0, probe }, { 0, 0, -probe }
-        };
+        std::vector<bool> biomeInRenderZone(biome_types.size(), false);
+        std::vector<bool> biomeNearSkybox(biome_types.size(), false);
 
-        std::array<int, 6> nearBiomes = { -1, -1, -1, -1, -1, -1 };
-        for (int i = 0; i < 6; i++)
+        if (current_biome_idx >= 0 && current_biome_idx < (int)biome_types.size())
         {
-            int nearB = GetBiomeAtWorldPos(Vector3Add(playerPos, offsets[i]));
-            nearBiomes[i] = nearB;
-            if (nearB != -1) RequestBiomeAssetsAsync(nearB);
+            biomeInRenderZone[(size_t)current_biome_idx] = true;
+            biomeNearSkybox[(size_t)current_biome_idx] = true;
+        }
+        if (prev_biome_idx >= 0 && prev_biome_idx < (int)biome_types.size())
+        {
+            biomeInRenderZone[(size_t)prev_biome_idx] = true;
+            biomeNearSkybox[(size_t)prev_biome_idx] = true;
         }
 
-        // Выгружаем текстуры скайбоксов всех биомов, которые не являются текущим, предыдущим (в переходе) или соседними
-        for (int i = 0; i < (int)biome_types.size(); i++)
+        // 1. Ближние соседи (1500 м) для плавной подгрузки скайбокса
+        const float skyProbe = 1500.0f;
+        static const Vector3 skyOffsets[6] = {
+            { skyProbe, 0, 0 }, { -skyProbe, 0, 0 }, { 0, skyProbe, 0 }, { 0, -skyProbe, 0 }, { 0, 0, skyProbe }, { 0, 0, -skyProbe }
+        };
+        for (int i = 0; i < 6; i++)
         {
-            if (i == current_biome_idx || i == prev_biome_idx) continue;
-
-            bool isNeighbor = false;
-            for (int k = 0; k < 6; k++)
+            int nearB = GetBiomeAtWorldPos(Vector3Add(playerPos, skyOffsets[i]));
+            if (nearB >= 0 && nearB < (int)biome_types.size())
             {
-                if (nearBiomes[k] == i)
+                biomeNearSkybox[(size_t)nearB] = true;
+                biomeInRenderZone[(size_t)nearB] = true;
+                RequestBiomeAssetsAsync(nearB);
+            }
+        }
+
+        // 2. Полная 3D-сетка вокруг игрока в радиусе max_render_dist (шаг 2500 м) для загрузки текстур метеоров всех видимых биомов
+        const float step = 2500.0f;
+        float maxDist = std::max(step, game_settings.max_render_dist);
+        float maxDistBound = maxDist + step;
+        float maxDistBoundSq = maxDistBound * maxDistBound;
+
+        for (float dx = -maxDist; dx <= maxDist + 1.0f; dx += step)
+        {
+            for (float dy = -maxDist; dy <= maxDist + 1.0f; dy += step)
+            {
+                for (float dz = -maxDist; dz <= maxDist + 1.0f; dz += step)
                 {
-                    isNeighbor = true;
-                    break;
+                    if (dx * dx + dy * dy + dz * dz > maxDistBoundSq) continue;
+                    int bIdx = GetBiomeAtWorldPos({ playerPos.x + dx, playerPos.y + dy, playerPos.z + dz });
+                    if (bIdx >= 0 && bIdx < (int)biome_types.size() && !biomeInRenderZone[(size_t)bIdx])
+                    {
+                        biomeInRenderZone[(size_t)bIdx] = true;
+                        RequestBiomeAssetsAsync(bIdx);
+                    }
                 }
             }
-            if (isNeighbor) continue;
+        }
+
+        // Выгружаем только текстуры скайбоксов далёких биомов (текстуры метеоров остаются в памяти)
+        for (int i = 0; i < (int)biome_types.size(); i++)
+        {
+            if (biomeNearSkybox[(size_t)i]) continue;
 
             if (biome_types[i].is_loaded && !biome_types[i].is_loading)
             {
@@ -414,6 +465,11 @@ static bool TryStartRandomBiomeTrack(int biomeIdx)
     if (!IsAudioDeviceReady()) return false;
     if (biomeIdx < 0 || biomeIdx >= (int)biome_types.size()) return false;
 
+    if (biome_music_resume_states.size() != biome_types.size())
+    {
+        biome_music_resume_states.resize(biome_types.size());
+    }
+
     const BiomeType& bt = biome_types[biomeIdx];
     std::vector<int> validSlots;
     std::array<std::string, 3> resolvedMusicPaths;
@@ -424,7 +480,7 @@ static bool TryStartRandomBiomeTrack(int biomeIdx)
         if (!bt.music_paths[i].empty() && bt.music_paths[i] != "none")
         {
             resolvedMusicPaths[i] = ResolveModAssetPath(bt.music_paths[i]);
-            if (!resolvedMusicPaths[i].empty() && FileExists(resolvedMusicPaths[i].c_str()))
+            if (!resolvedMusicPaths[i].empty() && FileExistsUtf8(resolvedMusicPaths[i]))
             {
                 validSlots.push_back(i);
             }
@@ -433,22 +489,59 @@ static bool TryStartRandomBiomeTrack(int biomeIdx)
 
     if (validSlots.empty()) return false;
 
-    // Если доступно > 1 трека, исключаем повтор только что сыгравшего
-    if (validSlots.size() > 1 && last_played_track_slot != -1)
+    BiomeMusicResumeState& resumeSt = biome_music_resume_states[(size_t)biomeIdx];
+    int chosenSlot = -1;
+    float seekTime = 0.0f;
+
+    // Если есть сохранённый прерванный трек для этого биома — со 100% вероятностью возвращаемся на него
+    if (resumeSt.saved_track_slot >= 0 && resumeSt.saved_track_slot < 3 && resumeSt.saved_track_time > 0.5f &&
+        std::find(validSlots.begin(), validSlots.end(), resumeSt.saved_track_slot) != validSlots.end())
     {
-        validSlots.erase(std::remove(validSlots.begin(), validSlots.end(), last_played_track_slot), validSlots.end());
+        chosenSlot = resumeSt.saved_track_slot;
+        seekTime = resumeSt.saved_track_time;
+    }
+    else
+    {
+        // Иначе выбираем случайный трек, исключая повтор только что сыгравшего
+        if (validSlots.size() > 1 && last_played_track_slot != -1)
+        {
+            validSlots.erase(std::remove(validSlots.begin(), validSlots.end(), last_played_track_slot), validSlots.end());
+        }
+        chosenSlot = validSlots[GetRandomValue(0, (int)validSlots.size() - 1)];
     }
 
-    int chosenSlot = validSlots[GetRandomValue(0, (int)validSlots.size() - 1)];
+    // Сбрасываем сохранённый таймкод при запуске трека
+    resumeSt.saved_track_slot = -1;
+    resumeSt.saved_track_time = 0.0f;
+
     Music stream = LoadMusicStream(resolvedMusicPaths[chosenSlot].c_str());
     if (stream.stream.buffer == nullptr) return false;
 
+    // Гарантируем, что никакой другой поток не играет параллельно
+    if (has_active_music)
+    {
+        StopMusicStream(active_biome_music);
+        UnloadMusicStream(active_biome_music);
+        active_biome_music = { 0 };
+        has_active_music = false;
+    }
+
     stream.looping = false;
-    SetMusicVolume(stream, 0.0f); // Стартуем с 0.0 для плавного 10-секундного Fade-In
+    SetMusicVolume(stream, 0.0f); // Стартуем строго с 0.0 для плавного Fade-In
     PlayMusicStream(stream);
+    if (seekTime > 0.5f)
+    {
+        SeekMusicStream(stream, seekTime);
+        active_track_fade_in_sec = RESUME_FADE_IN_SEC; // 4.0 сек при возврате по таймкоду
+    }
+    else
+    {
+        active_track_fade_in_sec = NORMAL_FADE_IN_SEC; // 8.0 сек при старте с начала
+    }
 
     active_biome_music = stream;
     has_active_music = true;
+    active_track_elapsed_sec = 0.0f;
     playing_music_biome_idx = biomeIdx;
     last_played_track_slot = chosenSlot;
     music_biome_fading_out = false;
@@ -460,48 +553,51 @@ void UpdateBiomeMusic(float dt, bool isInGameplay)
 {
     if (!IsAudioDeviceReady()) return;
 
-    // Если игрок вышел в главное меню — плавно останавливаем и выгружаем трек
+    // Если игрок вышел в главное меню — останавливаем и выгружаем трек
     if (!isInGameplay)
     {
         if (has_active_music) UnloadBiomeMusic();
         return;
     }
 
-    float baseVol = Clamp(game_settings.music_volume, 0.0f, 1.0f);
-
-    // 1. Проверяем смену биома
-    if (has_active_music && current_biome_idx != playing_music_biome_idx && !music_biome_fading_out)
+    if (biome_music_resume_states.size() != biome_types.size())
     {
-        music_biome_fading_out = true;
-        music_biome_fade_timer = 0.0f;
+        biome_music_resume_states.resize(biome_types.size());
     }
 
-    // 2. Обновляем активный музыкальный поток
+    float baseVol = Clamp(game_settings.music_volume, 0.0f, 1.0f);
+
+    // 1. Пока играет текущий поток (включая фазу его затухания), новая музыка не рассматривается (100% без наложений)
     if (has_active_music)
     {
+        if (current_biome_idx != playing_music_biome_idx && !music_biome_fading_out)
+        {
+            music_biome_fading_out = true;
+            music_biome_fade_timer = 0.0f;
+        }
+
         UpdateMusicStream(active_biome_music);
+        active_track_elapsed_sec += dt;
 
         float totalLen = GetMusicTimeLength(active_biome_music);
         float playedLen = GetMusicTimePlayed(active_biome_music);
 
-        // Плавное затухание в начале (первые 10 сек) и конце (последние 10 сек) трека
-        constexpr float FADE_EDGE_SEC = 10.0f;
-        float fadeWindow = (totalLen > 0.0f) ? std::min(FADE_EDGE_SEC, totalLen * 0.5f) : FADE_EDGE_SEC;
+        // Плавное появление (4 сек при возврате с таймкода или 8 сек с начала) и плавное затухание в конце (8 сек)
+        float fadeInMult = (active_track_fade_in_sec > 0.001f)
+            ? Clamp(active_track_elapsed_sec / active_track_fade_in_sec, 0.0f, 1.0f)
+            : 1.0f;
 
-        float edgeMult = 1.0f;
-        if (fadeWindow > 0.001f)
+        float fadeOutMult = 1.0f;
+        if (totalLen > 0.0f)
         {
-            if (playedLen < fadeWindow)
+            float outWindow = std::min(FADE_OUT_EDGE_SEC, totalLen * 0.5f);
+            if (outWindow > 0.001f && (totalLen - playedLen) < outWindow)
             {
-                edgeMult = Clamp(playedLen / fadeWindow, 0.0f, 1.0f);
-            }
-            else if (totalLen > 0.0f && (totalLen - playedLen) < fadeWindow)
-            {
-                edgeMult = Clamp((totalLen - playedLen) / fadeWindow, 0.0f, 1.0f);
+                fadeOutMult = Clamp((totalLen - playedLen) / outWindow, 0.0f, 1.0f);
             }
         }
 
-        // Дополнительное затухание при переходе в другой биом
+        // Плавное 8-секундное затухание при уходе из биома трека
         float switchMult = 1.0f;
         if (music_biome_fading_out)
         {
@@ -509,17 +605,33 @@ void UpdateBiomeMusic(float dt, bool isInGameplay)
             switchMult = Clamp(1.0f - (music_biome_fade_timer / BIOME_SWITCH_FADE_SEC), 0.0f, 1.0f);
         }
 
-        SetMusicVolume(active_biome_music, baseVol * edgeMult * switchMult);
+        SetMusicVolume(active_biome_music, baseVol * fadeInMult * fadeOutMult * switchMult);
 
         bool finishedNaturally = (totalLen > 0.1f && playedLen >= totalLen - 0.05f) || !IsMusicStreamPlaying(active_biome_music);
         bool finishedSwitchFade = music_biome_fading_out && (music_biome_fade_timer >= BIOME_SWITCH_FADE_SEC);
 
         if (finishedNaturally || finishedSwitchFade)
         {
+            int prevPlayingBiome = playing_music_biome_idx;
+
+            // Если трек прервался из-за смены биома (не доиграв до конца) — сохраняем слот и таймкод
+            if (finishedSwitchFade && !finishedNaturally && prevPlayingBiome >= 0 && prevPlayingBiome < (int)biome_music_resume_states.size())
+            {
+                biome_music_resume_states[(size_t)prevPlayingBiome].saved_track_slot = last_played_track_slot;
+                biome_music_resume_states[(size_t)prevPlayingBiome].saved_track_time = playedLen;
+            }
+            else if (prevPlayingBiome >= 0 && prevPlayingBiome < (int)biome_music_resume_states.size())
+            {
+                biome_music_resume_states[(size_t)prevPlayingBiome].saved_track_slot = -1;
+                biome_music_resume_states[(size_t)prevPlayingBiome].saved_track_time = 0.0f;
+            }
+
+            // Полностью останавливаем и выгружаем буфер старого трека ДО запуска отсчёта паузы новой музыки
             StopMusicStream(active_biome_music);
             UnloadMusicStream(active_biome_music);
             active_biome_music = { 0 };
             has_active_music = false;
+            active_track_elapsed_sec = 0.0f;
 
             if (finishedSwitchFade)
             {
@@ -527,7 +639,7 @@ void UpdateBiomeMusic(float dt, bool isInGameplay)
                 music_biome_fade_timer = 0.0f;
                 playing_music_biome_idx = -1;
                 last_played_track_slot = -1;
-                music_delay_timer = 1.0f; // Короткая пауза 1 сек перед стартом музыки нового биома
+                music_delay_timer = BIOME_SWITCH_FADE_SEC; // 8.0 сек тишины/опустошения буфера после полного затухания
             }
             else
             {
@@ -537,8 +649,15 @@ void UpdateBiomeMusic(float dt, bool isInGameplay)
         return;
     }
 
-    // 3. Ожидание паузы между треками и запуск следующего трека текущего биома
+    // 2. Сюда попадаем ТОЛЬКО когда активный поток полностью затух и выгружен (никто не играет)
     if (current_biome_idx < 0 || current_biome_idx >= (int)biome_types.size()) return;
+
+    // Если игрок вернулся в биом с сохранённым прерванным треком — сокращаем паузу до 5 сек
+    const BiomeMusicResumeState& curResume = biome_music_resume_states[(size_t)current_biome_idx];
+    if (curResume.saved_track_slot >= 0 && curResume.saved_track_time > 0.5f && music_delay_timer > 5.0f)
+    {
+        music_delay_timer = 5.0f;
+    }
 
     if (music_delay_timer > 0.0f)
     {
